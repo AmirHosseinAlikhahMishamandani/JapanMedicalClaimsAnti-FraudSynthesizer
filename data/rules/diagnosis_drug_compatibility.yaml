@@ -1,0 +1,5 @@
+rules:
+  - diagnosis_prefix: "I10"
+    compatible_drug_classes: ["antihypertensive", "cardiovascular"]
+  - diagnosis_prefix: "E11"
+    compatible_drug_classes: ["antidiabetic"]

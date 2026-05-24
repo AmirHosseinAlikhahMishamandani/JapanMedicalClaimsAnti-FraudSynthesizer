@@ -1,0 +1,10 @@
+rules:
+  - id: no_male_obstetric_diagnoses
+    icd10_prefixes: ["O"]
+    allowed_sex: ["F"]
+  - id: neonatal_diagnoses_age_limited
+    icd10_prefixes: ["P"]
+    max_age_years: 1
+  - id: no_female_prostate_diagnoses
+    icd10_prefixes: ["C61", "N40", "N41", "N42"]
+    allowed_sex: ["M"]

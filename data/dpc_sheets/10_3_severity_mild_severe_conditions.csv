@@ -1,0 +1,3 @@
+﻿mdc_code,classification_code,condition_category,condition_name_ja,condition_1_from,condition_1_to,condition_1_value,condition_2_from,condition_2_to,condition_2_value,condition_3_from,condition_3_to,condition_3_value,change_type,effective_start_date,abolition_date,updated_date
+06,0350,9,急性膵炎(A: 0～2),0,2,0,2,5,1,8,9,0,0,20260601,99999999,00000000
+06,0350,10,急性膵炎(A: 3～9),0,5,1,8,9,1,9,10,0,0,20260601,99999999,00000000

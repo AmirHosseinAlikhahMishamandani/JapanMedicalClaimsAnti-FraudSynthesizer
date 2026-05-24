@@ -1,0 +1,6 @@
+# Runtime dependencies for the Japan claims anti-fraud synthesizer.
+numpy>=1.24
+pandas>=2.0
+pyarrow>=14.0
+PyYAML>=6.0
+scikit-learn>=1.2

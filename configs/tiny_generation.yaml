@@ -1,0 +1,14 @@
+n_patients: 50
+n_episodes: 100
+start_date: "2024-04-01"
+end_date: "2025-03-31"
+seed: 444
+inpatient_ratio: 0.055
+dpc_claim_ratio: 0.045
+drug_claim_ratio: 0.65
+output_dir: "outputs/generation_runs/tiny"
+fast_test_mode: true
+max_providers: 100
+max_actions: 500
+max_drugs: 500
+write_parquet: false

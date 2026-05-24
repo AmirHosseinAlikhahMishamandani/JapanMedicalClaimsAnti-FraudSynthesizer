@@ -1,0 +1,18 @@
+enabled: true
+experiment_mode: manuscript
+target_fraud_rate: 0.03
+minimum_fraud_labels: 1000
+minimum_fraud_labels_per_type: 100
+fraud_types:
+  - duplicate_billing
+  - duplicate_near_claim
+  - upcoding
+  - excessive_testing
+  - drug_overprescribing
+  - dpc_severity_upcoding
+  - phantom_billing
+  - unbundling
+  - provider_collusion
+max_mutations_per_claim: 1
+allow_multi_fraud_claims: false
+seed: 3030

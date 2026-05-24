@@ -1,0 +1,5 @@
+rules:
+  - specialty: "orthopedics"
+    compatible_procedure_categories: ["consultation", "imaging", "test", "treatment", "injection", "rehabilitation", "surgery"]
+  - specialty: "internal_medicine"
+    compatible_procedure_categories: ["consultation", "test", "treatment", "management", "emergency"]

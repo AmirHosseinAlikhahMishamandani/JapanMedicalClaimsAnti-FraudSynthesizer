@@ -1,0 +1,20 @@
+﻿sheet_name_ja,output_file,purpose,data_rows,columns,header_rows_removed
+ＤＰＣ電子点数表の前提条件 ,00_dpc_electronic_fee_table_assumptions.csv,General assumptions and formatting rules for the DPC electronic fee table.,49,5,1
+ダミーコード一覧,00_dummy_code_list.csv,Dummy codes used when no surgery/procedure exists or when a definition-table code is needed.,401,3,6
+１）ＭＤＣ名称,01_mdc_names.csv,MDC major diagnostic category code names.,18,6,2
+２）分類名称,02_classification_names.csv,DPC classification names under each MDC.,504,7,2
+３）病態等分類,03_pathophysiology_classification.csv,Special disease-state classifications such as pneumonia category and age-dependent condition flags.,4,12,2
+４）ＩＣＤ,04_icd_mapping.csv,Maps MDC/classification codes to ICD names and ICD codes.,5898,8,2
+５）年齢、出生時体重等,05_age_birthweight_conditions.csv,"Age, birthweight, JCS, burn index, GAF, pregnancy-week, and other condition ranges used by DPC grouping.",97,25,2
+６）手術 ,06_surgery_definitions.csv,Surgery definitions and K-code combinations used for DPC branching.,8621,20,2
+７）手術・処置等１,07_procedure_1_definitions.csv,Procedure/surgery-condition group 1 definitions used for DPC branching.,2936,13,2
+８）手術・処置等２,08_procedure_2_definitions.csv,"Procedure/surgery-condition group 2 definitions used for DPC branching, often drug/procedure flags.",2772,12,2
+９）定義副傷病名,09_defined_comorbidity_names.csv,Defined comorbidity/secondary diagnosis ICD list for DPC classification.,1376,10,2
+10－1）重症度等（ＪＣＳ等）,10_1_severity_jcs_conditions.csv,Severity conditions such as JCS and age bands.,4,14,2
+10－2）重症度等（手術等）,10_2_severity_surgery_conditions.csv,Binary severity/condition definitions tied to surgery or rehabilitation status.,104,12,3
+10－3）重症度等（重症・軽症）,10_3_severity_mild_severe_conditions.csv,Mild/severe numeric severity ranges such as acute pancreatitis severity bands.,2,17,2
+10－4）重症度等（脳卒中の発症時期等）,10_4_severity_stroke_onset_conditions.csv,"Severity categories such as stroke onset timing, A-DROP score, and Child-Pugh class.",21,12,2
+11）診断群分類点数表,11_dpc_points_table.csv,"Main DPC points table: DPC code, diagnosis name, surgery/procedure branches, hospital day bands, and points by period.",3267,19,2
+12）変換テーブル ,12_conversion_table.csv,"Conversion table from DPC code to grouping attributes including MDC, classification, age/weight/JCS conditions, surgery, procedures, comorbidity and severity flags.",9248,35,2
+13)出来高算定手術等コード ,13_fee_for_service_surgery_codes.csv,Surgery/procedure codes billed separately as fee-for-service rather than bundled in DPC.,137,10,2
+14）CCPM対応,14_ccpm_mapping.csv,Mapping from DPC code to CCPM payment classification.,153,8,2

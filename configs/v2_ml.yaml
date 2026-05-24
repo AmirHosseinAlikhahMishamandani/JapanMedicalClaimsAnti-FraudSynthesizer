@@ -1,0 +1,25 @@
+target_col: "is_fraud"
+split_strategy: "random_stratified"
+selection_objective: "fraud_amount_recovered_at_1pct"
+calibration_enabled: true
+calibration_timeout_seconds: 30
+models:
+  - DummyClassifier
+  - LogisticRegression
+  - RandomForest
+metrics:
+  - roc_auc
+  - pr_auc
+  - precision_at_k
+  - amount_recovered_at_k
+top_k_values:
+  - 0.01
+  - 0.05
+  - 0.10
+random_seed: 444
+cv:
+  enabled: false
+  outer_folds: 5
+  inner_folds: 3
+  inner_trials: 10
+  objective: "amount_recovered_at_1pct"

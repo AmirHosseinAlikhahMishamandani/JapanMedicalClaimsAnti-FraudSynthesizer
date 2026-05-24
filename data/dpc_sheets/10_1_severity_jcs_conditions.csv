@@ -1,0 +1,5 @@
+﻿mdc_code,classification_code,condition_category,condition_name_ja,condition_1_from,condition_1_to,condition_1_value,condition_2_from,condition_2_to,condition_2_value,change_type,effective_start_date,abolition_date,updated_date
+01,0080,1,年齢ネンレイ,000,015,0,015,999,1,0,20260601,99999999,00000000
+10,0040,2,ＪＣＳ,000,010,0,010,999,1,0,20260601,99999999,00000000
+10,0050,2,ＪＣＳ,000,010,0,010,999,1,0,20260601,99999999,00000000
+10,0160,2,ＪＣＳ,000,010,0,010,999,1,0,20260601,99999999,00000000

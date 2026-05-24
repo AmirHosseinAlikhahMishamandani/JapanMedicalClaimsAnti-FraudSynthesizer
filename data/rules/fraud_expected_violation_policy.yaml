@@ -1,0 +1,20 @@
+duplicate_billing:
+  allowed_violations: []
+upcoding:
+  allowed_violations:
+    - diagnosis_procedure_compatibility
+excessive_testing:
+  allowed_violations:
+    - provider_specialty_procedure_compatibility
+drug_overprescribing:
+  allowed_violations:
+    - diagnosis_drug_compatibility
+dpc_severity_upcoding:
+  allowed_violations:
+    - dpc_mdc_icd_compatibility
+phantom_billing:
+  allowed_violations:
+    - patient_provider_history_anomaly
+provider_collusion:
+  allowed_violations:
+    - shared_patient_graph_anomaly

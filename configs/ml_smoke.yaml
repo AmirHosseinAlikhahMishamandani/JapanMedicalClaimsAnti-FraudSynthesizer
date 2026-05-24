@@ -1,0 +1,12 @@
+target_col: "is_fraud"
+split_strategy: "random_stratified"
+experiment_mode: "smoke"
+optional_model_policy: "skip_with_warning"
+models:
+  - DummyClassifier
+  - LogisticRegression
+top_k_values:
+  - 0.05
+calibration_enabled: false
+cv:
+  enabled: false

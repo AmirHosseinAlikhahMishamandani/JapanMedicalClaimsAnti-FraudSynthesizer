@@ -1,0 +1,28 @@
+target_col: "is_fraud"
+split_strategy: "temporal"
+experiment_mode: "manuscript"
+selection_objective: "fraud_amount_recovered_at_1pct"
+optional_model_policy: "fail"
+minimum_dataset_claims: 100000
+minimum_fraud_labels: 1000
+minimum_fraud_labels_per_type: 100
+dummy_pr_auc_margin: 0.01
+models:
+  - DummyClassifier
+  - LogisticRegression
+  - RandomForest
+  - ExtraTrees
+  - HistGradientBoosting
+  - IsolationForest
+  - XGBoost
+  - LightGBM
+  - CatBoost
+cv:
+  enabled: true
+  outer_strategy: temporal_blocked
+  inner_strategy: temporal_blocked
+  group_col: provider_id
+  embargo_days: 30
+  outer_folds: 5
+  inner_folds: 3
+  inner_trials: 20

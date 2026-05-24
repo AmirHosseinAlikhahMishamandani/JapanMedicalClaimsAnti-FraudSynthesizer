@@ -1,0 +1,5 @@
+rules:
+  - diagnosis_prefix: "M"
+    compatible_procedure_categories: ["imaging", "test", "treatment", "injection", "rehabilitation", "consultation", "management"]
+  - diagnosis_prefix: "I"
+    compatible_procedure_categories: ["test", "imaging", "treatment", "consultation", "management", "emergency"]

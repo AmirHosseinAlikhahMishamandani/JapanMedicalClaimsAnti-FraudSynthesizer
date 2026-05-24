@@ -1,0 +1,5 @@
+rules:
+  - mdc_code: "05"
+    icd10_prefixes: ["I"]
+  - mdc_code: "06"
+    icd10_prefixes: ["K"]
