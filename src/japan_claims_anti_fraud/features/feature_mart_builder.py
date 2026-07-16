@@ -10,7 +10,16 @@ import numpy as np
 import pandas as pd
 
 from japan_claims_anti_fraud.features.graph_features import add_prior_graph_features
-from japan_claims_anti_fraud.features.leakage_scanner import feature_columns
+from japan_claims_anti_fraud.features.leakage_scanner import (
+    BACKWARD_COMPATIBILITY_ALIASES,
+    EXPLICIT_EXCLUDED_FEATURES,
+    FUTURE_DERIVED_FEATURES,
+    LEGACY_PLACEHOLDER_FEATURES,
+    RAW_DATE_COLUMNS,
+    RAW_ID_COLUMNS,
+    feature_columns,
+    feature_variation_diagnostic,
+)
 
 
 @dataclass(frozen=True)
@@ -58,7 +67,7 @@ class FeatureMartBuilder:
     def _load_tables(self) -> dict[str, pd.DataFrame]:
         tables = {}
         for name in [
-            "patients", "providers", "episodes", "claims", "claim_diagnoses",
+            "patients", "providers", "provider_specialties", "episodes", "claims", "claim_diagnoses",
             "claim_procedures", "claim_drugs", "claim_dpc", "fraud_labels",
             "provider_patient_edges",
         ]:
@@ -77,6 +86,11 @@ def build_claim_feature_mart(t: dict[str, pd.DataFrame]) -> pd.DataFrame:
     out["claim_day_of_week"] = claims["claim_date"].dt.dayofweek.fillna(0).astype(int)
     out["month_end_flag"] = (claims["claim_date"].dt.day >= 25).astype(int)
     out["seasonality_month"] = out["claim_month"]
+    out["provider_specialty"] = _map_provider_specialty(
+        out,
+        claims,
+        t.get("provider_specialties", pd.DataFrame()),
+    )
 
     procedures = t.get("claim_procedures", pd.DataFrame())
     drugs = t.get("claim_drugs", pd.DataFrame())
@@ -88,6 +102,7 @@ def build_claim_feature_mart(t: dict[str, pd.DataFrame]) -> pd.DataFrame:
     out["has_dpc"] = out["claim_id"].astype(str).isin(set(dpc.get("claim_id", pd.Series(dtype=str)).astype(str))).astype(int)
     out["procedure_signature"] = _map_signature_by_claim(out, procedures, "procedure_code")
     out["drug_signature"] = _map_signature_by_claim(out, drugs, "drug_code")
+    out["primary_diagnosis_group"] = _map_primary_diagnosis_group(out, claims, diagnoses)
 
     out["procedure_points_ratio"] = _ratio(claims.get("procedure_points", 0), out["claim_total_points"])
     out["drug_points_ratio"] = _ratio(claims.get("drug_points", 0), out["claim_total_points"])
@@ -103,10 +118,15 @@ def build_claim_feature_mart(t: dict[str, pd.DataFrame]) -> pd.DataFrame:
     out["episode_day_index"] = out["days_since_episode_start"]
 
     out = _add_rolling_features(out)
+    out = _add_dpc_features(out, dpc)
     out = _add_peer_zscores(out)
     out = _add_graph_features(out, t.get("provider_patient_edges", pd.DataFrame()))
-    out = _add_dpc_features(out, dpc)
     out = _attach_labels(out, t.get("fraud_labels", pd.DataFrame()))
+    # Keep empty signatures non-matching during history construction, then use
+    # an explicit text sentinel so CSV readers cannot infer numeric dtype from
+    # numeric-looking procedure/drug codes plus blank cells.
+    for signature_col in ["procedure_signature", "drug_signature"]:
+        out[signature_col] = out[signature_col].fillna("").astype(str).replace("", "__NONE__")
     out["claim_date"] = out["claim_date"].dt.strftime("%Y-%m-%d")
     return out.fillna(0)
 
@@ -155,30 +175,79 @@ def get_model_feature_columns(df: pd.DataFrame, target_col: str = "is_fraud") ->
 
 
 def build_feature_lineage(claim_mart: pd.DataFrame, target_col: str = "is_fraud") -> pd.DataFrame:
-    rows = []
+    """Build executable, column-by-column feature provenance for the exact mart."""
+
+    rows: list[dict[str, object]] = []
     included = set(get_model_feature_columns(claim_mart, target_col=target_col))
     label_columns = {target_col, "is_fraud", "fraud_amount_yen", "fraud_amount_points", "fraud_type", "fraud_type_label"}
-    raw_columns = {"claim_id", "patient_id", "provider_id", "episode_id", "claim_date", "episode_start_date", "episode_end_date"}
     for column in claim_mart.columns:
-        temporal = any(token in column for token in ["90d", "30d", "14d", "prior", "zscore", "previous", "rolling", "graph"])
+        spec = _lineage_spec(column)
         is_label = column in label_columns or any(token in column.lower() for token in ["fraud", "label", "mutation", "before_value", "after_value"])
-        is_raw = column in raw_columns
         included_in_model = column in included
-        excluded_reason = "" if included_in_model else ("label_column" if is_label else "raw_identifier_or_date" if is_raw else "leakage_or_non_feature")
+        diagnostic = feature_variation_diagnostic(claim_mart[column])
+        excluded_reason = _feature_exclusion_reason(
+            column,
+            included_in_model=included_in_model,
+            is_label=is_label,
+            diagnostic=diagnostic,
+        )
         rows.append(
             {
                 "feature_name": column,
-                "source_tables": _source_tables_for_feature(column),
-                "as_of_safe": bool(temporal or column not in {"is_fraud", "fraud_amount_yen", "fraud_type_label"}),
-                "uses_future_data": False,
-                "uses_label_data": bool(is_label),
+                "exact_definition": spec["exact_definition"],
+                "source_tables": spec["source_tables"],
+                "grouping_keys": spec["grouping_keys"],
+                "time_window": spec["time_window"],
+                "same_day_policy": spec["same_day_policy"],
+                "prior_only_flag": bool(spec["prior_only_flag"]),
+                "future_data_flag": column in FUTURE_DERIVED_FEATURES,
+                "label_data_flag": bool(is_label),
+                "missing_value_handling": spec["missing_value_handling"],
                 "included_in_model": bool(included_in_model),
+                "inclusion_status": "INCLUDED" if included_in_model else "EXCLUDED",
                 "excluded_reason": excluded_reason,
+                "unique_value_count": diagnostic["unique_value_count"],
+                "dominant_value_fraction": diagnostic["dominant_value_fraction"],
+                "constant_flag": diagnostic["constant_flag"],
+                "near_constant_flag": diagnostic["near_constant_flag"],
+                "constant_diagnostic": (
+                    "CONSTANT" if diagnostic["constant_flag"] else "NEAR_CONSTANT" if diagnostic["near_constant_flag"] else "VARIABLE"
+                ),
+                "manuscript_name": spec["manuscript_name"],
                 "feature_family": _feature_family(column),
-                "description": f"Derived claim-level feature: {column}",
+                # Compatibility aliases retained for existing downstream readers.
+                "as_of_safe": bool(not is_label and column not in FUTURE_DERIVED_FEATURES),
+                "uses_future_data": column in FUTURE_DERIVED_FEATURES,
+                "uses_label_data": bool(is_label),
+                "description": spec["exact_definition"],
             }
         )
     return pd.DataFrame(rows)
+
+
+def _feature_exclusion_reason(
+    column: str,
+    *,
+    included_in_model: bool,
+    is_label: bool,
+    diagnostic: dict[str, object],
+) -> str:
+    if included_in_model:
+        return ""
+    if is_label:
+        return "label_column"
+    if column in RAW_ID_COLUMNS or column in RAW_DATE_COLUMNS or column in {"episode_start_date", "episode_end_date"}:
+        return "raw_identifier_or_date"
+    if column in FUTURE_DERIVED_FEATURES:
+        return "future_derived_episode_attribute"
+    if column in EXPLICIT_EXCLUDED_FEATURES:
+        if column in BACKWARD_COMPATIBILITY_ALIASES:
+            return "backward_compatibility_alias"
+        if column in LEGACY_PLACEHOLDER_FEATURES:
+            return "legacy_constant_or_label_history_placeholder"
+    if bool(diagnostic["constant_flag"]):
+        return "constant_feature"
+    return "leakage_or_non_feature_policy"
 
 
 def _map_count_by_claim(claims: pd.DataFrame, df: pd.DataFrame) -> pd.Series:
@@ -192,12 +261,79 @@ def _map_signature_by_claim(claims: pd.DataFrame, df: pd.DataFrame, code_col: st
     if df.empty or "claim_id" not in df.columns or code_col not in df.columns:
         return pd.Series("", index=claims.index, dtype=str)
     signature = (
-        df.assign(_code=df[code_col].astype(str))
-        .sort_values(["claim_id", "_code"])
-        .groupby(df["claim_id"].astype(str))["_code"]
-        .agg(lambda values: "|".join(values.head(5)))
+        df.assign(_claim_id=df["claim_id"].astype(str), _code=df[code_col].fillna("").astype(str))
+        .query("_code != ''")
+        .sort_values(["_claim_id", "_code"], kind="mergesort")
+        .groupby("_claim_id", sort=False)["_code"]
+        .agg("|".join)
     )
     return claims["claim_id"].astype(str).map(signature).fillna("")
+
+
+def _map_primary_diagnosis_group(
+    claims_out: pd.DataFrame,
+    claims: pd.DataFrame,
+    diagnoses: pd.DataFrame,
+) -> pd.Series:
+    """Map each claim to its primary ICD chapter (or a documented fallback)."""
+
+    mapped = pd.Series("", index=claims_out.index, dtype=str)
+    if not diagnoses.empty and "claim_id" in diagnoses.columns:
+        primary = diagnoses.copy()
+        if "diagnosis_role" in primary.columns:
+            primary = primary[primary["diagnosis_role"].fillna("").astype(str).str.upper().eq("PRIMARY")]
+        if "icd_chapter" in primary.columns:
+            group = primary["icd_chapter"].fillna("").astype(str)
+        elif "icd10_code" in primary.columns:
+            group = primary["icd10_code"].fillna("").astype(str).str.strip().str[:1].str.upper()
+        else:
+            group = pd.Series("", index=primary.index, dtype=str)
+        lookup = (
+            primary.assign(_claim_id=primary["claim_id"].astype(str), _diagnosis_group=group)
+            .loc[lambda frame: frame["_diagnosis_group"].ne("")]
+            .drop_duplicates("_claim_id", keep="first")
+            .set_index("_claim_id")["_diagnosis_group"]
+        )
+        mapped = claims_out["claim_id"].astype(str).map(lookup).fillna("")
+    fallback = claims.get("primary_diagnosis_code", pd.Series("", index=claims.index)).fillna("").astype(str)
+    # Legacy datasets may not contain ICD chapter metadata.  Preserve an
+    # explicit exact-code peer rather than silently substituting episode type.
+    return mapped.where(mapped.ne(""), fallback).fillna("").astype(str)
+
+
+def _map_provider_specialty(
+    claims_out: pd.DataFrame,
+    claims: pd.DataFrame,
+    provider_specialties: pd.DataFrame,
+) -> pd.Series:
+    """Use the claim's care-delivery specialty with a primary-specialty fallback."""
+
+    selected = (
+        claims.get("selected_specialty", pd.Series("", index=claims.index))
+        .fillna("")
+        .astype(str)
+        .str.strip()
+    )
+    if provider_specialties.empty or not {"provider_id", "specialty"}.issubset(provider_specialties.columns):
+        return selected
+    specialties = provider_specialties.copy()
+    specialties["_provider_id"] = specialties["provider_id"].astype(str)
+    specialties["_specialty"] = specialties["specialty"].fillna("").astype(str).str.strip()
+    specialties = specialties[specialties["_specialty"].ne("")].copy()
+    if specialties.empty:
+        return selected
+    specialties["_rank"] = (
+        pd.to_numeric(specialties["specialty_rank"], errors="coerce").fillna(np.inf)
+        if "specialty_rank" in specialties.columns
+        else 0
+    )
+    primary = (
+        specialties.sort_values(["_provider_id", "_rank", "_specialty"], kind="mergesort")
+        .drop_duplicates("_provider_id", keep="first")
+        .set_index("_provider_id")["_specialty"]
+    )
+    fallback = claims_out["provider_id"].astype(str).map(primary).fillna("")
+    return selected.where(selected.ne(""), fallback).fillna("").astype(str)
 
 
 def _ratio(numerator: object, denominator: pd.Series) -> pd.Series:
@@ -237,20 +373,17 @@ def _add_rolling_features(df: pd.DataFrame) -> pd.DataFrame:
     out["provider_claim_count_30d"] = _past_count(out, "provider_id", 30)
     out["provider_claim_count_90d"] = _past_count(out, "provider_id", 90)
     out["days_since_previous_claim"] = _days_since_previous(out, "patient_id")
-    out["days_since_same_provider"] = _days_since_previous(out, "provider_id")
-    out["same_provider_previous_claims"] = out.groupby(["patient_id", "provider_id"]).cumcount()
+    out["days_since_same_provider"] = _days_since_previous(out, ["patient_id", "provider_id"])
+    out["same_provider_previous_claims"] = _prior_count_all_time(out, ["patient_id", "provider_id"])
     out["same_procedure_last_14d"] = _past_same_signature(out, "patient_id", "procedure_signature", 14)
     out["same_drug_last_30d"] = _past_same_signature(out, "patient_id", "drug_signature", 30)
-    out["days_since_same_procedure"] = out["days_since_previous_claim"]
+    out["days_since_same_procedure"] = _days_since_same_signature(out, "patient_id", "procedure_signature")
     out["patient_unique_providers_90d"] = _past_nunique(out, "patient_id", "provider_id", 90)
     out["patient_total_points_90d"] = _past_sum(out, "patient_id", "claim_total_points", 90)
     out["provider_unique_patients_90d"] = _past_nunique(out, "provider_id", "patient_id", 90)
     out["provider_avg_claim_points_90d"] = _past_mean(out, "provider_id", "claim_total_points", 90)
     out["rolling_provider_avg_points"] = out["provider_avg_claim_points_90d"]
-    out["rolling_patient_avg_points"] = (
-        (out.groupby("patient_id")["claim_total_points"].cumsum() - out["claim_total_points"])
-        / out.groupby("patient_id").cumcount().replace(0, np.nan)
-    ).fillna(0.0)
+    out["rolling_patient_avg_points"] = _prior_expanding_mean(out, "patient_id", "claim_total_points")
     return out.sort_index()
 
 
@@ -305,27 +438,96 @@ def _past_same_signature(df: pd.DataFrame, group_col: str, signature_col: str, w
     return values
 
 
-def _days_since_previous(df: pd.DataFrame, group_col: str) -> pd.Series:
+def _days_since_previous(df: pd.DataFrame, group_col: str | list[str]) -> pd.Series:
+    """Days since the latest date in the group, excluding the current day."""
+
     values = pd.Series(9999, index=df.index, dtype=int)
     for _, group in _chronological_groups(df, group_col):
-        previous = group["claim_date"].shift(1)
-        values.loc[group.index] = (group["claim_date"] - previous).dt.days.fillna(9999).astype(int)
+        previous_date: pd.Timestamp | None = None
+        for claim_date, same_day in group.groupby("claim_date", sort=True, dropna=False):
+            if previous_date is not None and pd.notna(claim_date):
+                values.loc[same_day.index] = max(int((pd.Timestamp(claim_date) - previous_date).days), 0)
+            if pd.notna(claim_date):
+                previous_date = pd.Timestamp(claim_date)
     return values
+
+
+def _prior_count_all_time(df: pd.DataFrame, group_cols: str | list[str]) -> pd.Series:
+    """Count group rows from dates strictly before each claim date."""
+
+    result = pd.Series(0, index=df.index, dtype=int)
+    for _, group in _chronological_groups(df, group_cols):
+        prior_count = 0
+        for _, same_day in group.groupby("claim_date", sort=True, dropna=False):
+            result.loc[same_day.index] = prior_count
+            prior_count += len(same_day)
+    return result
+
+
+def _days_since_same_signature(
+    df: pd.DataFrame,
+    group_col: str,
+    signature_col: str,
+) -> pd.Series:
+    """Days since a matching signature for the patient, using prior days only."""
+
+    result = pd.Series(9999, index=df.index, dtype=int)
+    if signature_col not in df.columns:
+        return result
+    for _, group in _chronological_groups(df, group_col):
+        latest_date: dict[str, pd.Timestamp] = {}
+        for claim_date, same_day in group.groupby("claim_date", sort=True, dropna=False):
+            current_date = pd.Timestamp(claim_date) if pd.notna(claim_date) else None
+            signatures = same_day[signature_col].fillna("").astype(str)
+            if current_date is not None:
+                for idx, signature in signatures.items():
+                    previous = latest_date.get(signature) if signature else None
+                    if previous is not None:
+                        result.loc[idx] = max(int((current_date - previous).days), 0)
+                for signature in signatures.unique():
+                    if signature:
+                        latest_date[signature] = current_date
+    return result
 
 
 def _add_peer_zscores(df: pd.DataFrame) -> pd.DataFrame:
     out = df.copy()
     for group_col, new_col in [
         ("provider_id", "claim_amount_zscore_by_provider"),
-        ("provider_type", "claim_amount_zscore_by_specialty"),
-        ("episode_type", "claim_amount_zscore_by_diagnosis"),
+        ("provider_specialty", "claim_amount_zscore_by_specialty"),
+        ("primary_diagnosis_group", "claim_amount_zscore_by_diagnosis"),
     ]:
         if group_col in out.columns:
-            out[new_col] = _prior_zscore(out, group_col, "claim_total_points")
+            valid_peer = out[group_col].fillna("").astype(str).ne("")
+            out[new_col] = _prior_zscore(out, group_col, "claim_total_points", eligible=valid_peer)
         else:
             out[new_col] = 0.0
-    out["provider_peer_zscore_total_points"] = out["claim_amount_zscore_by_specialty"]
+    out["specialty_peer_zscore_total_points_prior"] = out["claim_amount_zscore_by_specialty"]
+    # Ambiguous legacy alias retained for readers that expect the old schema.
+    out["provider_peer_zscore_total_points"] = out["specialty_peer_zscore_total_points_prior"]
     out["provider_peer_zscore_procedure_count"] = _prior_zscore(out, "provider_id", "procedure_count") if "provider_id" in out.columns else 0.0
+    has_dpc = out["has_dpc"] if "has_dpc" in out.columns else pd.Series(0, index=out.index)
+    dpc_eligible = pd.to_numeric(has_dpc, errors="coerce").fillna(0).astype(int).eq(1)
+    if "dpc_mdc" in out.columns:
+        dpc_eligible &= out["dpc_mdc"].notna() & out["dpc_mdc"].astype(str).str.strip().ne("")
+    if {"dpc_mdc", "dpc_los"}.issubset(out.columns):
+        los_eligible = dpc_eligible & pd.to_numeric(out["dpc_los"], errors="coerce").notna()
+        out["dpc_los_peer_zscore"] = _prior_zscore(out, "dpc_mdc", "dpc_los", eligible=los_eligible)
+    else:
+        out["dpc_los_peer_zscore"] = 0.0
+    if {"dpc_mdc", "dpc_total_points"}.issubset(out.columns):
+        points_eligible = dpc_eligible & pd.to_numeric(out["dpc_total_points"], errors="coerce").notna()
+        out["dpc_points_peer_zscore"] = _prior_zscore(
+            out,
+            "dpc_mdc",
+            "dpc_total_points",
+            eligible=points_eligible,
+        )
+    else:
+        out["dpc_points_peer_zscore"] = 0.0
+    # Legacy compatibility aliases. Their names imply unavailable adjudicated
+    # history or an unbuilt days-supply aggregate, so leakage_scanner excludes
+    # them from every model matrix.
     out["provider_peer_zscore_drug_days_supply"] = 0.0
     out["provider_dpc_upcoding_rate_prior"] = 0.0
     out["provider_duplicate_near_match_rate_prior"] = 0.0
@@ -335,31 +537,63 @@ def _add_peer_zscores(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def _prior_zscore(df: pd.DataFrame, group_col: str, value_col: str) -> pd.Series:
+def _prior_zscore(
+    df: pd.DataFrame,
+    group_col: str | list[str],
+    value_col: str,
+    *,
+    eligible: pd.Series | None = None,
+) -> pd.Series:
+    """Population z-score against rows from dates strictly before each row."""
+
     result = pd.Series(0.0, index=df.index, dtype=float)
-    work = df.sort_values([group_col, "claim_date", "claim_id"]).copy()
-    for _, group in work.groupby(group_col, sort=False):
-        values = pd.to_numeric(group[value_col], errors="coerce").fillna(0.0)
-        prior_mean = values.expanding().mean().shift(1)
-        prior_std = values.expanding().std(ddof=0).shift(1).replace(0, np.nan)
-        result.loc[group.index] = ((values - prior_mean) / prior_std).fillna(0.0)
+    eligible_mask = (
+        pd.Series(True, index=df.index)
+        if eligible is None
+        else pd.Series(eligible).reindex(df.index).fillna(False).astype(bool)
+    )
+    work = df.loc[eligible_mask].copy()
+    if work.empty:
+        return result
+    for _, group in _chronological_groups(work, group_col):
+        prior_count = 0
+        prior_sum = 0.0
+        prior_sum_sq = 0.0
+        for _, same_day in group.groupby("claim_date", sort=True, dropna=False):
+            current = pd.to_numeric(same_day[value_col], errors="coerce").fillna(0.0).astype(float)
+            if prior_count > 0:
+                prior_mean = prior_sum / prior_count
+                prior_variance = max(prior_sum_sq / prior_count - prior_mean * prior_mean, 0.0)
+                if prior_variance > 1e-12:
+                    result.loc[same_day.index] = (current - prior_mean) / np.sqrt(prior_variance)
+            prior_count += len(current)
+            prior_sum += float(current.sum())
+            prior_sum_sq += float(np.square(current.to_numpy(dtype=float)).sum())
     return result
 
 
 def _prior_expanding_mean(df: pd.DataFrame, group_col: str, value_col: str) -> pd.Series:
     result = pd.Series(0.0, index=df.index, dtype=float)
     for _, group in _chronological_groups(df, group_col):
-        values = pd.to_numeric(group[value_col], errors="coerce").fillna(0.0)
-        result.loc[group.index] = values.expanding().mean().shift(1).fillna(0.0)
+        prior_count = 0
+        prior_sum = 0.0
+        for _, same_day in group.groupby("claim_date", sort=True, dropna=False):
+            current = pd.to_numeric(same_day[value_col], errors="coerce").fillna(0.0).astype(float)
+            if prior_count:
+                result.loc[same_day.index] = prior_sum / prior_count
+            prior_count += len(current)
+            prior_sum += float(current.sum())
     return result
 
 
-def _chronological_groups(df: pd.DataFrame, group_col: str):
-    sort_cols = [group_col, "claim_date"]
+def _chronological_groups(df: pd.DataFrame, group_col: str | list[str]):
+    group_cols = [group_col] if isinstance(group_col, str) else list(group_col)
+    sort_cols = [*group_cols, "claim_date"]
     if "claim_id" in df.columns:
         sort_cols.append("claim_id")
-    work = df.sort_values(sort_cols)
-    return work.groupby(group_col, sort=False)
+    work = df.sort_values(sort_cols, kind="mergesort")
+    grouper: str | list[str] = group_cols[0] if len(group_cols) == 1 else group_cols
+    return work.groupby(grouper, sort=False, dropna=False)
 
 
 def _prior_window_nunique(dates: np.ndarray, raw: np.ndarray, window_days: int) -> np.ndarray:
@@ -413,23 +647,36 @@ def _add_graph_features(df: pd.DataFrame, edges: pd.DataFrame) -> pd.DataFrame:
 
 def _add_dpc_features(df: pd.DataFrame, dpc: pd.DataFrame) -> pd.DataFrame:
     out = df.copy()
+    output_columns = [
+        "dpc_mdc", "dpc_base_points", "dpc_total_points", "dpc_period", "dpc_los",
+        "dpc_severity_flag", "dpc_comorbidity_flag", "dpc_surgery_flag",
+    ]
     if dpc.empty:
-        for col in ["dpc_mdc", "dpc_base_points", "dpc_period", "dpc_los", "dpc_severity_flag", "dpc_comorbidity_flag", "dpc_surgery_flag", "dpc_los_peer_zscore", "dpc_points_peer_zscore"]:
+        for col in output_columns:
             out[col] = 0
         return out
     cols = {
         "mdc_code": "dpc_mdc",
         "base_points": "dpc_base_points",
+        "total_dpc_points": "dpc_total_points",
         "dpc_period": "dpc_period",
         "length_of_stay": "dpc_los",
         "severity_flag": "dpc_severity_flag",
         "comorbidity_flag": "dpc_comorbidity_flag",
         "surgery_flag": "dpc_surgery_flag",
     }
-    dpc_small = dpc[["claim_id"] + [c for c in cols if c in dpc.columns]].rename(columns=cols)
+    dpc_small = (
+        dpc[["claim_id"] + [c for c in cols if c in dpc.columns]]
+        .drop_duplicates("claim_id", keep="first")
+        .rename(columns=cols)
+    )
     out = out.merge(dpc_small, on="claim_id", how="left")
-    out["dpc_los_peer_zscore"] = 0.0
-    out["dpc_points_peer_zscore"] = 0.0
+    # Preserve a stable mart schema when an older claim_dpc file omits one of
+    # the optional severity or point components.  Any resulting constant is
+    # diagnosed and excluded by the model-feature policy.
+    for column in output_columns:
+        if column not in out.columns:
+            out[column] = 0
     return out
 
 
@@ -449,6 +696,514 @@ def _attach_labels(df: pd.DataFrame, labels: pd.DataFrame) -> pd.DataFrame:
     out["fraud_amount_yen"] = out["claim_id"].astype(str).map(agg["fraud_amount_yen"]).fillna(0.0)
     out["fraud_type_label"] = out["claim_id"].astype(str).map(agg["fraud_type_label"]).fillna("")
     return out
+
+
+_PRIOR_DAY_POLICY = (
+    "All claims dated t use state from claim_date < t; claims on t are batch-added only after every claim on t is scored."
+)
+_STATIC_POLICY = "Not applicable: uses only the current claim or a static dimension joined to that claim."
+_GRAPH_SNAPSHOT_POLICY = (
+    "All claims dated t use a deterministic projected-graph snapshot built before t; same-day claims never update one another."
+)
+
+
+def _lineage_spec(feature_name: str) -> dict[str, object]:
+    source_tables = _source_tables_for_feature(feature_name)
+    spec: dict[str, object] = {
+        "exact_definition": (
+            f"Current-claim value `{feature_name}` copied or deterministically derived from {source_tables}; "
+            "no other claim dates are aggregated."
+        ),
+        "source_tables": source_tables,
+        "grouping_keys": "claim_id",
+        "time_window": "current claim only",
+        "same_day_policy": _STATIC_POLICY,
+        "prior_only_flag": False,
+        "missing_value_handling": "Missing numeric values are filled with 0; missing categorical values use an empty value before final mart fill.",
+        "manuscript_name": feature_name,
+    }
+    spec.update(_current_feature_spec(feature_name))
+    overrides: dict[str, dict[str, object]] = {
+        "procedure_signature": {
+            "exact_definition": "Lexicographically sorted multiset of all procedure_code values on the current claim, joined with `|`; no truncation.",
+            "grouping_keys": "claim_id",
+            "missing_value_handling": "No procedure rows or codes use `__NONE__` after prior-history computation.",
+        },
+        "drug_signature": {
+            "exact_definition": "Lexicographically sorted multiset of all drug_code values on the current claim, joined with `|`; no truncation.",
+            "grouping_keys": "claim_id",
+            "missing_value_handling": "No drug rows or codes use `__NONE__` after prior-history computation.",
+        },
+        "primary_diagnosis_group": {
+            "exact_definition": "ICD chapter on the PRIMARY claim_diagnoses row; exact claims.primary_diagnosis_code is the documented legacy fallback when chapter metadata are unavailable.",
+            "source_tables": "claim_diagnoses,claims",
+            "grouping_keys": "claim_id, diagnosis_role=PRIMARY",
+            "missing_value_handling": "Falls back to primary_diagnosis_code, then empty string.",
+        },
+        "provider_specialty": {
+            "exact_definition": "Care-delivery specialty from claims.selected_specialty, not provider type; the provider's lowest-rank provider_specialties specialty is the fallback when the claim value is missing.",
+            "source_tables": "claims,provider_specialties",
+            "grouping_keys": "claim_id",
+            "missing_value_handling": "Missing selected_specialty is an empty string.",
+        },
+        "episode_day_index": {
+            "exact_definition": "Backward-compatible alias of days_since_episode_start for the current claim.",
+            "source_tables": "episodes,claims",
+            "grouping_keys": "episode_id",
+            "time_window": "current claim relative to episode start",
+            "missing_value_handling": "0 when episode start or claim date is missing; explicitly excluded from model input.",
+        },
+        "seasonality_month": {
+            "exact_definition": "Backward-compatible alias of claim_month.",
+            "source_tables": "claims",
+            "grouping_keys": "claim_id",
+            "time_window": "current claim month",
+            "missing_value_handling": "Uses the normalized current claim month; explicitly excluded from model input.",
+        },
+        "days_since_previous_claim": {
+            "exact_definition": "Calendar days since the patient's latest claim on a strictly earlier claim date.",
+            "grouping_keys": "patient_id",
+            "time_window": "all prior dates",
+            "missing_value_handling": "9999 denotes no prior dated claim.",
+        },
+        "days_since_same_provider": {
+            "exact_definition": "Calendar days since the same patient's latest claim with the same provider on a strictly earlier claim date.",
+            "grouping_keys": "patient_id, provider_id",
+            "time_window": "all prior dates",
+            "missing_value_handling": "9999 denotes no prior dated patient-provider claim.",
+        },
+        "same_provider_previous_claims": {
+            "exact_definition": "Count of claims for the same patient-provider pair on strictly earlier claim dates.",
+            "grouping_keys": "patient_id, provider_id",
+            "time_window": "all prior dates",
+            "missing_value_handling": "0 denotes no prior patient-provider claim.",
+        },
+        "days_since_same_procedure": {
+            "exact_definition": "Calendar days since the patient's latest strictly earlier claim with the identical complete procedure_signature.",
+            "grouping_keys": "patient_id, procedure_signature",
+            "time_window": "all prior dates",
+            "missing_value_handling": "9999 denotes no prior matching non-empty signature.",
+        },
+        "rolling_patient_avg_points": {
+            "exact_definition": "Mean claim_total_points over all claims for the patient on strictly earlier dates.",
+            "grouping_keys": "patient_id",
+            "time_window": "all prior dates",
+            "missing_value_handling": "0 when no prior claim exists.",
+        },
+        "provider_month_end_billing_ratio": {
+            "exact_definition": "Mean month_end_flag for the provider over claims on strictly earlier dates.",
+            "source_tables": "claims",
+            "grouping_keys": "provider_id",
+            "time_window": "all prior dates",
+            "missing_value_handling": "0 when no prior provider claim exists.",
+        },
+        "claim_amount_zscore_by_provider": {
+            "exact_definition": "Population z-score of current claim_total_points against the provider's claims on strictly earlier dates.",
+            "grouping_keys": "provider_id",
+            "time_window": "all prior dates",
+            "missing_value_handling": "0 when no prior peer rows or prior variance is zero.",
+        },
+        "claim_amount_zscore_by_specialty": {
+            "exact_definition": "Population z-score of current claim_total_points against claims with the same provider_specialty on strictly earlier dates.",
+            "source_tables": "claims,provider_specialties",
+            "grouping_keys": "provider_specialty",
+            "time_window": "all prior dates",
+            "missing_value_handling": "0 when no prior peer rows or prior variance is zero.",
+        },
+        "claim_amount_zscore_by_diagnosis": {
+            "exact_definition": "Population z-score of current claim_total_points against claims with the same primary_diagnosis_group on strictly earlier dates.",
+            "grouping_keys": "primary_diagnosis_group",
+            "time_window": "all prior dates",
+            "missing_value_handling": "0 when no prior peer rows or prior variance is zero.",
+        },
+        "provider_peer_zscore_total_points": {
+            "exact_definition": "Deprecated ambiguous alias of specialty_peer_zscore_total_points_prior; retained only for backward-compatible reading.",
+            "source_tables": "claims,provider_specialties",
+            "grouping_keys": "provider_specialty",
+            "time_window": "all prior dates",
+            "missing_value_handling": "0 when no prior peer rows or prior variance is zero; explicitly excluded from model input.",
+        },
+        "specialty_peer_zscore_total_points_prior": {
+            "exact_definition": "Alias of claim_amount_zscore_by_specialty with an explicit prior specialty-peer name.",
+            "source_tables": "claims,provider_specialties",
+            "grouping_keys": "provider_specialty",
+            "time_window": "all prior dates",
+            "missing_value_handling": "0 when no prior peer rows or prior variance is zero.",
+        },
+        "dpc_los_peer_zscore": {
+            "exact_definition": "Population z-score of current DPC length of stay against DPC claims in the same MDC on strictly earlier dates.",
+            "grouping_keys": "dpc_mdc; has_dpc=1",
+            "time_window": "all prior DPC dates",
+            "missing_value_handling": "0 for non-DPC claims, no prior peers, or zero prior variance.",
+        },
+        "dpc_points_peer_zscore": {
+            "exact_definition": "Population z-score of current total_dpc_points against DPC claims in the same MDC on strictly earlier dates.",
+            "grouping_keys": "dpc_mdc; has_dpc=1",
+            "time_window": "all prior DPC dates",
+            "missing_value_handling": "0 for non-DPC claims, no prior peers, or zero prior variance.",
+        },
+        "provider_peer_zscore_drug_days_supply": {
+            "exact_definition": "Deprecated compatibility placeholder; no drug-days-supply aggregate is constructed.",
+            "source_tables": "none (not constructed)",
+            "grouping_keys": "none",
+            "time_window": "none",
+            "missing_value_handling": "Always 0 and explicitly excluded from model input.",
+        },
+        "provider_dpc_upcoding_rate_prior": {
+            "exact_definition": "Deprecated compatibility placeholder; adjudicated prior upcoding labels are unavailable and label-derived history is prohibited.",
+            "source_tables": "none (not constructed)",
+            "grouping_keys": "none",
+            "time_window": "none",
+            "missing_value_handling": "Always 0 and explicitly excluded from model input.",
+        },
+        "provider_duplicate_near_match_rate_prior": {
+            "exact_definition": "Deprecated compatibility placeholder; adjudicated prior duplicate labels are unavailable and label-derived history is prohibited.",
+            "source_tables": "none (not constructed)",
+            "grouping_keys": "none",
+            "time_window": "none",
+            "missing_value_handling": "Always 0 and explicitly excluded from model input.",
+        },
+        "shared_patient_count_with_peer_providers_prior": {
+            "exact_definition": "Deprecated ambiguous alias of max_shared_patient_edge_weight_prior; retained only for backward-compatible reading.",
+            "grouping_keys": "projected provider edge",
+            "time_window": "all strictly prior dates",
+            "missing_value_handling": "0 when the provider has no projected neighbor; explicitly excluded from model input.",
+        },
+        "patient_provider_distance_proxy": {
+            "exact_definition": "Static distance_proxy attached to the current patient-provider pair from provider_patient_edges; it is not a graph-distance algorithm.",
+            "source_tables": "provider_patient_edges",
+            "grouping_keys": "patient_id, provider_id",
+            "time_window": "static pair attribute",
+            "missing_value_handling": "0 when the pair has no distance_proxy entry.",
+        },
+    }
+    if feature_name in overrides:
+        spec.update(overrides[feature_name])
+
+    window_definitions = {
+        "claims_last_7d": ("patient_id", 7, "Count of the patient's claims"),
+        "claims_last_30d": ("patient_id", 30, "Count of the patient's claims"),
+        "claims_last_90d": ("patient_id", 90, "Count of the patient's claims"),
+        "patient_claim_count_30d": ("patient_id", 30, "Count of the patient's claims"),
+        "patient_claim_count_90d": ("patient_id", 90, "Count of the patient's claims"),
+        "provider_claim_count_30d": ("provider_id", 30, "Count of the provider's claims"),
+        "provider_claim_count_90d": ("provider_id", 90, "Count of the provider's claims"),
+        "patient_unique_providers_90d": ("patient_id", 90, "Distinct providers used by the patient"),
+        "patient_total_points_90d": ("patient_id", 90, "Sum of claim_total_points for the patient"),
+        "provider_unique_patients_90d": ("provider_id", 90, "Distinct patients seen by the provider"),
+        "provider_avg_claim_points_90d": ("provider_id", 90, "Mean claim_total_points for the provider"),
+        "rolling_provider_avg_points": ("provider_id", 90, "Mean claim_total_points for the provider"),
+        "same_procedure_last_14d": ("patient_id, procedure_signature", 14, "Prior matching procedure-signature claim count"),
+        "same_drug_last_30d": ("patient_id, drug_signature", 30, "Prior matching drug-signature claim count"),
+    }
+    if feature_name in window_definitions:
+        keys, days, definition = window_definitions[feature_name]
+        window_source = (
+            "claim_procedures,claims" if "procedure" in feature_name
+            else "claim_drugs,claims" if "drug" in feature_name
+            else "claims"
+        )
+        spec.update(
+            {
+                "exact_definition": f"{definition} in [t-{days} days, t), excluding every claim dated t.",
+                "source_tables": window_source,
+                "grouping_keys": keys,
+                "time_window": f"[t-{days} calendar days, t)",
+                "missing_value_handling": "0 when the prior window is empty.",
+            }
+        )
+
+    temporal = feature_name in overrides and feature_name in {
+        "days_since_previous_claim", "days_since_same_provider", "same_provider_previous_claims",
+        "days_since_same_procedure", "rolling_patient_avg_points", "provider_month_end_billing_ratio",
+        "claim_amount_zscore_by_provider", "claim_amount_zscore_by_specialty",
+        "claim_amount_zscore_by_diagnosis", "provider_peer_zscore_total_points",
+        "specialty_peer_zscore_total_points_prior",
+        "dpc_los_peer_zscore", "dpc_points_peer_zscore",
+    }
+    temporal = temporal or feature_name in window_definitions or feature_name == "provider_peer_zscore_procedure_count"
+    if feature_name == "provider_peer_zscore_procedure_count":
+        spec.update(
+            {
+                "exact_definition": "Population z-score of current procedure_count against the provider's claims on strictly earlier dates.",
+                "source_tables": "claim_procedures,claims",
+                "grouping_keys": "provider_id",
+                "time_window": "all prior dates",
+                "missing_value_handling": "0 when no prior rows or prior variance is zero.",
+            }
+        )
+    if temporal:
+        spec["same_day_policy"] = _PRIOR_DAY_POLICY
+        spec["prior_only_flag"] = True
+
+    graph_prior = feature_name in {
+        "provider_degree_prior", "patient_degree_prior", "weighted_provider_degree_prior",
+        "provider_pagerank_prior", "provider_betweenness_prior", "provider_clustering_projected_prior",
+        "max_shared_patient_edge_weight_prior", "shared_patient_count_with_peer_providers_prior", "provider_community_id_prior",
+        "community_density_prior", "suspicious_bridge_score_prior", "patient_provider_edge_age_days",
+        "patient_provider_repeat_count_prior", "patient_provider_visit_count_prior",
+        "patient_provider_continuity_score", "provider_patient_degree", "shared_patient_cluster_score",
+        "provider_graph_degree", "provider_graph_betweenness", "provider_graph_clustering_coefficient",
+        "provider_collusion_score", "provider_community_id",
+    }
+    if graph_prior:
+        spec.update(
+            {
+                "source_tables": "claims",
+                "grouping_keys": "temporal bipartite patient_id-provider_id graph and projected provider graph",
+                "time_window": "all prior dates; PageRank/betweenness/clustering/component values use lagged monthly snapshots",
+                "same_day_policy": _GRAPH_SNAPSHOT_POLICY,
+                "prior_only_flag": True,
+                "missing_value_handling": "0 for absent counts/scores; -1 for a provider absent from the latest component snapshot.",
+            }
+        )
+    graph_definitions = {
+        "provider_degree_prior": "Bipartite provider degree: number of distinct patients linked to the provider on strictly earlier dates.",
+        "patient_degree_prior": "Bipartite patient degree: number of distinct providers linked to the patient on strictly earlier dates.",
+        "weighted_provider_degree_prior": "Claim-count-weighted bipartite provider degree on strictly earlier dates.",
+        "provider_pagerank_prior": "Weighted PageRank from 50 power iterations with damping 0.85 on the lagged projected provider graph, with shared-patient counts as edge weights.",
+        "provider_betweenness_prior": "Normalized unweighted Brandes shortest-path betweenness on the lagged projected provider graph; 64 deterministic source pivots are used above 64 nodes.",
+        "provider_clustering_projected_prior": "Unweighted local clustering coefficient on the lagged projected provider graph.",
+        "provider_community_id_prior": "Deterministic connected-component identifier on the lagged projected provider graph.",
+        "community_density_prior": "Undirected edge density of the provider's connected component on the lagged projected graph.",
+        "max_shared_patient_edge_weight_prior": "Maximum shared-patient edge weight from the provider to any projected-graph peer on strictly earlier dates.",
+        "patient_provider_edge_age_days": "Calendar age in days of the patient-provider edge from its first strictly earlier claim.",
+        "patient_provider_repeat_count_prior": "Number of claims for the patient-provider edge on strictly earlier dates.",
+        "patient_provider_visit_count_prior": "Alias of patient_provider_repeat_count_prior.",
+        "patient_provider_continuity_score": "Prior patient-provider claim count divided by all prior claims for the patient.",
+        "provider_patient_degree": "Alias of the prior bipartite provider degree (distinct prior patients).",
+        "shared_patient_cluster_score": "Maximum shared-patient projected edge weight divided by prior bipartite provider degree.",
+        "provider_graph_degree": "Projected-provider degree on the lagged projected graph.",
+        "provider_graph_betweenness": "Alias of provider_betweenness_prior using the actual graph algorithm.",
+        "provider_graph_clustering_coefficient": "Alias of provider_clustering_projected_prior using the actual graph algorithm.",
+        "provider_community_id": "Alias of provider_community_id_prior using deterministic connected components.",
+        "suspicious_bridge_score_prior": "Documented bridge heuristic: betweenness × (1-clustering) × log1p(max shared-patient weight + bipartite provider degree).",
+        "provider_collusion_score": "Alias of suspicious_bridge_score_prior; a heuristic score, not a graph algorithm or fraud label.",
+    }
+    if feature_name in graph_definitions:
+        spec["exact_definition"] = graph_definitions[feature_name]
+    manuscript_aliases = {
+        "seasonality_month": "claim_month",
+        "episode_day_index": "days_since_episode_start",
+        "patient_claim_count_30d": "claims_last_30d",
+        "patient_claim_count_90d": "claims_last_90d",
+        "rolling_provider_avg_points": "provider_avg_claim_points_90d",
+        "provider_peer_zscore_total_points": "specialty_peer_zscore_total_points_prior",
+        "shared_patient_count_with_peer_providers_prior": "max_shared_patient_edge_weight_prior",
+        "patient_provider_visit_count_prior": "patient_provider_repeat_count_prior",
+        "provider_patient_degree": "provider_degree_prior",
+        "provider_graph_betweenness": "provider_betweenness_prior",
+        "provider_graph_clustering_coefficient": "provider_clustering_projected_prior",
+        "provider_collusion_score": "suspicious_bridge_score_prior",
+        "provider_community_id": "provider_community_id_prior",
+    }
+    if feature_name in manuscript_aliases:
+        spec["manuscript_name"] = manuscript_aliases[feature_name]
+    return spec
+
+
+def _current_feature_spec(feature_name: str) -> dict[str, object]:
+    """Return exact lineage for non-historical mart columns."""
+
+    definitions: dict[str, tuple[str, str, str, str]] = {
+        "claim_id": (
+            "Claim primary key copied from claims.claim_id; excluded from model input.",
+            "claims", "claim_id", "No imputation is applied.",
+        ),
+        "patient_id": (
+            "Patient foreign key copied from claims.patient_id; excluded from model input.",
+            "claims", "claim_id", "No imputation is applied.",
+        ),
+        "provider_id": (
+            "Provider foreign key copied from claims.provider_id; excluded from model input.",
+            "claims", "claim_id", "No imputation is applied.",
+        ),
+        "episode_id": (
+            "Episode foreign key copied from claims.episode_id; excluded from model input.",
+            "claims", "claim_id", "No imputation is applied.",
+        ),
+        "claim_date": (
+            "Current claim date normalized to YYYY-MM-DD; retained for splitting and excluded from model input.",
+            "claims", "claim_id", "Unparseable dates remain missing before CSV serialization.",
+        ),
+        "care_setting": (
+            "Care setting copied from claims.care_setting for the current claim.",
+            "claims", "claim_id", "Missing values are filled with 0 in the final mart.",
+        ),
+        "claim_type": (
+            "Claim type copied from claims.claim_type for the current claim.",
+            "claims", "claim_id", "Missing values are filled with 0 in the final mart.",
+        ),
+        "claim_total_points": (
+            "Numeric claims.total_points for the current claim.",
+            "claims", "claim_id", "Missing or non-numeric values are filled with 0.",
+        ),
+        "claim_total_yen": (
+            "Numeric claims.total_yen, falling back to claims.total_cost_yen, for the current claim.",
+            "claims", "claim_id", "Missing or non-numeric values are filled with 0.",
+        ),
+        "claim_month": (
+            "Calendar month from claims.claim_month, falling back to the parsed current claim date.",
+            "claims", "claim_id", "The normalized month is stored as an integer.",
+        ),
+        "claim_day_of_week": (
+            "Parsed current claim date weekday encoded Monday=0 through Sunday=6.",
+            "claims", "claim_id", "An unparseable claim date is encoded as 0.",
+        ),
+        "month_end_flag": (
+            "Indicator equal to 1 when the current claim date day-of-month is at least 25, otherwise 0.",
+            "claims", "claim_id", "An unparseable claim date is encoded as 0.",
+        ),
+        "procedure_count": (
+            "Number of claim_procedures rows linked to the current claim_id.",
+            "claim_procedures,claims", "claim_id", "0 when no procedure row exists.",
+        ),
+        "drug_count": (
+            "Number of claim_drugs rows linked to the current claim_id.",
+            "claim_drugs,claims", "claim_id", "0 when no drug row exists.",
+        ),
+        "diagnosis_count": (
+            "Number of claim_diagnoses rows linked to the current claim_id.",
+            "claim_diagnoses,claims", "claim_id", "0 when no diagnosis row exists.",
+        ),
+        "has_dpc": (
+            "Indicator equal to 1 when claim_dpc contains the current claim_id, otherwise 0.",
+            "claim_dpc,claims", "claim_id", "0 when no DPC row exists.",
+        ),
+        "procedure_points_ratio": (
+            "Current claims.procedure_points divided by claim_total_points, clipped to [0,1].",
+            "claims", "claim_id", "0 when either input is missing or claim_total_points is 0.",
+        ),
+        "drug_points_ratio": (
+            "Current claims.drug_points divided by claim_total_points, clipped to [0,1].",
+            "claims", "claim_id", "0 when either input is missing or claim_total_points is 0.",
+        ),
+        "dpc_points_ratio": (
+            "Current claims.dpc_points divided by claim_total_points, clipped to [0,1].",
+            "claims", "claim_id", "0 when either input is missing or claim_total_points is 0.",
+        ),
+        "patient_age": (
+            "Patient age copied from patients.age through the current claim patient_id.",
+            "patients,claims", "patient_id", "Missing joined values are filled with 0.",
+        ),
+        "patient_sex": (
+            "Patient sex copied from patients.sex through the current claim patient_id.",
+            "patients,claims", "patient_id", "Missing joined values are filled with 0.",
+        ),
+        "patient_prefecture": (
+            "Patient prefecture copied from patients.prefecture through the current claim patient_id.",
+            "patients,claims", "patient_id", "Missing joined values are filled with 0.",
+        ),
+        "chronic_risk_score": (
+            "Static patients.chronic_risk_score joined through the current claim patient_id.",
+            "patients,claims", "patient_id", "Missing joined values are filled with 0.",
+        ),
+        "comorbidity_score": (
+            "Static patients.comorbidity_score joined through the current claim patient_id.",
+            "patients,claims", "patient_id", "Missing joined values are filled with 0.",
+        ),
+        "provider_type": (
+            "Provider type copied from providers.provider_type through the current claim provider_id.",
+            "providers,claims", "provider_id", "Missing joined values are filled with 0.",
+        ),
+        "provider_prefecture": (
+            "Provider prefecture copied from providers.prefecture through the current claim provider_id.",
+            "providers,claims", "provider_id", "Missing joined values are filled with 0.",
+        ),
+        "provider_specialty_count": (
+            "Static providers.specialty_count joined through the current claim provider_id.",
+            "providers,claims", "provider_id", "Missing joined values are filled with 0.",
+        ),
+        "provider_capacity_score": (
+            "Static providers.capacity_score joined through the current claim provider_id.",
+            "providers,claims", "provider_id", "Missing joined values are filled with 0.",
+        ),
+        "provider_risk_score": (
+            "Static providers.provider_risk_score joined through the current claim provider_id.",
+            "providers,claims", "provider_id", "Missing joined values are filled with 0.",
+        ),
+        "episode_start_date": (
+            "Episode start date copied from episodes.episode_start_date; excluded as a raw date.",
+            "episodes,claims", "episode_id", "Missing joined values are filled with 0 in the final mart.",
+        ),
+        "episode_type": (
+            "Episode type copied from episodes.episode_type through the current claim episode_id.",
+            "episodes,claims", "episode_id", "Missing joined values are filled with 0.",
+        ),
+        "duration_days": (
+            "Completed episode duration copied from episodes.duration_days (episode_end_date minus episode_start_date); excluded because the end can follow the current claim date.",
+            "episodes,claims", "episode_id", "Missing joined values are filled with 0; never included in model input.",
+        ),
+        "is_chronic": (
+            "Episode chronic indicator copied from episodes.is_chronic through the current claim episode_id.",
+            "episodes,claims", "episode_id", "Missing joined values are filled with 0.",
+        ),
+        "is_surgical": (
+            "Episode surgical indicator copied from episodes.is_surgical through the current claim episode_id.",
+            "episodes,claims", "episode_id", "Missing joined values are filled with 0.",
+        ),
+        "is_emergency": (
+            "Episode emergency indicator copied from episodes.is_emergency through the current claim episode_id.",
+            "episodes,claims", "episode_id", "Missing joined values are filled with 0.",
+        ),
+        "days_since_episode_start": (
+            "Non-negative calendar days from episodes.episode_start_date to the current claim date.",
+            "episodes,claims", "episode_id", "0 when either date is missing or the difference is negative.",
+        ),
+        "dpc_mdc": (
+            "Current claim_dpc.mdc_code joined by claim_id.",
+            "claim_dpc,claims", "claim_id", "0 when no DPC value exists.",
+        ),
+        "dpc_base_points": (
+            "Current claim_dpc.base_points joined by claim_id.",
+            "claim_dpc,claims", "claim_id", "0 when no DPC value exists.",
+        ),
+        "dpc_total_points": (
+            "Current claim_dpc.total_dpc_points joined by claim_id.",
+            "claim_dpc,claims", "claim_id", "0 when no DPC value exists.",
+        ),
+        "dpc_period": (
+            "Current claim_dpc.dpc_period joined by claim_id.",
+            "claim_dpc,claims", "claim_id", "0 when no DPC value exists.",
+        ),
+        "dpc_los": (
+            "Current claim_dpc.length_of_stay joined by claim_id.",
+            "claim_dpc,claims", "claim_id", "0 when no DPC value exists.",
+        ),
+        "dpc_severity_flag": (
+            "Current claim_dpc.severity_flag joined by claim_id.",
+            "claim_dpc,claims", "claim_id", "0 when no DPC value exists.",
+        ),
+        "dpc_comorbidity_flag": (
+            "Current claim_dpc.comorbidity_flag joined by claim_id.",
+            "claim_dpc,claims", "claim_id", "0 when no DPC value exists.",
+        ),
+        "dpc_surgery_flag": (
+            "Current claim_dpc.surgery_flag joined by claim_id.",
+            "claim_dpc,claims", "claim_id", "0 when no DPC value exists.",
+        ),
+        "is_fraud": (
+            "Binary claim label equal to 1 when fraud_labels contains at least one row for claim_id; excluded from X.",
+            "fraud_labels,claims", "claim_id", "0 when no label row exists.",
+        ),
+        "fraud_amount_yen": (
+            "Sum of fraud_labels.fraud_amount_yen rows for claim_id; excluded from X.",
+            "fraud_labels,claims", "claim_id", "0 when no label row exists.",
+        ),
+        "fraud_type_label": (
+            "Sorted distinct fraud_labels.fraud_type values for claim_id joined with `|`; excluded from X.",
+            "fraud_labels,claims", "claim_id", "Empty string when no label row exists.",
+        ),
+    }
+    if feature_name not in definitions:
+        return {}
+    definition, source_tables, grouping_keys, missing = definitions[feature_name]
+    return {
+        "exact_definition": definition,
+        "source_tables": source_tables,
+        "grouping_keys": grouping_keys,
+        "missing_value_handling": missing,
+    }
 
 
 def _source_tables_for_feature(feature_name: str) -> str:

@@ -1,0 +1,18 @@
+profile_version: "v12_quantitative_separate_scopes"
+strict_age_compatibility: true
+strict_sex_compatibility: true
+separate_clean_injected_validation: true
+provider_source_exact_match_max: 0
+fidelity_thresholds:
+  patient_age_distribution:
+    js_divergence_warn: 0.10
+    js_divergence_fail: 0.20
+  sex_distribution:
+    js_divergence_warn: 0.02
+    js_divergence_fail: 0.05
+  prefecture_distribution:
+    js_divergence_warn: 0.15
+    js_divergence_fail: 0.30
+  monthly_claim_distribution:
+    js_divergence_warn: 0.15
+    js_divergence_fail: 0.30

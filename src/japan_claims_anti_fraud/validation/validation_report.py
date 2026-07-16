@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -19,6 +20,8 @@ from japan_claims_anti_fraud.validation.temporal_validation import validate_temp
 def build_validation_report(run_dir: str | Path, output_json: str | Path | None = None) -> dict[str, object]:
     run_dir = Path(run_dir)
     tables = {path.stem: pd.read_csv(path) for path in run_dir.glob("*.csv") if path.name not in {"validation_report.csv", "distribution_summary.csv"}}
+    dataset_kind = "fraud_injected" if "fraud_labels" in tables and not tables["fraud_labels"].empty else "clean"
+    provider_linkage = _resolve_provider_linkage_evidence(run_dir, tables)
     reports = [
         validate_structure(tables),
         validate_billing_consistency(
@@ -31,7 +34,7 @@ def build_validation_report(run_dir: str | Path, output_json: str | Path | None 
         validate_clinical_plausibility(
             tables["patients"], tables["claims"], tables["claim_diagnoses"],
             tables["claim_procedures"], tables["claim_drugs"], tables["claim_dpc"],
-            strict_age=False,
+            strict_age=True,
             fraud_labels=tables.get("fraud_labels"),
         ),
         validate_temporal_consistency(tables["claims"], tables["episodes"]),
@@ -45,17 +48,25 @@ def build_validation_report(run_dir: str | Path, output_json: str | Path | None 
             tables["patients"],
             providers=tables.get("providers"),
             claims=tables.get("claims"),
-        ).to_dict(orient="records")
+            provider_specialties=tables.get("provider_specialties"),
+            provider_linkage=provider_linkage,
+        )
         if "patients" in tables
-        else []
+        else pd.DataFrame()
     )
-    report_df = pd.concat(reports, ignore_index=True)
+    report_df = pd.concat([*reports, privacy.assign(family="privacy")], ignore_index=True, sort=False)
+    report_df = _apply_evidence_hierarchy(report_df)
+    report_df["dataset_scope"] = dataset_kind
+    if not privacy.empty:
+        privacy = privacy.assign(dataset_scope=dataset_kind)
     blocking = report_df["status"].isin({"FAIL"}).any()
     result = {
         "validation_status": "FAIL" if blocking else "PASS",
+        "dataset_kind": dataset_kind,
+        "strict_age_sex": True,
         "summary_counts": _summary_counts(report_df),
         "checks": report_df.to_dict(orient="records"),
-        "privacy": privacy,
+        "privacy": privacy.to_dict(orient="records"),
     }
     if output_json is not None:
         output_json = Path(output_json)
@@ -64,10 +75,323 @@ def build_validation_report(run_dir: str | Path, output_json: str | Path | None 
         report_df.to_csv(output_json.with_suffix(".csv"), index=False, encoding="utf-8-sig")
         _write_human_validation_report(report_df, result, output_json.with_suffix(".md"))
         _write_domain_reports(report_df, output_json.parent, run_dir)
-        if privacy:
-            pd.DataFrame(privacy).to_csv(output_json.parent / "privacy_report.csv", index=False, encoding="utf-8-sig")
-            pd.DataFrame(privacy).to_csv(output_json.parent / "privacy_validation_report.csv", index=False, encoding="utf-8-sig")
+        if not privacy.empty:
+            privacy.to_csv(output_json.parent / "privacy_report.csv", index=False, encoding="utf-8-sig")
+            privacy.to_csv(output_json.parent / "privacy_validation_report.csv", index=False, encoding="utf-8-sig")
     return result
+
+
+def _resolve_provider_linkage_evidence(
+    run_dir: Path,
+    tables: dict[str, pd.DataFrame],
+) -> pd.DataFrame | None:
+    """Return only provenance-bound provider linkage evidence.
+
+    A diagnostic CSV is not trustworthy on its own: it may have been produced
+    for a different provider sample or an older public reference.  A colocated
+    manifest must bind the public reference, synthetic provider tables, and the
+    diagnostic by SHA-256 and row count.  The sole inheritance exception is a
+    ``fraud_injected`` child, because claim mutation leaves its byte-identical
+    provider tables unchanged; those child tables are still checked against the
+    parent manifest before parent evidence is accepted.
+    """
+
+    del tables  # On-disk bytes, rather than already parsed frames, are authoritative.
+    run_dir = Path(run_dir)
+    colocated = _validated_provider_linkage_evidence(
+        manifest_path=run_dir / "provider_linkage_manifest.json",
+        diagnostics_path=run_dir / "provider_linkage_diagnostics.csv",
+        provider_dir=run_dir,
+    )
+    if colocated is not None:
+        return colocated
+
+    if run_dir.name != "fraud_injected":
+        return None
+    inherited = _validated_provider_linkage_evidence(
+        manifest_path=run_dir.parent / "provider_linkage_manifest.json",
+        diagnostics_path=run_dir.parent / "provider_linkage_diagnostics.csv",
+        provider_dir=run_dir,
+    )
+    if inherited is not None:
+        return inherited
+    return None
+
+
+def _validated_provider_linkage_evidence(
+    *,
+    manifest_path: Path,
+    diagnostics_path: Path,
+    provider_dir: Path,
+) -> pd.DataFrame | None:
+    if not manifest_path.is_file() or not diagnostics_path.is_file():
+        return None
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(manifest, dict) or manifest.get("reference_scope") != "full_public_source":
+        return None
+
+    descriptors = {
+        "synthetic_providers": (provider_dir / "providers.csv", "providers.csv"),
+        "provider_specialties": (
+            provider_dir / "provider_specialties.csv",
+            "provider_specialties.csv",
+        ),
+        "diagnostics": (diagnostics_path, "provider_linkage_diagnostics.csv"),
+    }
+    for key, (path, expected_name) in descriptors.items():
+        if not _csv_descriptor_matches(path, manifest.get(key), expected_name):
+            return None
+
+    source = manifest.get("source_reference")
+    if not _valid_descriptor_values(source, require_positive_rows=True):
+        return None
+    source_rows = _descriptor_rows(source)
+    synthetic_rows = _descriptor_rows(manifest.get("synthetic_providers"))
+    if source_rows is None or synthetic_rows is None or source_rows < synthetic_rows:
+        return None
+    if not _available_source_reference_matches(source, manifest_path.parent):
+        return None
+
+    try:
+        evidence = pd.read_csv(diagnostics_path)
+        providers = pd.read_csv(provider_dir / "providers.csv", dtype={"provider_id": "string"})
+        specialties = pd.read_csv(
+            provider_dir / "provider_specialties.csv", dtype={"provider_id": "string"}
+        )
+    except (OSError, UnicodeDecodeError, pd.errors.ParserError, pd.errors.EmptyDataError):
+        return None
+    if evidence.empty or providers.empty or specialties.empty:
+        return None
+    if not _provider_tables_are_consistent(providers, specialties):
+        return None
+    if not _diagnostic_semantics_match_manifest(evidence, manifest):
+        return None
+    return evidence
+
+
+def _valid_descriptor_values(
+    descriptor: object,
+    *,
+    require_positive_rows: bool = False,
+) -> bool:
+    if not isinstance(descriptor, dict):
+        return False
+    digest = descriptor.get("sha256")
+    if not isinstance(digest, str) or len(digest) != 64:
+        return False
+    try:
+        int(digest, 16)
+    except ValueError:
+        return False
+    rows = _descriptor_rows(descriptor)
+    if rows is None or rows < (1 if require_positive_rows else 0):
+        return False
+    return True
+
+
+def _descriptor_rows(descriptor: object) -> int | None:
+    if not isinstance(descriptor, dict):
+        return None
+    value = descriptor.get("rows")
+    if isinstance(value, bool):
+        return None
+    try:
+        rows = int(value)
+    except (TypeError, ValueError):
+        return None
+    if rows < 0 or value != rows:
+        return None
+    return rows
+
+
+def _csv_descriptor_matches(
+    path: Path,
+    descriptor: object,
+    expected_name: str,
+) -> bool:
+    if not path.is_file() or not _valid_descriptor_values(descriptor):
+        return False
+    assert isinstance(descriptor, dict)
+    declared_name = descriptor.get("file")
+    if declared_name is not None and declared_name != expected_name:
+        return False
+    return (
+        _sha256_file(path) == str(descriptor["sha256"]).lower()
+        and _csv_row_count(path) == _descriptor_rows(descriptor)
+    )
+
+
+def _available_source_reference_matches(source: object, manifest_dir: Path) -> bool:
+    """Verify the public source when present, while supporting data-free releases."""
+
+    assert isinstance(source, dict)
+    declared_name = source.get("file")
+    if declared_name is None:
+        return True
+    if not isinstance(declared_name, str) or not declared_name or Path(declared_name).name != declared_name:
+        return False
+    project_root = Path(__file__).resolve().parents[3]
+    candidates = [manifest_dir / declared_name, project_root / "data" / declared_name]
+    existing = next((path for path in candidates if path.is_file()), None)
+    if existing is None:
+        return True
+    return (
+        _sha256_file(existing) == str(source["sha256"]).lower()
+        and _csv_row_count(existing) == _descriptor_rows(source)
+    )
+
+
+def _provider_tables_are_consistent(
+    providers: pd.DataFrame,
+    specialties: pd.DataFrame,
+) -> bool:
+    if "provider_id" not in providers or "provider_id" not in specialties:
+        return False
+    provider_ids = providers["provider_id"].dropna().astype(str)
+    specialty_ids = specialties["provider_id"].dropna().astype(str)
+    if provider_ids.empty or provider_ids.duplicated().any():
+        return False
+    return set(specialty_ids) == set(provider_ids)
+
+
+def _diagnostic_semantics_match_manifest(
+    evidence: pd.DataFrame,
+    manifest: dict[str, object],
+) -> bool:
+    required_columns = {
+        "metric",
+        "denominator",
+        "reference_scope",
+        "source_reference_sha256",
+        "source_reference_rows",
+    }
+    if not required_columns.issubset(evidence.columns):
+        return False
+    required_metrics = {
+        "provider_source_exact_match_count",
+        "provider_source_exact_match_rate",
+    }
+    if not required_metrics.issubset(set(evidence["metric"].astype(str))):
+        return False
+    source = manifest["source_reference"]
+    assert isinstance(source, dict)
+    source_hash = str(source["sha256"]).lower()
+    source_rows = _descriptor_rows(source)
+    scope_matches = evidence["reference_scope"].fillna("").astype(str).eq(
+        "full_public_source"
+    ).all()
+    hash_matches = evidence["source_reference_sha256"].fillna("").astype(str).str.lower().eq(
+        source_hash
+    ).all()
+    declared_rows = pd.to_numeric(evidence["source_reference_rows"], errors="coerce")
+    row_binding_matches = declared_rows.notna().all() and declared_rows.eq(source_rows).all()
+    expected_provider_rows = _descriptor_rows(manifest["synthetic_providers"])
+    exact_rows = evidence[evidence["metric"].astype(str).isin(required_metrics)]
+    denominators = pd.to_numeric(exact_rows["denominator"], errors="coerce")
+    denominator_matches = denominators.notna().all() and denominators.eq(
+        expected_provider_rows
+    ).all()
+    return bool(scope_matches and hash_matches and row_binding_matches and denominator_matches)
+
+
+def _csv_row_count(path: Path) -> int:
+    try:
+        with path.open("rb") as handle:
+            return max(sum(1 for _ in handle) - 1, 0)
+    except OSError:
+        return -1
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _apply_evidence_hierarchy(report: pd.DataFrame) -> pd.DataFrame:
+    """Normalize validator rows into the quantitative v12 evidence contract."""
+
+    out = report.copy()
+    if "evidence_class" not in out.columns:
+        out["evidence_class"] = ""
+    family = out.get("family", pd.Series("", index=out.index)).fillna("").astype(str)
+    class_by_family = {
+        "structural": "internal_structural_integrity",
+        "billing": "internal_billing_consistency",
+        "clinical": "internal_clinical_rule_consistency",
+        "temporal": "internal_temporal_consistency",
+        "graph": "internal_graph_consistency",
+        "fraud": "fraud_plan_mutation_reconciliation",
+        "privacy": "privacy_release_governance",
+    }
+    default_class = family.map(lambda value: class_by_family.get(value, "internal_integrity"))
+    out["evidence_class"] = out["evidence_class"].fillna("").astype(str)
+    out.loc[out["evidence_class"].eq(""), "evidence_class"] = default_class
+    if "numerator" not in out.columns:
+        out["numerator"] = pd.NA
+    if "denominator" not in out.columns:
+        out["denominator"] = pd.NA
+    failed = pd.to_numeric(
+        out.get("rows_failed", pd.Series(0, index=out.index)),
+        errors="coerce",
+    ).fillna(0)
+    denominator = pd.to_numeric(out["denominator"], errors="coerce")
+    checked = pd.to_numeric(
+        out.get("rows_checked", pd.Series(pd.NA, index=out.index)),
+        errors="coerce",
+    )
+    inferred_denominator = denominator.where(denominator.notna(), checked)
+    inferred_denominator = inferred_denominator.where(inferred_denominator.notna(), failed)
+    out["denominator"] = inferred_denominator.fillna(0).astype(int)
+    inferred_numerator = (out["denominator"] - failed).clip(lower=0)
+    out["numerator"] = pd.to_numeric(out["numerator"], errors="coerce").where(
+        pd.to_numeric(out["numerator"], errors="coerce").notna(),
+        inferred_numerator,
+    )
+    if "threshold" not in out.columns:
+        out["threshold"] = ""
+    out["threshold"] = out["threshold"].fillna("")
+    internal_threshold = out["threshold"].astype(str).eq("") & out["evidence_class"].str.startswith(
+        ("internal_", "fraud_plan_")
+    )
+    out.loc[internal_threshold, "threshold"] = 1.0
+    if "value" not in out.columns:
+        out["value"] = pd.NA
+    quantitative_value = pd.to_numeric(out.get("metric_value"), errors="coerce") if "metric_value" in out.columns else pd.Series(pd.NA, index=out.index)
+    fallback_value = out["numerator"].div(out["denominator"].where(out["denominator"].ne(0)))
+    quantitative_value = quantitative_value.where(quantitative_value.notna(), fallback_value)
+    missing_value = out["value"].isna()
+    out.loc[missing_value, "value"] = quantitative_value.loc[missing_value]
+    if "reference_source" not in out.columns:
+        out["reference_source"] = ""
+    out["reference_source"] = out["reference_source"].fillna("")
+    missing_source = out["reference_source"].astype(str).eq("")
+    out.loc[missing_source & family.eq("privacy"), "reference_source"] = (
+        "synthetic quasi-identifiers and provider source-linkage diagnostics"
+    )
+    out.loc[missing_source & ~family.eq("privacy"), "reference_source"] = (
+        "generated relational tables and configured software rules"
+    )
+    if "interpretation" not in out.columns:
+        out["interpretation"] = ""
+    out["interpretation"] = out["interpretation"].fillna("")
+    empty = out["interpretation"].astype(str).eq("")
+    check = out.get("check", out.get("metric", pd.Series("validation check", index=out.index))).fillna("validation check")
+    out.loc[empty, "interpretation"] = check.loc[empty].map(
+        lambda value: f"Software-validation result for {value}; this does not by itself establish external realism."
+    )
+    if "directly_targeted" not in out.columns:
+        out["directly_targeted"] = False
+    else:
+        out["directly_targeted"] = out["directly_targeted"].map(
+            lambda value: bool(value) if pd.notna(value) else False
+        ).astype(bool)
+    return out
 
 
 def _summary_counts(report_df: pd.DataFrame) -> dict[str, dict[str, int]]:

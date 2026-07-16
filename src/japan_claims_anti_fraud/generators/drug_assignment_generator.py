@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from collections import defaultdict
 from typing import Iterable, Optional
 
 import numpy as np
@@ -17,6 +18,12 @@ import pandas as pd
 from japan_claims_anti_fraud.validation.clinical_plausibility import (
     diagnosis_drug_compatible,
     load_clinical_rule_files,
+)
+from japan_claims_anti_fraud.generators.simulation_assumptions import (
+    assumption_rows,
+    first_finite_attribute,
+    stable_unit_interval,
+    write_assumption_manifest,
 )
 
 _DRUG_CATALOG_CACHE: dict[tuple[str, int, int, int], dict[str, dict[str, object]]] = {}
@@ -32,6 +39,13 @@ class DrugAssignmentConfig:
     pain_drug_probability: float = 0.45
     diagnostic_drug_probability: float = 0.08
     dpc_drug_probability: float = 0.10
+    chronic_continuity_probability: float = 0.82
+    therapeutic_switch_probability: float = 0.10
+    discontinuation_probability: float = 0.10
+    escalation_probability: float = 0.14
+    patient_heterogeneity_strength: float = 0.22
+    legitimate_long_supply_days: int = 28
+    assumption_manifest_path: str | None = None
     max_drugs: int | None = None
 
 
@@ -49,6 +63,9 @@ class DrugAssignmentGenerator:
         "prescription_date", "outside_hospital_flag", "therapeutic_class",
         "drug_episode_type", "age_min", "age_max", "age_contraindication_flag",
         "compatibility_fallback_reason",
+        "episode_position", "prior_patient_claim_count", "prior_same_therapeutic_class_count",
+        "medication_continuity_state", "clinical_context_score",
+        "legitimate_hard_negative_flag", "simulation_assumption_id",
     ]
 
     def __init__(
@@ -57,31 +74,46 @@ class DrugAssignmentGenerator:
         claim_diagnoses_csv: str | Path,
         drug_master_csv: str | Path,
         config: Optional[DrugAssignmentConfig] = None,
+        patients_csv: str | Path | None = None,
+        episodes_csv: str | Path | None = None,
     ) -> None:
         self.claims_csv = Path(claims_csv)
         self.claim_diagnoses_csv = Path(claim_diagnoses_csv)
         self.drug_master_csv = Path(drug_master_csv)
+        self.patients_csv = Path(patients_csv) if patients_csv is not None else None
+        self.episodes_csv = Path(episodes_csv) if episodes_csv is not None else None
         self.config = config or DrugAssignmentConfig()
         self.rng = np.random.default_rng(self.config.random_seed)
         self._assert_files_exist([self.claims_csv, self.claim_diagnoses_csv, self.drug_master_csv])
         self.claims = self._load_claims()
         self.primary_diagnoses = self._load_primary_diagnoses()
+        self.patient_context = self._load_patient_context()
+        self.episode_context = self._load_episode_context()
         self.catalog = self._build_drug_catalog()
         self.clinical_rules = load_clinical_rule_files()
 
     def generate(self) -> tuple[pd.DataFrame, pd.DataFrame]:
-        ctx = self.claims.merge(self.primary_diagnoses, on="claim_id", how="left")
+        ctx = self._claim_context()
         if ctx[["icd10_code", "is_chronic"]].isna().any().any():
             raise ValueError("Every claim must have a primary diagnosis before drug assignment.")
 
         rows: list[tuple[object, ...]] = []
         seq = 1
-        for claim in ctx.itertuples(index=False):
-            drug_class, fallback_reason = self._drug_class_for_claim(claim)
+        history: dict[str, dict[str, object]] = defaultdict(self._empty_history)
+        ordered = ctx.sort_values(["patient_id", "claim_date", "claim_id"], kind="mergesort")
+        for claim in ordered.itertuples(index=False):
+            state = history[str(claim.patient_id)]
+            context = self._history_context(claim, state)
+            drug_class, fallback_reason = self._drug_class_for_claim(claim, context)
             if drug_class is None:
+                self._update_history(state, claim, None, None)
                 continue
-            drug = self.catalog[drug_class]
-            rows.append(self._drug_tuple(seq, claim, drug_class, drug, fallback_reason))
+            drug, continuity_state = self._select_drug_variant(claim, drug_class, state, context)
+            if drug is None:
+                self._update_history(state, claim, drug_class, None)
+                continue
+            rows.append(self._drug_tuple(seq, claim, drug_class, drug, fallback_reason, context, continuity_state))
+            self._update_history(state, claim, drug_class, drug)
             seq += 1
 
         drugs = pd.DataFrame.from_records(rows, columns=self.CLAIM_DRUG_COLUMNS)
@@ -89,7 +121,12 @@ class DrugAssignmentGenerator:
         self._validate_outputs(updated_claims, drugs)
         return updated_claims, drugs
 
-    def generate_to_csv(self, updated_claims_csv: str | Path, claim_drugs_csv: str | Path) -> tuple[pd.DataFrame, pd.DataFrame]:
+    def generate_to_csv(
+        self,
+        updated_claims_csv: str | Path,
+        claim_drugs_csv: str | Path,
+        assumption_manifest_path: str | Path | None = None,
+    ) -> tuple[pd.DataFrame, pd.DataFrame]:
         updated_claims_csv = Path(updated_claims_csv)
         claim_drugs_csv = Path(claim_drugs_csv)
         updated_claims_csv.parent.mkdir(parents=True, exist_ok=True)
@@ -97,7 +134,77 @@ class DrugAssignmentGenerator:
         updated_claims, drugs = self.generate()
         updated_claims.to_csv(updated_claims_csv, index=False, encoding="utf-8-sig")
         drugs.to_csv(claim_drugs_csv, index=False, encoding="utf-8-sig")
+        manifest_path = assumption_manifest_path or self.config.assumption_manifest_path
+        if manifest_path is not None:
+            write_assumption_manifest(
+                manifest_path,
+                generator="drug_assignment",
+                seed=self.config.random_seed,
+                assumptions=self.simulation_assumption_manifest(),
+            )
         return updated_claims, drugs
+
+    def simulation_assumption_manifest(self) -> list[dict[str, object]]:
+        definitions = [
+            ("DRUG_CHRONIC_FOLLOWUP", "chronic_followup_probability", "Controls chronic/follow-up prescribing."),
+            ("DRUG_ACUTE", "acute_drug_probability", "Controls acute compatible prescribing."),
+            ("DRUG_PAIN", "pain_drug_probability", "Controls compatible analgesic prescribing."),
+            ("DRUG_DIAGNOSTIC", "diagnostic_drug_probability", "Controls low-frequency prescribing on diagnostic claims."),
+            ("DRUG_DPC", "dpc_drug_probability", "Controls drug rows represented within DPC claims."),
+            ("DRUG_CONTINUITY", "chronic_continuity_probability", "Controls persistence of a compatible prior medication."),
+            ("DRUG_SWITCH", "therapeutic_switch_probability", "Controls bounded switching within a compatible class."),
+            ("DRUG_DISCONTINUE", "discontinuation_probability", "Controls simulated medication discontinuation."),
+            ("DRUG_ESCALATION", "escalation_probability", "Controls higher-intensity supply under elevated context."),
+            ("DRUG_HETEROGENEITY", "patient_heterogeneity_strength", "Adds stable patient-level variation within diagnosis/provider strata."),
+        ]
+        rows = [
+            {"assumption_id": assumption_id, "parameter": parameter, "rationale": rationale}
+            for assumption_id, parameter, rationale in definitions
+        ]
+        rows.extend(
+            [
+                {
+                    "assumption_id": "DRUG_HARD_NEGATIVE_SUPPLY",
+                    "parameter": "legitimate_long_supply_days",
+                    "rationale": "Flags compatible long-supply chronic treatment as a legitimate hard negative.",
+                },
+                {
+                    "assumption_id": "DRUG_CONTEXT_SCORE",
+                    "value": "0.20*age + 0.30*comorbidity + 0.20*acute_setting + 0.15*episode_position + 0.15*prior_utilization",
+                    "rationale": "Traceable bounded context score used only to vary compatible simulated prescribing.",
+                },
+                {
+                    "assumption_id": "DRUG_DAYS_SUPPLY",
+                    "value": {
+                        "chronic_or_followup": {"days": [14, 28, 30, 56], "probabilities": [0.18, 0.42, 0.30, 0.10]},
+                        "antibiotic": {"days": [3, 5, 7, 10], "probabilities": [0.20, 0.35, 0.35, 0.10]},
+                        "other": {"days": [5, 7, 14, 28], "probabilities": [0.30, 0.35, 0.25, 0.10]},
+                    },
+                    "rationale": "Simulated days-supply mixture; no empirical Japanese prescribing-rate claim is made.",
+                },
+                {
+                    "assumption_id": "DRUG_DAILY_UNITS",
+                    "value": {"general": {"units": [1, 2, 3], "probabilities": [0.35, 0.45, 0.20]}, "respiratory_or_urology": 1},
+                    "rationale": "Deterministic quantity heuristic conditional on drug class.",
+                },
+                {
+                    "assumption_id": "DRUG_ESCALATION_CONTEXT_THRESHOLD",
+                    "value": 0.60,
+                    "rationale": "Minimum simulated context score before a higher-price compatible variant may be selected.",
+                },
+                {
+                    "assumption_id": "DRUG_HISTORY_ORDER",
+                    "value": "patient_id, claim_date, claim_id stable ascending order",
+                    "rationale": "Defines the longitudinal history available to each simulated claim.",
+                },
+                {
+                    "assumption_id": "DRUG_TRANSITION_ORDER",
+                    "value": "mutually exclusive discontinuation, switching, continuity, then initiation",
+                    "rationale": "Prevents a high continuity probability from shadowing configured switching.",
+                },
+            ]
+        )
+        return assumption_rows("drug_assignment", self.config, rows)
 
     def _load_claims(self) -> pd.DataFrame:
         df = pd.read_csv(
@@ -128,6 +235,123 @@ class DrugAssignmentGenerator:
             raise ValueError("Every claim must have exactly one primary diagnosis.")
         primary["is_chronic"] = pd.to_numeric(primary["is_chronic"], errors="coerce").fillna(0).astype(int)
         return primary
+
+    def _load_patient_context(self) -> pd.DataFrame:
+        if self.patients_csv is None or not self.patients_csv.exists():
+            return pd.DataFrame(columns=["patient_id"])
+        patients = pd.read_csv(self.patients_csv, dtype={"patient_id": "string"})
+        keep = [
+            column
+            for column in ["patient_id", "age", "sex", "comorbidity_count", "comorbidity_score", "chronic_risk_score"]
+            if column in patients.columns
+        ]
+        if "patient_id" not in keep:
+            return pd.DataFrame(columns=["patient_id"])
+        return patients[keep].drop_duplicates("patient_id", keep="first")
+
+    def _load_episode_context(self) -> pd.DataFrame:
+        if self.episodes_csv is None or not self.episodes_csv.exists():
+            return pd.DataFrame(columns=["episode_id"])
+        episodes = pd.read_csv(self.episodes_csv, dtype={"episode_id": "string"})
+        keep = [
+            column
+            for column in ["episode_id", "episode_type", "selected_specialty", "duration_days", "expected_claim_count"]
+            if column in episodes.columns
+        ]
+        if "episode_id" not in keep:
+            return pd.DataFrame(columns=["episode_id"])
+        renamed = {
+            column: f"episode_{column}"
+            for column in keep
+            if column != "episode_id" and column in self.claims.columns
+        }
+        return episodes[keep].drop_duplicates("episode_id", keep="first").rename(columns=renamed)
+
+    def _claim_context(self) -> pd.DataFrame:
+        context = self.claims.merge(self.primary_diagnoses, on="claim_id", how="left")
+        if not self.patient_context.empty:
+            context = context.merge(self.patient_context, on="patient_id", how="left", suffixes=("", "_patient"))
+        if not self.episode_context.empty and "episode_id" in context.columns:
+            context = context.merge(self.episode_context, on="episode_id", how="left")
+        if "claim_sequence_in_episode" not in context.columns:
+            if "episode_id" in context.columns:
+                context["claim_sequence_in_episode"] = (
+                    context.sort_values(["episode_id", "claim_date", "claim_id"], kind="mergesort")
+                    .groupby("episode_id")
+                    .cumcount()
+                    .add(1)
+                    .reindex(context.index)
+                )
+            else:
+                context["claim_sequence_in_episode"] = 1
+        return context
+
+    @staticmethod
+    def _empty_history() -> dict[str, object]:
+        return {
+            "claim_count": 0,
+            "therapeutic_counts": defaultdict(int),
+            "last_drug_by_class": {},
+            "diagnosis_counts": defaultdict(int),
+        }
+
+    def _history_context(self, claim: object, state: dict[str, object]) -> dict[str, object]:
+        diagnosis = self._normalize_icd10(claim.icd10_code)
+        age = first_finite_attribute(claim, ("age", "age_patient"))
+        comorbidity = first_finite_attribute(
+            claim,
+            (
+                "comorbidity_score",
+                "comorbidity_count",
+                "comorbidity_score_patient",
+                "comorbidity_count_patient",
+                "chronic_risk_score",
+                "chronic_risk_score_patient",
+            ),
+        )
+        if comorbidity > 1:
+            comorbidity = min(comorbidity / 6.0, 1.0)
+        position = max(
+            int(first_finite_attribute(claim, ("claim_sequence_in_episode",), default=1.0)),
+            1,
+        )
+        claim_type = str(claim.claim_type)
+        score = min(
+            1.0,
+            0.20 * min(age / 100.0, 1.0)
+            + 0.30 * min(max(comorbidity, 0.0), 1.0)
+            + 0.20 * float(claim_type in {"emergency", "inpatient_fee_for_service", "dpc"})
+            + 0.15 * min((position - 1) / 3.0, 1.0)
+            + 0.15 * min(int(state["claim_count"]) / 6.0, 1.0),
+        )
+        raw_sex = getattr(claim, "sex", getattr(claim, "sex_patient", ""))
+        sex = "" if pd.isna(raw_sex) else str(raw_sex)
+        return {
+            "diagnosis": diagnosis,
+            "sex": sex,
+            "episode_position": position,
+            "prior_patient_claim_count": int(state["claim_count"]),
+            "prior_same_diagnosis_count": int(state["diagnosis_counts"].get(diagnosis, 0)),
+            "clinical_context_score": round(score, 4),
+            "patient_propensity": stable_unit_interval(
+                self.config.random_seed,
+                "drug_patient_propensity",
+                getattr(claim, "patient_id", ""),
+            ),
+        }
+
+    def _probability_event(self, claim: object, name: str, probability: float, context: dict[str, object]) -> bool:
+        heterogeneity = (float(context["patient_propensity"]) - 0.5) * self.config.patient_heterogeneity_strength
+        adjusted = min(max(float(probability) + heterogeneity, 0.0), 1.0)
+        draw = stable_unit_interval(
+            self.config.random_seed,
+            "drug_decision",
+            getattr(claim, "claim_id", ""),
+            name,
+            context.get("sex", ""),
+            getattr(claim, "care_setting", ""),
+        )
+        return draw < adjusted
 
     def _build_drug_catalog(self) -> dict[str, dict[str, object]]:
         cache_key = (
@@ -194,19 +418,40 @@ class DrugAssignmentGenerator:
             candidates = drugs[mask].sort_values("unit_price_numeric")
             if candidates.empty:
                 raise ValueError(f"No drug matched class {drug_class}: {patterns}")
-            row = candidates.iloc[min(len(candidates) // 3, len(candidates) - 1)]
-            catalog[drug_class] = {
-                "code": str(row["drug_code"]),
-                "name_ja": str(row["drug_name_ja"]),
-                "name_en": drug_class.replace("_", " ").title(),
-                "unit": str(row["unit_name_ja"]),
-                "unit_price_yen": float(row["unit_price_numeric"]),
-                "points_per_unit": round(max(float(row["unit_price_numeric"]) / self.config.cost_yen_per_point, 0.1), 2),
-            }
+            positions = sorted(set([0, min(len(candidates) // 3, len(candidates) - 1), len(candidates) - 1]))
+            variants = []
+            for position in positions:
+                row = candidates.iloc[position]
+                variants.append(
+                    {
+                        "code": str(row["drug_code"]),
+                        "name_ja": str(row["drug_name_ja"]),
+                        "name_en": drug_class.replace("_", " ").title(),
+                        "unit": str(row["unit_name_ja"]),
+                        "unit_price_yen": float(row["unit_price_numeric"]),
+                        "points_per_unit": round(
+                            max(float(row["unit_price_numeric"]) / self.config.cost_yen_per_point, 0.1),
+                            2,
+                        ),
+                    }
+                )
+            primary = variants[min(len(variants) // 2, len(variants) - 1)].copy()
+            primary["alternatives"] = variants
+            catalog[drug_class] = primary
         _DRUG_CATALOG_CACHE[cache_key] = {key: value.copy() for key, value in catalog.items()}
         return catalog
 
-    def _drug_class_for_claim(self, claim: object) -> tuple[Optional[str], str]:
+    def _drug_class_for_claim(
+        self,
+        claim: object,
+        context: dict[str, object] | None = None,
+    ) -> tuple[Optional[str], str]:
+        context = context or {
+            "patient_propensity": 0.5,
+            "clinical_context_score": 0.0,
+            "prior_patient_claim_count": 0,
+            "prior_same_diagnosis_count": 0,
+        }
         claim_type = str(claim.claim_type)
         icd10 = self._normalize_icd10(claim.icd10_code)
         drug_class = self._drug_class_for_icd(icd10)
@@ -225,12 +470,96 @@ class DrugAssignmentGenerator:
             p = self.config.pain_drug_probability
         else:
             p = 0.35
-        if self.rng.random() >= p:
+        if int(context["prior_same_diagnosis_count"]) > 0 and (int(claim.is_chronic) == 1 or claim_type == "followup"):
+            p = max(p, self.config.chronic_continuity_probability)
+        p = min(1.0, p + 0.10 * float(context["clinical_context_score"]))
+        if not self._probability_event(claim, "prescribe", p, context):
             return None, "none"
         if self._drug_class_compatible(icd10, drug_class):
             return drug_class, "none"
         replacement = self._compatible_drug_class_for_icd(icd10)
         return (replacement, "diagnosis_drug_compatibility_repair") if replacement else (None, "no_compatible_drug_class")
+
+    def _select_drug_variant(
+        self,
+        claim: object,
+        drug_class: str,
+        state: dict[str, object],
+        context: dict[str, object],
+    ) -> tuple[dict[str, object] | None, str]:
+        therapeutic_class = self._therapeutic_class(drug_class)
+        context["prior_same_therapeutic_class_count"] = int(
+            state["therapeutic_counts"].get(therapeutic_class, 0)
+        )
+        prior = state["last_drug_by_class"].get(drug_class)
+        chronic_context = int(claim.is_chronic) == 1 or str(claim.claim_type) == "followup"
+        variants = list(self.catalog[drug_class].get("alternatives", [self.catalog[drug_class]]))
+        if prior is not None and chronic_context:
+            heterogeneity = (
+                (float(context["patient_propensity"]) - 0.5)
+                * self.config.patient_heterogeneity_strength
+            )
+            discontinue_probability = min(
+                max(float(self.config.discontinuation_probability) + heterogeneity, 0.0), 1.0
+            )
+            switch_probability = min(
+                max(float(self.config.therapeutic_switch_probability) + heterogeneity, 0.0),
+                max(1.0 - discontinue_probability, 0.0),
+            )
+            continuity_probability = min(
+                max(float(self.config.chronic_continuity_probability) + heterogeneity, 0.0),
+                max(1.0 - discontinue_probability - switch_probability, 0.0),
+            )
+            transition_draw = stable_unit_interval(
+                self.config.random_seed,
+                "drug_transition",
+                claim.claim_id,
+                drug_class,
+                context.get("sex", ""),
+            )
+            if transition_draw < discontinue_probability:
+                return None, "discontinued"
+            if transition_draw < discontinue_probability + switch_probability and len(variants) > 1:
+                alternatives = [variant for variant in variants if str(variant["code"]) != str(prior["code"])]
+                if alternatives:
+                    index = int(
+                        stable_unit_interval(self.config.random_seed, "drug_switch_choice", claim.claim_id, drug_class)
+                        * len(alternatives)
+                    )
+                    return dict(alternatives[min(index, len(alternatives) - 1)]), "switched"
+            if transition_draw < discontinue_probability + switch_probability + continuity_probability:
+                return dict(prior), "continued"
+        index = int(
+            stable_unit_interval(self.config.random_seed, "drug_initial_choice", claim.patient_id, claim.claim_id, drug_class)
+            * len(variants)
+        )
+        chosen = dict(variants[min(index, len(variants) - 1)])
+        if float(context["clinical_context_score"]) >= 0.60 and self._probability_event(
+            claim,
+            "drug_escalation",
+            self.config.escalation_probability,
+            context,
+        ):
+            chosen = dict(max(variants, key=lambda variant: float(variant["points_per_unit"])))
+            return chosen, "escalated"
+        return chosen, "initiated"
+
+    def _update_history(
+        self,
+        state: dict[str, object],
+        claim: object,
+        drug_class: str | None,
+        drug: dict[str, object] | None,
+    ) -> None:
+        state["claim_count"] = int(state["claim_count"]) + 1
+        state["diagnosis_counts"][self._normalize_icd10(claim.icd10_code)] += 1
+        if drug_class is not None and drug is not None:
+            state["therapeutic_counts"][self._therapeutic_class(drug_class)] += 1
+            state["last_drug_by_class"][drug_class] = dict(drug)
+        elif drug_class is not None:
+            # A simulated discontinuation ends continuity for the next claim;
+            # subsequent prescribing is therefore a fresh initiation.
+            state["last_drug_by_class"].pop(drug_class, None)
 
     def _drug_class_compatible(self, icd10: str, drug_class: str) -> bool:
         return diagnosis_drug_compatible(
@@ -268,19 +597,52 @@ class DrugAssignmentGenerator:
             return "dermatology"
         return None
 
-    def _drug_tuple(self, seq: int, claim: object, drug_class: str, drug: dict[str, object], fallback_reason: str = "none") -> tuple[object, ...]:
+    def _drug_tuple(
+        self,
+        seq: int,
+        claim: object,
+        drug_class: str,
+        drug: dict[str, object],
+        fallback_reason: str = "none",
+        context: dict[str, object] | None = None,
+        continuity_state: str = "initiated",
+    ) -> tuple[object, ...]:
+        context = context or {
+            "episode_position": 1,
+            "prior_patient_claim_count": 0,
+            "clinical_context_score": 0.0,
+        }
         chronic = int(claim.is_chronic) == 1
         if chronic or str(claim.claim_type) == "followup":
-            days_supply = int(self.rng.choice([14, 28, 30, 56], p=[0.18, 0.42, 0.30, 0.10]))
+            choices, probabilities = [14, 28, 30, 56], [0.18, 0.42, 0.30, 0.10]
         elif drug_class == "antibiotic":
-            days_supply = int(self.rng.choice([3, 5, 7, 10], p=[0.20, 0.35, 0.35, 0.10]))
+            choices, probabilities = [3, 5, 7, 10], [0.20, 0.35, 0.35, 0.10]
         else:
-            days_supply = int(self.rng.choice([5, 7, 14, 28], p=[0.30, 0.35, 0.25, 0.10]))
-        daily_units = 1 if drug_class in {"respiratory", "urology"} else int(self.rng.choice([1, 2, 3], p=[0.35, 0.45, 0.20]))
+            choices, probabilities = [5, 7, 14, 28], [0.30, 0.35, 0.25, 0.10]
+        draw = stable_unit_interval(self.config.random_seed, "days_supply", claim.claim_id, drug_class)
+        cumulative = 0.0
+        days_supply = int(choices[-1])
+        for choice, probability in zip(choices, probabilities):
+            cumulative += probability
+            if draw < cumulative:
+                days_supply = int(choice)
+                break
+        if continuity_state == "escalated":
+            days_supply = max(days_supply, int(self.config.legitimate_long_supply_days))
+        if drug_class in {"respiratory", "urology"}:
+            daily_units = 1
+        else:
+            daily_draw = stable_unit_interval(self.config.random_seed, "daily_units", claim.claim_id, drug_class)
+            daily_units = 1 if daily_draw < 0.35 else 2 if daily_draw < 0.80 else 3
         quantity = int(max(1, days_supply * daily_units))
         points_per_unit = float(drug["points_per_unit"])
         total_points = round(quantity * points_per_unit, 2)
         route = "inhaled" if drug_class == "respiratory" else "oral"
+        prior_class_count = int(context.get("prior_same_therapeutic_class_count", 0))
+        legitimate_hard_negative = int(
+            days_supply >= int(self.config.legitimate_long_supply_days)
+            and (chronic or continuity_state in {"continued", "escalated"})
+        )
         return (
             f"{self.config.drug_id_prefix}{seq:012d}",
             str(claim.claim_id),
@@ -304,6 +666,13 @@ class DrugAssignmentGenerator:
             120 if drug_class != "urology" else 120,
             int(False),
             str(fallback_reason),
+            int(context.get("episode_position", 1)),
+            int(context.get("prior_patient_claim_count", 0)),
+            prior_class_count,
+            str(continuity_state),
+            float(context.get("clinical_context_score", 0.0)),
+            legitimate_hard_negative,
+            "DRUG_LONGITUDINAL_CONTEXT_V12",
         )
 
     def _apply_claim_totals(self, claims: pd.DataFrame, drugs: pd.DataFrame) -> pd.DataFrame:

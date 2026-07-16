@@ -18,7 +18,19 @@ def prepare_xy(df: pd.DataFrame, target_col: str = "is_fraud") -> tuple[pd.DataF
         raise ValueError(f"Target column not found: {target_col}")
 
     cols = feature_columns(df, target_col=target_col)
-    X = df[cols].copy(deep=True)
+    X = prepare_features(df, cols)
+
+    y = pd.to_numeric(df[target_col], errors="coerce").fillna(0).astype(int)
+    return X, y, cols
+
+
+def prepare_features(df: pd.DataFrame, columns: list[str]) -> pd.DataFrame:
+    """Apply the fixed preprocessing-input schema chosen on development data."""
+
+    missing = [column for column in columns if column not in df.columns]
+    if missing:
+        raise ValueError(f"Fixed feature columns missing from frame: {missing}")
+    X = df[columns].copy(deep=True)
 
     object_cols = X.select_dtypes(include=["object", "string", "category"]).columns
     for col in object_cols:
@@ -28,5 +40,4 @@ def prepare_xy(df: pd.DataFrame, target_col: str = "is_fraud") -> tuple[pd.DataF
     for col in bool_cols:
         X[col] = X[col].astype(int)
 
-    y = pd.to_numeric(df[target_col], errors="coerce").fillna(0).astype(int)
-    return X, y, cols
+    return X

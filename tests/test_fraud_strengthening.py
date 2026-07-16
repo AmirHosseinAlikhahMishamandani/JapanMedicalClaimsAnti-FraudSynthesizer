@@ -4,6 +4,7 @@ import warnings
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from japan_claims_anti_fraud.generators.fraud_injection_engine import FraudInjectionConfig, FraudInjectionEngine
 from japan_claims_anti_fraud.validation.fraud_validation import validate_fraud
@@ -211,7 +212,14 @@ def test_near_duplicate_dpc_claim_without_procedure_rows_copies_dpc_detail(synth
     copied_dpc = fraud_dpc[fraud_dpc["claim_id"].astype(str).eq(new_claim_id)]
     assert not copied_dpc.empty
     assert float(new_claim["dpc_points"]) > 0
-    assert float(new_claim["total_points"]) == float(new_claim["dpc_points"])
+    # A DPC claim total includes its claim-level base points plus all billable
+    # child components.  The copied DPC detail must not erase the legitimate
+    # base or drug components merely because procedure rows are absent.
+    expected_total = sum(
+        float(new_claim.get(column, 0.0) or 0.0)
+        for column in ["base_points", "procedure_points", "drug_points", "dpc_points"]
+    )
+    assert float(new_claim["total_points"]) == pytest.approx(expected_total)
 
 
 def test_near_duplicate_does_not_append_unlabeled_claim_on_failed_candidate(synthetic_dir, tmp_path):

@@ -22,7 +22,7 @@ from japan_claims_anti_fraud.ml.calibration import PlattCalibrator, calibration_
 from japan_claims_anti_fraud.ml.cross_validation import nested_cross_validate
 from japan_claims_anti_fraud.ml.cross_validation import _outer_folds
 from japan_claims_anti_fraud.ml.cross_validation import _validate_manuscript_cv_folds
-from japan_claims_anti_fraud.ml.evaluate import bootstrap_metric_ci, paired_bootstrap_delta_test, pr_auc, roc_auc
+from japan_claims_anti_fraud.ml.evaluate import bootstrap_metric_ci, evaluate_scores, paired_bootstrap_delta_test, pr_auc, roc_auc
 from japan_claims_anti_fraud.ml.explainability import model_feature_importance, permutation_importance, local_explanation
 from japan_claims_anti_fraud.ml.hyperparameter_search import run_hyperparameter_search
 from japan_claims_anti_fraud.ml.models import get_model
@@ -31,13 +31,31 @@ from japan_claims_anti_fraud.ml.splitters import temporal_blocked_folds
 from japan_claims_anti_fraud.ml.train import train_and_evaluate_models, train_model
 
 
-def run_experiment(feature_mart_csv: str | Path, output_dir: str | Path, config: MLConfig | None = None) -> dict[str, object]:
+def run_experiment(
+    feature_mart_csv: str | Path,
+    output_dir: str | Path,
+    config: MLConfig | None = None,
+    *,
+    final_test_ledger_path: str | Path | None = None,
+) -> dict[str, object]:
     config = config or MLConfig()
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     df = load_claim_feature_mart(feature_mart_csv)
-    _enforce_ml_dataset_minimums(df, config)
     model_list, skipped_models = _resolve_model_list(config)
+    if config.protocol_version == "v12_frozen_temporal":
+        from japan_claims_anti_fraud.ml.frozen_protocol import run_frozen_temporal_experiment
+
+        return run_frozen_temporal_experiment(
+            feature_mart_csv,
+            output_dir,
+            df=df,
+            config=config,
+            model_list=model_list,
+            skipped_models=skipped_models,
+            final_test_ledger_path=final_test_ledger_path,
+        )
+    _enforce_ml_dataset_minimums(df, config)
     X, y, feature_cols = prepare_xy(df, target_col=config.target_col)
     train_idx, test_idx = train_test_split_indices(df, config.split_strategy, target_col=config.target_col, random_seed=config.random_seed, strict=True)
     validation_idx = _validation_indices(df, train_idx, config)
@@ -433,15 +451,15 @@ def _outer_fold_predictions(X: pd.DataFrame, y: pd.Series, df: pd.DataFrame, con
 
 
 class _ExplainabilityBundle:
-    def __init__(self, permutation: pd.DataFrame, shap: pd.DataFrame, claims: pd.DataFrame, providers: pd.DataFrame) -> None:
+    def __init__(self, permutation: pd.DataFrame, model_importance: pd.DataFrame, claims: pd.DataFrame, providers: pd.DataFrame) -> None:
         self.permutation = permutation
-        self.shap = shap
+        self.model_importance = model_importance
         self.claims = claims
         self.providers = providers
 
     def write(self, output_dir: Path) -> None:
         self.permutation.to_csv(output_dir / "permutation_importance.csv", index=False)
-        self.shap.to_csv(output_dir / "shap_summary.csv", index=False)
+        self.model_importance.to_csv(output_dir / "model_feature_importance.csv", index=False)
         self.claims.to_csv(output_dir / "top_suspicious_claims_explained.csv", index=False)
         self.providers.to_csv(output_dir / "provider_risk_explanations.csv", index=False)
 
@@ -461,7 +479,7 @@ def _explainability_outputs(
         empty_provider = pd.DataFrame(columns=["provider_id", "risk_score", "top_contributing_features"])
         return _ExplainabilityBundle(
             pd.DataFrame(columns=["feature", "importance", "method"]),
-            pd.DataFrame(columns=["feature", "mean_abs_shap", "status"]),
+            pd.DataFrame(columns=["feature", "importance", "method", "status"]),
             empty_claims,
             empty_provider,
         )
@@ -473,15 +491,20 @@ def _explainability_outputs(
         random_seed=random_seed,
     )
     perm["method"] = "permutation_pr_auc_delta"
-    feature_imp = model_feature_importance(model, feature_cols).rename(columns={"importance": "mean_abs_shap"})
-    feature_imp["status"] = "FEATURE_IMPORTANCE_PROXY"
+    feature_imp = model_feature_importance(model, feature_cols)
     scores = calibrated_scores.set_index("row_index")["score"] if "row_index" in calibrated_scores.columns else pd.Series(dtype=float)
     scored = df_test.copy()
     scored["_score"] = scored.index.map(scores).fillna(0.0)
     top = scored.sort_values("_score", ascending=False).head(min(20, len(scored)))
     claim_rows = []
     for idx, row in top.iterrows():
-        local = local_explanation(model, X_test.loc[[idx]], claim_id=str(row.get("claim_id", idx)), top_n=5)
+        local = local_explanation(
+            model,
+            X_test.loc[[idx]],
+            claim_id=str(row.get("claim_id", idx)),
+            top_n=5,
+            background=X_test,
+        )
         top_features = "|".join(local["feature"].astype(str).tolist()) if not local.empty else ""
         values = {feature: row.get(feature, X_test.loc[idx, feature] if feature in X_test.columns else "") for feature in top_features.split("|") if feature}
         claim_rows.append(

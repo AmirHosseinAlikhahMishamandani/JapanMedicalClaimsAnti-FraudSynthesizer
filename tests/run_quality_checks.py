@@ -4,6 +4,8 @@ This complements the pytest suite for environments where pytest is not
 installed.
 """
 
+# ruff: noqa: E402
+
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory

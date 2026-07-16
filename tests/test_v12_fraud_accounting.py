@@ -1,0 +1,513 @@
+import json
+from types import SimpleNamespace
+
+import pandas as pd
+import pytest
+
+from japan_claims_anti_fraud.config import FraudConfig
+from japan_claims_anti_fraud.fraud.mutation_audit import (
+    validate_counterfactual_delta_audit,
+    validate_mutation_audit,
+)
+from japan_claims_anti_fraud.generators.fraud_injection_engine import (
+    FraudInjectionConfig,
+    FraudInjectionEngine,
+)
+from japan_claims_anti_fraud.pipeline import _fraud_injection_config_from_v2
+from japan_claims_anti_fraud.validation.fraud_validation import validate_fraud
+
+
+REQUIRED_TABLES = [
+    "patients.csv",
+    "providers.csv",
+    "provider_specialties.csv",
+    "episodes.csv",
+    "claims.csv",
+    "claim_diagnoses.csv",
+    "claim_procedures.csv",
+    "claim_drugs.csv",
+    "claim_dpc.csv",
+]
+
+
+def _write_minimal_clean_run(destination):
+    destination.mkdir(parents=True, exist_ok=True)
+    claim_rows = []
+    episode_rows = []
+    diagnosis_rows = []
+    procedure_rows = []
+    patient_rows = []
+    for index in range(1, 5):
+        patient_id = f"P{index}"
+        episode_id = f"E{index}"
+        claim_id = f"CL{index:010d}"
+        claim_date = f"2026-01-{index:02d}"
+        patient_rows.append({"patient_id": patient_id})
+        episode_rows.append(
+            {
+                "episode_id": episode_id,
+                "patient_id": patient_id,
+                "provider_id": "H1",
+                "episode_start_date": claim_date,
+                "episode_end_date": claim_date,
+            }
+        )
+        claim_rows.append(
+            {
+                "claim_id": claim_id,
+                "episode_id": episode_id,
+                "patient_id": patient_id,
+                "provider_id": "H1",
+                "claim_date": claim_date,
+                "claim_type": "followup",
+                "care_setting": "outpatient",
+                "claim_sequence_in_episode": 1,
+                "primary_diagnosis_code": "I10",
+                "selected_specialty": "internal_medicine",
+                "base_points": 10.0,
+                "procedure_points": 20.0,
+                "drug_points": 0.0,
+                "dpc_points": 0.0,
+                "total_points": 30.0,
+                "total_cost_yen": 300,
+                "total_yen": 300,
+            }
+        )
+        diagnosis_rows.append(
+            {
+                "claim_diagnosis_id": f"CDX{index:012d}",
+                "claim_id": claim_id,
+                "patient_id": patient_id,
+                "provider_id": "H1",
+                "diagnosis_code": "I10",
+                "icd10_code": "I10",
+                "diagnosis_role": "PRIMARY",
+                "onset_date": claim_date,
+            }
+        )
+        procedure_rows.append(
+            {
+                "claim_procedure_id": f"CPR{index:012d}",
+                "claim_id": claim_id,
+                "patient_id": patient_id,
+                "provider_id": "H1",
+                "procedure_code": f"PROC{index}",
+                "procedure_name_ja": "検査",
+                "procedure_name_en": "Laboratory test",
+                "procedure_category": "laboratory",
+                "procedure_family": "diagnostic_test",
+                "points_per_unit": 20.0,
+                "quantity": 1,
+                "total_points": 20.0,
+                "service_date": claim_date,
+                "care_setting": "outpatient",
+                "is_test": 1,
+                "is_surgery": 0,
+            }
+        )
+    tables = {
+        "patients.csv": pd.DataFrame(patient_rows),
+        "providers.csv": pd.DataFrame(
+            [{"provider_id": "H1", "prefecture": "Tokyo", "provider_risk_score": 0.5}]
+        ),
+        "provider_specialties.csv": pd.DataFrame(
+            [{"provider_id": "H1", "specialty": "internal_medicine"}]
+        ),
+        "episodes.csv": pd.DataFrame(episode_rows),
+        "claims.csv": pd.DataFrame(claim_rows),
+        "claim_diagnoses.csv": pd.DataFrame(diagnosis_rows),
+        "claim_procedures.csv": pd.DataFrame(procedure_rows),
+        "claim_drugs.csv": pd.DataFrame(
+            columns=[
+                "claim_drug_id", "claim_id", "patient_id", "provider_id", "drug_code",
+                "drug_class", "days_supply", "quantity", "points_per_unit", "total_points",
+                "prescription_date",
+            ]
+        ),
+        "claim_dpc.csv": pd.DataFrame(
+            columns=[
+                "claim_dpc_id", "claim_id", "patient_id", "provider_id", "dpc_code",
+                "classification_code", "dpc_code_family", "mdc_code", "total_dpc_points",
+            ]
+        ),
+    }
+    assert sorted(tables) == sorted(REQUIRED_TABLES)
+    for name, table in tables.items():
+        table.to_csv(destination / name, index=False)
+
+
+def _only_mechanism(**overrides):
+    values = {
+        "duplicate_billing_count": 0,
+        "duplicate_near_claim_count": 0,
+        "upcoding_count": 0,
+        "excessive_testing_count": 0,
+        "drug_overprescribing_count": 0,
+        "dpc_severity_upcoding_count": 0,
+        "phantom_billing_count": 0,
+        "unbundling_count": 0,
+        "provider_collusion_count": 0,
+    }
+    values.update(overrides)
+    return FraudInjectionConfig(random_seed=1212, **values)
+
+
+def _load_relational_tables(directory):
+    return {
+        name: pd.read_csv(directory / f"{name}.csv")
+        for name in ["claims", "claim_procedures", "claim_drugs", "claim_dpc"]
+    }
+
+
+@pytest.fixture(scope="module")
+def v12_near_run(tmp_path_factory):
+    run_dir = tmp_path_factory.mktemp("v12_near_accounting")
+    _write_minimal_clean_run(run_dir)
+    FraudInjectionEngine(
+        run_dir,
+        config=_only_mechanism(duplicate_near_claim_count=2),
+    ).generate()
+    return run_dir
+
+
+@pytest.fixture(scope="module")
+def v12_excessive_run(tmp_path_factory):
+    run_dir = tmp_path_factory.mktemp("v12_excessive_accounting")
+    _write_minimal_clean_run(run_dir)
+    FraudInjectionEngine(
+        run_dir,
+        config=_only_mechanism(excessive_testing_count=1),
+    ).generate()
+    return run_dir
+
+
+def test_legacy_target_rate_maps_to_explicit_requested_event_rate():
+    legacy = FraudConfig(target_fraud_rate=0.05, fraud_types=["duplicate_near_claim"])
+    assert legacy.schema_version == "2.0"
+    assert legacy.target_requested_mutation_event_rate == 0.05
+    assert legacy.target_fraud_rate == 0.05
+    converted = _fraud_injection_config_from_v2(legacy, 100)
+    assert converted.duplicate_near_claim_count == 5
+    assert converted.target_requested_mutation_event_rate == 0.05
+    assert converted.requested_mutation_event_denominator == 100
+    assert converted.allocation_basis == "clean_claim_count"
+
+    explicit = FraudConfig(
+        target_fraud_rate=0.03,
+        target_requested_mutation_event_rate=0.04,
+        fraud_types=["upcoding"],
+    )
+    assert explicit.target_fraud_rate == explicit.target_requested_mutation_event_rate == 0.04
+
+
+def test_fraud_difficulty_scenarios_preserve_legacy_and_enforce_corrected_controls():
+    legacy = FraudConfig()
+    assert legacy.fraud_difficulty_scenario == "legacy"
+    assert legacy.require_clinical_compatibility is False
+
+    corrected = FraudConfig(fraud_difficulty_scenario="corrected_primary")
+    assert corrected.require_clinical_compatibility is True
+    converted = _fraud_injection_config_from_v2(corrected, 100)
+    assert converted.fraud_difficulty_scenario == "corrected_primary"
+    assert converted.require_clinical_compatibility is True
+
+    harder = FraudInjectionConfig(fraud_difficulty_scenario="harder_challenge")
+    assert harder.require_clinical_compatibility is True
+    with pytest.raises(ValueError, match="fraud_difficulty_scenario"):
+        FraudInjectionConfig(fraud_difficulty_scenario="unknown")
+    with pytest.raises(ValueError, match="at least 1.0"):
+        FraudConfig(upcoding_max_amount_multiplier=0.99)
+
+
+def test_corrected_scenario_is_auditable_and_hard_upcoding_bound_is_applied(tmp_path):
+    _write_minimal_clean_run(tmp_path)
+    FraudInjectionEngine(
+        tmp_path,
+        config=_only_mechanism(
+            duplicate_near_claim_count=2,
+            fraud_difficulty_scenario="corrected_primary",
+        ),
+    ).generate()
+
+    labels = pd.read_csv(tmp_path / "fraud_labels.csv")
+    assert labels["fraud_difficulty_scenario"].eq("corrected_primary").all()
+    assert labels["clinical_compatibility_enforced"].astype(int).eq(1).all()
+    assert labels["configured_amount_multiplier_upper_bound"].astype(float).eq(1.5).all()
+
+    counterfactual = pd.read_csv(tmp_path / "fraud_counterfactual_delta_audit.csv")
+    validate_counterfactual_delta_audit(counterfactual)
+    assert counterfactual["difficulty_bound_status"].eq("PASS").all()
+    assert (
+        counterfactual["observed_claim_total_multiplier"]
+        <= counterfactual["configured_amount_multiplier_upper_bound"]
+    ).all()
+
+    mechanism = pd.read_csv(tmp_path / "fraud_mechanism_reconciliation.csv")
+    row = mechanism[mechanism["fraud_mechanism"] == "duplicate_near_claim"].iloc[0]
+    assert row["fraud_difficulty_scenario"] == "corrected_primary"
+    assert float(row["configured_amount_multiplier_upper_bound"]) == 1.5
+    assert int(row["clinical_compatibility_enforced"]) == 1
+    assert row["difficulty_bound_status"] == "PASS"
+
+    prevalence = json.loads(
+        (tmp_path / "fraud_prevalence_reconciliation.json").read_text(encoding="utf-8")
+    )
+    assert prevalence["fraud_difficulty_scenario"] == "corrected_primary"
+    assert prevalence["fraud_difficulty_controls"]["clinical_compatibility_enforced"] is True
+    assert prevalence["fraud_difficulty_controls"]["near_duplicate_max_amount_multiplier"] == 1.5
+
+    engine = object.__new__(FraudInjectionEngine)
+    engine.config = FraudInjectionConfig(fraud_difficulty_scenario="harder_challenge")
+    old = SimpleNamespace(
+        points_per_unit=100.0,
+        procedure_category="laboratory",
+        procedure_family="diagnostic_test",
+        care_setting="outpatient",
+        procedure_code="OLD",
+    )
+    master = pd.DataFrame(
+        [
+            {
+                "procedure_code": "WITHIN",
+                "procedure_category": "laboratory",
+                "procedure_family": "diagnostic_test",
+                "care_setting_compatibility": "outpatient",
+                "points_per_unit": 140.0,
+            },
+            {
+                "procedure_code": "ABOVE",
+                "procedure_category": "laboratory",
+                "procedure_family": "diagnostic_test",
+                "care_setting_compatibility": "outpatient",
+                "points_per_unit": 160.0,
+            },
+        ]
+    )
+    replacement = engine._select_upcoding_replacement(master, old)
+    assert replacement is not None
+    assert replacement["procedure_code"] == "WITHIN"
+    assert engine._select_upcoding_replacement(master.iloc[[1]], old) is None
+
+
+def test_weighted_fraud_composition_uses_exact_largest_remainder_and_is_recorded(tmp_path):
+    config = FraudConfig(
+        target_requested_mutation_event_rate=0.10,
+        fraud_types=["duplicate_near_claim", "excessive_testing"],
+        fraud_type_weights={"duplicate_near_claim": 9.0, "excessive_testing": 1.0},
+    )
+    converted = _fraud_injection_config_from_v2(config, 100)
+    requested = {
+        "duplicate_near_claim": converted.duplicate_near_claim_count,
+        "excessive_testing": converted.excessive_testing_count,
+    }
+    assert sum(requested.values()) == 10
+    assert requested["duplicate_near_claim"] >= 4 * requested["excessive_testing"]
+    assert converted.composition_allocation_basis == "fraud_type_weights_largest_remainder"
+    assert converted.fraud_type_weights == {
+        "duplicate_near_claim": 9.0,
+        "excessive_testing": 1.0,
+    }
+
+    _write_minimal_clean_run(tmp_path)
+    FraudInjectionEngine(tmp_path, config=converted).generate()
+    mechanism = pd.read_csv(tmp_path / "fraud_mechanism_reconciliation.csv")
+    weighted = mechanism[
+        mechanism["fraud_mechanism"].isin(["duplicate_near_claim", "excessive_testing"])
+    ].set_index("fraud_mechanism")
+    assert weighted["requested_count"].astype(int).to_dict() == requested
+    assert weighted["fraud_type_weight"].astype(float).to_dict() == {
+        "duplicate_near_claim": 9.0,
+        "excessive_testing": 1.0,
+    }
+    assert weighted["fraud_type_weight_share"].astype(float).to_dict() == {
+        "duplicate_near_claim": 0.9,
+        "excessive_testing": 0.1,
+    }
+    assert weighted["composition_allocation_basis"].eq(
+        "fraud_type_weights_largest_remainder"
+    ).all()
+
+    with pytest.raises(ValueError, match="positive for enabled"):
+        FraudConfig(
+            fraud_types=["upcoding"],
+            fraud_type_weights={"upcoding": 0.0},
+        )
+    with pytest.raises(ValueError, match="finite and non-negative"):
+        FraudConfig(fraud_type_weights={"phantom_billing": -1.0})
+
+
+def test_near_duplicate_keeps_mechanism_family_and_source_claim(v12_near_run):
+    labels = pd.read_csv(v12_near_run / "fraud_labels.csv", dtype="string")
+    near = labels[labels["fraud_subtype"] == "near_duplicate_claim"]
+    assert len(near) == 2
+    assert near["schema_version"].eq("2.0").all()
+    assert near["fraud_mechanism"].eq("duplicate_near_claim").all()
+    assert near["fraud_type"].eq("duplicate_near_claim").all()
+    assert near["fraud_family"].eq("duplicate_billing").all()
+    assert near["inserted_claim_flag"].astype(int).eq(1).all()
+    assert near["source_claim_id"].str.strip().ne("").all()
+    assert near["affected_entity_type"].eq("claim").all()
+    assert near["requested_unit_definition"].eq("inserted_claim_mutation_event").all()
+
+
+def test_counterfactual_delta_is_relational_and_corrects_label_amount(v12_near_run):
+    labels = pd.read_csv(v12_near_run / "fraud_labels.csv", dtype={"mutation_id": "string"})
+    counterfactual = pd.read_csv(
+        v12_near_run / "fraud_counterfactual_delta_audit.csv",
+        dtype={"mutation_id": "string", "claim_id": "string"},
+    )
+    validate_counterfactual_delta_audit(counterfactual)
+    assert (counterfactual["clean_total_points"] == 0).all()
+    assert (
+        counterfactual["injected_total_points"].round(2)
+        == counterfactual["independently_recomputed_delta_points"].round(2)
+    ).all()
+    merged = labels.merge(
+        counterfactual[["mutation_id", "independently_recomputed_delta_points"]],
+        on="mutation_id",
+        suffixes=("_label", "_counterfactual"),
+    )
+    assert (
+        pd.to_numeric(merged["fraud_amount_points"], errors="raise").round(2)
+        == merged["independently_recomputed_delta_points_counterfactual"].round(2)
+    ).all()
+
+    mutation_audit = pd.read_csv(v12_near_run / "fraud_mutation_audit.csv")
+    validate_mutation_audit(mutation_audit)
+
+
+def test_mechanism_subtype_and_prevalence_artifacts_recompute(v12_near_run):
+    mechanism = pd.read_csv(v12_near_run / "fraud_mechanism_reconciliation.csv")
+    subtype = pd.read_csv(v12_near_run / "fraud_subtype_reconciliation.csv")
+    row = mechanism[mechanism["fraud_mechanism"] == "duplicate_near_claim"].iloc[0]
+    assert row["fraud_family"] == "duplicate_billing"
+    assert int(row["requested_count"]) == 2
+    assert int(row["planned_count"]) == 2
+    assert int(row["attempted_mutation_count"]) == 2
+    assert int(row["successful_mutation_event_count"]) == 2
+    assert int(row["inserted_claim_count"]) == 2
+    assert int(row["final_label_row_count"]) == 2
+    assert row["reconciliation_status"] == "PASS"
+
+    subtype_row = subtype[
+        (subtype["fraud_mechanism"] == "duplicate_near_claim")
+        & (subtype["fraud_subtype"] == "near_duplicate_claim")
+    ].iloc[0]
+    assert int(subtype_row["successful_mutation_event_count"]) == 2
+    assert subtype_row["reconciliation_status"] == "PASS"
+
+    prevalence = json.loads(
+        (v12_near_run / "fraud_prevalence_reconciliation.json").read_text(encoding="utf-8")
+    )
+    clean_claims = pd.read_csv(v12_near_run / "clean" / "claims.csv")
+    final_claims = pd.read_csv(v12_near_run / "fraud_injected" / "claims.csv")
+    assert prevalence["clean_claim_count"] == len(clean_claims)
+    assert prevalence["final_claim_count"] == len(final_claims) == len(clean_claims) + 2
+    assert prevalence["requested_mutation_event_count"] == 2
+    assert prevalence["successful_mutation_event_count"] == 2
+    assert prevalence["final_unique_labeled_claim_count"] == 2
+    final_prevalence = prevalence["final_unique_labeled_claim_prevalence"]
+    assert final_prevalence["numerator"] == 2
+    assert final_prevalence["denominator"] == len(final_claims)
+    assert final_prevalence["value"] == round(2 / len(final_claims), 10)
+
+
+def test_provider_multirow_labels_count_as_one_requested_event(v12_excessive_run):
+    labels = pd.read_csv(v12_excessive_run / "fraud_labels.csv")
+    labels = labels[labels["fraud_mechanism"] == "excessive_testing"]
+    assert len(labels) >= 2
+    assert labels["mutation_event_id"].nunique() == 1
+    assert labels["affected_entity_type"].eq("provider").all()
+    mechanism = pd.read_csv(v12_excessive_run / "fraud_mechanism_reconciliation.csv")
+    row = mechanism[mechanism["fraud_mechanism"] == "excessive_testing"].iloc[0]
+    assert int(row["successful_mutation_event_count"]) == 1
+    assert int(row["final_label_row_count"]) == len(labels)
+    assert int(row["audit_row_count"]) == len(labels)
+    assert row["reconciliation_status"] == "PASS"
+
+
+def test_inserted_phantom_delta_includes_base_and_billable_children(tmp_path):
+    _write_minimal_clean_run(tmp_path)
+    FraudInjectionEngine(
+        tmp_path,
+        config=_only_mechanism(phantom_billing_count=1),
+    ).generate()
+    labels = pd.read_csv(tmp_path / "fraud_labels.csv")
+    counterfactual = pd.read_csv(tmp_path / "fraud_counterfactual_delta_audit.csv")
+    row = counterfactual[counterfactual["fraud_mechanism"] == "phantom_billing"].iloc[0]
+    label = labels[labels["mutation_id"] == row["mutation_id"]].iloc[0]
+    assert float(row["clean_total_points"]) == 0.0
+    assert float(row["injected_total_points"]) == 60.0
+    assert float(row["reported_delta_points_before_reconciliation"]) == 50.0
+    assert float(row["independently_recomputed_delta_points"]) == 60.0
+    assert int(row["legacy_delta_corrected_flag"]) == 1
+    assert float(label["fraud_amount_points"]) == 60.0
+
+
+def test_validation_fails_when_counterfactual_or_plan_is_tampered(v12_near_run):
+    labels = pd.read_csv(v12_near_run / "fraud_labels.csv")
+    audit = pd.read_csv(v12_near_run / "fraud_mutation_audit.csv")
+    claims = pd.read_csv(v12_near_run / "fraud_injected" / "claims.csv")
+    plan = pd.read_csv(v12_near_run / "fraud_injection_plan.csv")
+    counterfactual = pd.read_csv(v12_near_run / "fraud_counterfactual_delta_audit.csv")
+
+    bad_counterfactual = counterfactual.copy()
+    bad_counterfactual.loc[0, "independently_recomputed_delta_points"] += 1
+    counter_report = validate_fraud(
+        labels,
+        audit,
+        claims,
+        plan=plan,
+        counterfactual_audit=bad_counterfactual,
+    )
+    counter_check = counter_report[
+        counter_report["check"] == "independent clean/injected relational deltas reconcile"
+    ]
+    assert counter_check.iloc[0]["status"] == "FAIL"
+
+    bad_plan = plan.copy()
+    near = bad_plan["fraud_mechanism"] == "duplicate_near_claim"
+    bad_plan.loc[near, "successful_mutation_event_count"] += 1
+    plan_report = validate_fraud(labels, audit, claims, plan=bad_plan)
+    plan_check = plan_report[
+        plan_report["check"] == "fraud injection plan successful mutation events reconcile"
+    ]
+    assert plan_check.iloc[0]["status"] == "FAIL"
+
+    clean_tables = _load_relational_tables(v12_near_run / "clean")
+    injected_tables = _load_relational_tables(v12_near_run / "fraud_injected")
+    changed_claim = str(counterfactual.iloc[0]["claim_id"])
+    procedure_mask = injected_tables["claim_procedures"]["claim_id"].astype(str).eq(changed_claim)
+    injected_tables["claim_procedures"].loc[procedure_mask, "total_points"] += 1.0
+    table_report = validate_fraud(
+        labels,
+        audit,
+        claims,
+        plan=plan,
+        counterfactual_audit=counterfactual,
+        clean_tables=clean_tables,
+        injected_tables=injected_tables,
+    )
+    table_check = table_report[
+        table_report["check"] == "counterfactual artifact matches supplied clean and injected relational tables"
+    ]
+    assert table_check.iloc[0]["status"] == "FAIL"
+
+
+def test_incompatible_drug_overprescribing_cannot_reduce_claim_total():
+    engine = object.__new__(FraudInjectionEngine)
+    engine.config = FraudInjectionConfig(fraud_difficulty_scenario="legacy")
+    master = pd.DataFrame(
+        [
+            {"drug_code": "LOW", "drug_class": "urology", "points_per_unit": 5.0},
+            {"drug_code": "HIGH", "drug_class": "psychiatric", "points_per_unit": 15.0},
+        ]
+    )
+    row = SimpleNamespace(drug_class="antihypertensive", points_per_unit=10.0)
+    selected = engine._select_incompatible_drug(master, "I10", row)
+    assert selected is not None
+    assert selected["drug_code"] == "HIGH"
+    assert float(selected["points_per_unit"]) > row.points_per_unit
+
+    no_increase = master[master["points_per_unit"] <= row.points_per_unit]
+    assert engine._select_incompatible_drug(no_increase, "I10", row) is None

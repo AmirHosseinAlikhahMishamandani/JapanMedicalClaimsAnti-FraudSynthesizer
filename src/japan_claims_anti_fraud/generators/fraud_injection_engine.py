@@ -9,19 +9,38 @@ fraud_labels.csv with ground-truth labels.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Optional
 
 import numpy as np
 import pandas as pd
 
-from japan_claims_anti_fraud.validation.clinical_plausibility import dpc_mdc_icd_compatible, load_clinical_rule_files
+from japan_claims_anti_fraud.validation.clinical_plausibility import (
+    diagnosis_procedure_compatible,
+    dpc_mdc_icd_compatible,
+    load_clinical_rule_files,
+    provider_specialty_procedure_compatible,
+)
 
 
 @dataclass(frozen=True)
 class FraudInjectionConfig:
+    schema_version: str = "2.0"
     random_seed: int = 3030
+    target_requested_mutation_event_rate: float | None = None
+    requested_mutation_event_denominator: int | None = None
+    allocation_basis: str = "explicit_mechanism_counts"
+    composition_allocation_basis: str = "explicit_mechanism_counts"
+    fraud_type_weights: dict[str, float] = field(default_factory=dict)
+    fraud_difficulty_scenario: str = "legacy"
+    upcoding_max_amount_multiplier: float | None = None
+    drug_overprescribing_max_amount_multiplier: float | None = None
+    near_duplicate_max_amount_multiplier: float | None = None
+    near_duplicate_quantity_perturbation_probability: float | None = None
+    overuse_peer_rate_multiplier: float | None = None
+    overuse_max_tests_per_claim: int | None = None
+    require_clinical_compatibility: bool = False
     duplicate_billing_count: int = 1000
     upcoding_count: int = 1000
     excessive_testing_count: int = 1000
@@ -39,14 +58,123 @@ class FraudInjectionConfig:
     minimum_fraud_labels: int = 0
     minimum_fraud_labels_per_type: int = 0
 
+    def __post_init__(self) -> None:
+        normalized_weights = {
+            str(fraud_type): float(weight)
+            for fraud_type, weight in dict(self.fraud_type_weights or {}).items()
+        }
+        object.__setattr__(self, "fraud_type_weights", normalized_weights)
+        if any(not np.isfinite(weight) or weight < 0 for weight in normalized_weights.values()):
+            raise ValueError("fraud_type_weights must be finite and non-negative.")
+        valid_scenarios = {"legacy", "corrected_primary", "harder_challenge"}
+        if self.fraud_difficulty_scenario not in valid_scenarios:
+            raise ValueError(
+                "fraud_difficulty_scenario must be legacy, corrected_primary, or harder_challenge."
+            )
+        if self.fraud_difficulty_scenario != "legacy":
+            object.__setattr__(self, "require_clinical_compatibility", True)
+        for name in (
+            "upcoding_max_amount_multiplier",
+            "drug_overprescribing_max_amount_multiplier",
+            "near_duplicate_max_amount_multiplier",
+            "overuse_peer_rate_multiplier",
+        ):
+            value = getattr(self, name)
+            if value is not None and float(value) < 1.0:
+                raise ValueError(f"{name} must be at least 1.0 when supplied.")
+        probability = self.near_duplicate_quantity_perturbation_probability
+        if probability is not None and not 0 <= float(probability) <= 1:
+            raise ValueError(
+                "near_duplicate_quantity_perturbation_probability must be between 0 and 1."
+            )
+        if self.overuse_max_tests_per_claim is not None and int(self.overuse_max_tests_per_claim) <= 0:
+            raise ValueError("overuse_max_tests_per_claim must be positive when supplied.")
+
 
 class FraudInjectionEngine:
+    SCHEMA_VERSION = "2.0"
+    DIFFICULTY_PROFILES = {
+        "legacy": {
+            # Legacy retains its historical soft preference for <=5x
+            # upcoding candidates, but has no claimed hard amount ceiling.
+            "upcoding_max_amount_multiplier": None,
+            "drug_overprescribing_max_amount_multiplier": None,
+            "near_duplicate_max_amount_multiplier": None,
+            "near_duplicate_quantity_perturbation_probability": 0.35,
+            "overuse_peer_rate_multiplier": 1.5,
+            "overuse_max_tests_per_claim": None,
+        },
+        "corrected_primary": {
+            "upcoding_max_amount_multiplier": 2.0,
+            "drug_overprescribing_max_amount_multiplier": 3.0,
+            "near_duplicate_max_amount_multiplier": 1.5,
+            "near_duplicate_quantity_perturbation_probability": 0.20,
+            "overuse_peer_rate_multiplier": 1.25,
+            "overuse_max_tests_per_claim": 2,
+        },
+        "harder_challenge": {
+            "upcoding_max_amount_multiplier": 1.5,
+            "drug_overprescribing_max_amount_multiplier": 1.75,
+            "near_duplicate_max_amount_multiplier": 1.25,
+            "near_duplicate_quantity_perturbation_probability": 0.10,
+            "overuse_peer_rate_multiplier": 1.10,
+            "overuse_max_tests_per_claim": 1,
+        },
+    }
+    FRAUD_FAMILY_BY_MECHANISM = {
+        "duplicate_billing": "duplicate_billing",
+        "duplicate_near_claim": "duplicate_billing",
+        "upcoding": "upcoding",
+        "excessive_testing": "excessive_testing",
+        "drug_overprescribing": "drug_overprescribing",
+        "dpc_severity_upcoding": "dpc_severity_upcoding",
+        "phantom_billing": "phantom_billing",
+        "unbundling": "unbundling",
+        "provider_collusion": "provider_collusion",
+    }
+    REQUESTED_UNIT_BY_MECHANISM = {
+        "duplicate_billing": "claim_procedure_mutation_event",
+        "duplicate_near_claim": "inserted_claim_mutation_event",
+        "upcoding": "claim_procedure_mutation_event",
+        "excessive_testing": "provider_mutation_event",
+        "drug_overprescribing": "claim_or_drug_mutation_event",
+        "dpc_severity_upcoding": "claim_dpc_mutation_event",
+        "phantom_billing": "inserted_claim_mutation_event",
+        "unbundling": "claim_procedure_mutation_event",
+        "provider_collusion": "inserted_claim_mutation_event",
+    }
+    SUBTYPES_BY_MECHANISM = {
+        "duplicate_billing": ("exact_duplicate", "same_family_duplicate", "adjacent_month_duplicate"),
+        "duplicate_near_claim": ("near_duplicate_claim",),
+        "upcoding": ("higher_cost_same_family",),
+        "excessive_testing": ("provider_level_peer_outlier",),
+        "drug_overprescribing": (
+            "excess_days_supply",
+            "early_refill",
+            "duplicate_therapeutic_class",
+            "high_cost_substitution",
+            "diagnosis_incompatible_prescribing",
+        ),
+        "dpc_severity_upcoding": ("valid_dpc_table_transition",),
+        "phantom_billing": ("artificial_short_episode",),
+        "unbundling": ("bundle_to_components",),
+        "provider_collusion": ("shared_patient_cluster",),
+    }
     DPC_CODE_COLUMNS = ("classification_code", "dpc_code_family", "dpc_code", "mdc_code")
     FRAUD_LABEL_COLUMNS = [
         "fraud_label_id", "claim_id", "patient_id", "provider_id", "fraud_flag", "is_fraud",
         "fraud_type", "fraud_subtype", "fraud_rule_id", "rule_version", "fraud_severity",
         "fraud_amount_points", "fraud_amount_yen", "mutation_id", "evidence_table",
         "evidence_key", "label_confidence", "injected_at_stage", "explanation",
+        "schema_version", "fraud_mechanism", "fraud_family", "mutation_event_id",
+        "source_claim_id", "inserted_claim_flag", "affected_entity_type", "affected_entity_id",
+        "requested_unit_definition", "clean_total_points", "injected_total_points",
+        "independently_recomputed_delta_points", "independently_recomputed_delta_yen",
+        "counterfactual_reconciliation_status",
+        "fraud_difficulty_scenario", "configured_amount_multiplier_upper_bound",
+        "configured_near_duplicate_quantity_perturbation_probability",
+        "configured_overuse_peer_rate_multiplier", "configured_overuse_max_tests_per_claim",
+        "clinical_compatibility_enforced",
     ]
     MUTATION_AUDIT_COLUMNS = [
         "mutation_id", "fraud_type", "table_name", "primary_key", "claim_id",
@@ -62,6 +190,16 @@ class FraudInjectionEngine:
         "original_points", "component_total_points", "clean_cluster_density",
         "fraud_cluster_density", "shared_patient_count", "provider_count",
         "repeated_claim_window_days",
+        "schema_version", "fraud_mechanism", "fraud_family", "fraud_subtype",
+        "mutation_event_id", "source_claim_id", "inserted_claim_flag",
+        "affected_entity_type", "affected_entity_id", "requested_unit_definition",
+        "clean_total_points", "injected_total_points",
+        "independently_recomputed_delta_points", "independently_recomputed_delta_yen",
+        "counterfactual_reconciliation_status",
+        "fraud_difficulty_scenario", "configured_amount_multiplier_upper_bound",
+        "configured_near_duplicate_quantity_perturbation_probability",
+        "configured_overuse_peer_rate_multiplier", "configured_overuse_max_tests_per_claim",
+        "clinical_compatibility_enforced",
     ]
     PLAN_COLUMNS = [
         "fraud_type", "requested_count", "eligible_count", "planned_count",
@@ -69,6 +207,18 @@ class FraudInjectionEngine:
         "actual_mutation_count", "actual_unique_claim_count",
         "actual_delta_points_sum", "actual_delta_yen_sum",
         "actual_success_rate", "actual_shortfall_reason",
+        "schema_version", "fraud_mechanism", "fraud_family",
+        "requested_unit_definition", "allocation_basis",
+        "composition_allocation_basis", "fraud_type_weight", "fraud_type_weight_share",
+        "attempted_mutation_count",
+        "successful_mutation_event_count", "failed_mutation_count",
+        "inserted_claim_count", "actual_unique_patient_count",
+        "actual_unique_provider_count", "independently_recomputed_delta_points",
+        "independently_recomputed_delta_yen", "reconciliation_status",
+        "fraud_difficulty_scenario", "configured_amount_multiplier_upper_bound",
+        "configured_near_duplicate_quantity_perturbation_probability",
+        "configured_overuse_peer_rate_multiplier", "configured_overuse_max_tests_per_claim",
+        "clinical_compatibility_enforced",
     ]
     VALID_FRAUD_TYPES = {
         "duplicate_billing",
@@ -79,6 +229,7 @@ class FraudInjectionEngine:
         "phantom_billing",
         "unbundling",
         "provider_collusion",
+        "duplicate_near_claim",
     }
 
     def __init__(
@@ -92,6 +243,7 @@ class FraudInjectionEngine:
         self.clean_dir = Path(clean_dir) if clean_dir else self.synthetic_dir / "clean"
         self.fraud_dir = Path(fraud_dir) if fraud_dir else self.synthetic_dir / "fraud_injected"
         self.config = config or FraudInjectionConfig()
+        self._validate_difficulty_configuration()
         self.rng = np.random.default_rng(self.config.random_seed)
         self.required_files = [
             "patients.csv", "providers.csv", "provider_specialties.csv", "episodes.csv",
@@ -104,6 +256,7 @@ class FraudInjectionEngine:
         self.fraud_dir.mkdir(parents=True, exist_ok=True)
 
         tables = self._load_tables()
+        self._clean_claim_ids = set(tables["claims"]["claim_id"].astype(str))
         self._write_tables(tables, self.clean_dir)
         fraud_tables = {name: df.copy() for name, df in tables.items()}
         injection_plan = self._build_injection_plan(fraud_tables)
@@ -131,15 +284,6 @@ class FraudInjectionEngine:
 
         fraud_labels = pd.DataFrame.from_records(labels, columns=self.FRAUD_LABEL_COLUMNS)
         mutation_audit = pd.DataFrame.from_records(audit_rows, columns=self.MUTATION_AUDIT_COLUMNS)
-        injection_plan = self._reconcile_injection_plan(injection_plan, fraud_labels, mutation_audit)
-        provider_fraud_labels = pd.DataFrame.from_records(
-            provider_labels,
-            columns=["provider_id", "is_fraud", "fraud_type", "fraud_severity", "mutation_count", "label_confidence"],
-        )
-        self._validate_outputs(fraud_tables, fraud_labels, tables)
-        self._write_tables(fraud_tables, self.fraud_dir)
-        injection_plan.to_csv(self.fraud_dir / "fraud_injection_plan.csv", index=False, encoding="utf-8-sig")
-        injection_plan.to_csv(self.synthetic_dir / "fraud_injection_plan.csv", index=False, encoding="utf-8-sig")
         candidate_skips = pd.DataFrame.from_records(
             getattr(self, "_candidate_skip_rows", []),
             columns=[
@@ -147,12 +291,63 @@ class FraudInjectionEngine:
                 "candidate_table", "candidate_key", "skip_reason", "stage",
             ],
         )
+        counterfactual_audit = self._build_counterfactual_delta_audit(tables, fraud_tables, fraud_labels)
+        fraud_labels, mutation_audit = self._apply_independent_counterfactual_deltas(
+            fraud_labels,
+            mutation_audit,
+            counterfactual_audit,
+        )
+        injection_plan = self._reconcile_injection_plan(
+            injection_plan,
+            fraud_labels,
+            mutation_audit,
+            counterfactual_audit,
+        )
+        mechanism_reconciliation = self._build_mechanism_reconciliation(
+            injection_plan,
+            fraud_labels,
+            mutation_audit,
+            counterfactual_audit,
+        )
+        subtype_reconciliation = self._build_subtype_reconciliation(
+            injection_plan,
+            fraud_labels,
+            mutation_audit,
+            counterfactual_audit,
+        )
+        prevalence_reconciliation = self._build_prevalence_reconciliation(
+            tables,
+            fraud_tables,
+            injection_plan,
+            fraud_labels,
+            mutation_audit,
+        )
+        provider_fraud_labels = pd.DataFrame.from_records(
+            provider_labels,
+            columns=["provider_id", "is_fraud", "fraud_type", "fraud_severity", "mutation_count", "label_confidence"],
+        )
+        self._validate_outputs(
+            fraud_tables,
+            fraud_labels,
+            tables,
+            counterfactual_audit=counterfactual_audit,
+            mechanism_reconciliation=mechanism_reconciliation,
+        )
+        self._write_tables(fraud_tables, self.fraud_dir)
+        injection_plan.to_csv(self.fraud_dir / "fraud_injection_plan.csv", index=False, encoding="utf-8-sig")
+        injection_plan.to_csv(self.synthetic_dir / "fraud_injection_plan.csv", index=False, encoding="utf-8-sig")
         candidate_skips.to_csv(self.fraud_dir / "fraud_candidate_audit.csv", index=False, encoding="utf-8-sig")
         candidate_skips.to_csv(self.synthetic_dir / "fraud_candidate_audit.csv", index=False, encoding="utf-8-sig")
         fraud_labels.to_csv(self.fraud_dir / "fraud_labels.csv", index=False, encoding="utf-8-sig")
         fraud_labels.to_csv(self.synthetic_dir / "fraud_labels.csv", index=False, encoding="utf-8-sig")
         mutation_audit.to_csv(self.fraud_dir / "fraud_mutation_audit.csv", index=False, encoding="utf-8-sig")
         mutation_audit.to_csv(self.synthetic_dir / "fraud_mutation_audit.csv", index=False, encoding="utf-8-sig")
+        self._write_reconciliation_artifacts(
+            mechanism_reconciliation,
+            subtype_reconciliation,
+            prevalence_reconciliation,
+            counterfactual_audit,
+        )
         if not provider_fraud_labels.empty:
             provider_fraud_labels.to_csv(self.fraud_dir / "provider_fraud_labels.csv", index=False, encoding="utf-8-sig")
             provider_fraud_labels.to_csv(self.synthetic_dir / "provider_fraud_labels.csv", index=False, encoding="utf-8-sig")
@@ -161,6 +356,16 @@ class FraudInjectionEngine:
     def _build_injection_plan(self, tables: dict[str, pd.DataFrame]) -> pd.DataFrame:
         requested = self._requested_counts()
         eligible = self._eligible_counts(tables)
+        resolved_weights = {
+            fraud_type: float(
+                self.config.fraud_type_weights.get(
+                    fraud_type,
+                    1.0 if int(requested_count) > 0 else 0.0,
+                )
+            )
+            for fraud_type, requested_count in requested.items()
+        }
+        weight_total = sum(resolved_weights.values())
         rows = []
         for fraud_type, requested_count in requested.items():
             eligible_count = int(eligible.get(fraud_type, 0))
@@ -177,6 +382,20 @@ class FraudInjectionEngine:
             rows.append(
                 {
                     "fraud_type": fraud_type,
+                    "schema_version": str(self.config.schema_version),
+                    "fraud_mechanism": fraud_type,
+                    "fraud_family": self._fraud_family(fraud_type),
+                    "requested_unit_definition": self._requested_unit_definition(fraud_type),
+                    "allocation_basis": str(self.config.allocation_basis),
+                    "composition_allocation_basis": str(
+                        self.config.composition_allocation_basis
+                    ),
+                    "fraud_type_weight": resolved_weights[fraud_type],
+                    "fraud_type_weight_share": (
+                        round(resolved_weights[fraud_type] / weight_total, 10)
+                        if weight_total > 0
+                        else 0.0
+                    ),
                     "requested_count": int(requested_count),
                     "eligible_count": eligible_count,
                     "planned_count": int(planned_count),
@@ -189,6 +408,27 @@ class FraudInjectionEngine:
                     "actual_delta_yen_sum": 0,
                     "actual_success_rate": 0.0,
                     "actual_shortfall_reason": "",
+                    "attempted_mutation_count": 0,
+                    "successful_mutation_event_count": 0,
+                    "failed_mutation_count": 0,
+                    "inserted_claim_count": 0,
+                    "actual_unique_patient_count": 0,
+                    "actual_unique_provider_count": 0,
+                    "independently_recomputed_delta_points": 0.0,
+                    "independently_recomputed_delta_yen": 0,
+                    "reconciliation_status": "PASS",
+                    "fraud_difficulty_scenario": str(self.config.fraud_difficulty_scenario),
+                    "configured_amount_multiplier_upper_bound": self._amount_multiplier_upper_bound(fraud_type),
+                    "configured_near_duplicate_quantity_perturbation_probability": (
+                        self._difficulty_value("near_duplicate_quantity_perturbation_probability")
+                    ),
+                    "configured_overuse_peer_rate_multiplier": self._difficulty_value(
+                        "overuse_peer_rate_multiplier"
+                    ),
+                    "configured_overuse_max_tests_per_claim": self._difficulty_value(
+                        "overuse_max_tests_per_claim"
+                    ),
+                    "clinical_compatibility_enforced": int(self._clinical_compatibility_enforced()),
                 }
             )
         return pd.DataFrame(rows, columns=self.PLAN_COLUMNS)
@@ -198,8 +438,10 @@ class FraudInjectionEngine:
         plan: pd.DataFrame,
         labels: pd.DataFrame,
         audit: pd.DataFrame,
+        counterfactual_audit: pd.DataFrame | None = None,
     ) -> pd.DataFrame:
         out = plan.copy()
+        counterfactual_audit = counterfactual_audit if counterfactual_audit is not None else pd.DataFrame()
         for idx, row in out.iterrows():
             fraud_type = str(row["fraud_type"])
             planned = int(row.get("planned_count", 0))
@@ -209,24 +451,63 @@ class FraudInjectionEngine:
                 actual_mutations = int(audit["mutation_id"].astype(str).isin(label_subset["mutation_id"].astype(str)).sum())
             else:
                 actual_mutations = 0
+            event_column = "mutation_event_id" if "mutation_event_id" in label_subset.columns else "mutation_id"
+            successful_events = int(label_subset[event_column].dropna().astype(str).nunique()) if not label_subset.empty else 0
+            attempted_events = int(planned)
+            failed_events = max(attempted_events - successful_events, 0)
+            independent_subset = (
+                counterfactual_audit[
+                    counterfactual_audit.get(
+                        "fraud_mechanism",
+                        counterfactual_audit.get("fraud_type", pd.Series("", index=counterfactual_audit.index)),
+                    ).astype(str).eq(fraud_type)
+                ]
+                if not counterfactual_audit.empty
+                else pd.DataFrame()
+            )
+            independent_points = float(
+                pd.to_numeric(independent_subset.get("independently_recomputed_delta_points", 0), errors="coerce")
+                .fillna(0.0)
+                .sum()
+            ) if not independent_subset.empty else 0.0
             out.loc[idx, "actual_label_count"] = actual_labels
             out.loc[idx, "actual_mutation_count"] = actual_mutations
             out.loc[idx, "actual_unique_claim_count"] = int(label_subset["claim_id"].nunique()) if not label_subset.empty else 0
-            out.loc[idx, "actual_delta_points_sum"] = round(float(pd.to_numeric(label_subset.get("fraud_amount_points", 0), errors="coerce").fillna(0.0).sum()), 2) if not label_subset.empty else 0.0
-            out.loc[idx, "actual_delta_yen_sum"] = int(pd.to_numeric(label_subset.get("fraud_amount_yen", 0), errors="coerce").fillna(0.0).sum()) if not label_subset.empty else 0
-            out.loc[idx, "actual_success_rate"] = round(actual_labels / planned, 6) if planned else 0.0
-            if actual_labels < planned:
+            out.loc[idx, "actual_unique_patient_count"] = int(label_subset["patient_id"].nunique()) if not label_subset.empty else 0
+            out.loc[idx, "actual_unique_provider_count"] = int(label_subset["provider_id"].nunique()) if not label_subset.empty else 0
+            out.loc[idx, "inserted_claim_count"] = int(
+                label_subset.loc[pd.to_numeric(label_subset.get("inserted_claim_flag", 0), errors="coerce").fillna(0).astype(int).eq(1), "claim_id"].nunique()
+            ) if not label_subset.empty else 0
+            out.loc[idx, "attempted_mutation_count"] = attempted_events
+            out.loc[idx, "successful_mutation_event_count"] = successful_events
+            out.loc[idx, "failed_mutation_count"] = failed_events
+            out.loc[idx, "actual_delta_points_sum"] = round(independent_points, 2)
+            out.loc[idx, "actual_delta_yen_sum"] = int(round(independent_points * self.config.cost_yen_per_point))
+            out.loc[idx, "independently_recomputed_delta_points"] = round(independent_points, 2)
+            out.loc[idx, "independently_recomputed_delta_yen"] = int(round(independent_points * self.config.cost_yen_per_point))
+            out.loc[idx, "actual_success_rate"] = round(successful_events / planned, 6) if planned else 0.0
+            if successful_events < planned:
                 if int(row.get("eligible_count", 0)) < int(row.get("requested_count", 0)):
                     reason = str(row.get("skip_reason", "candidate_limited") or "candidate_limited")
                 else:
                     reason = "mutation_validation_or_label_guardrail"
                 out.loc[idx, "actual_shortfall_reason"] = reason
+            accounting_ok = (
+                int(row.get("requested_count", 0)) == int(row.get("planned_count", 0)) + int(row.get("skipped_count", 0))
+                and attempted_events == successful_events + failed_events
+                and successful_events <= planned
+            )
+            if not independent_subset.empty and "reconciliation_status" in independent_subset.columns:
+                accounting_ok = accounting_ok and not independent_subset["reconciliation_status"].astype(str).str.startswith("FAIL").any()
+            out.loc[idx, "reconciliation_status"] = "PASS" if accounting_ok else "FAIL"
         return out[self.PLAN_COLUMNS]
 
     @staticmethod
     def _labels_for_plan_type(labels: pd.DataFrame, fraud_type: str) -> pd.DataFrame:
         if labels.empty:
             return labels
+        if "fraud_mechanism" in labels.columns:
+            return labels[labels["fraud_mechanism"].astype(str) == fraud_type].copy()
         if fraud_type == "duplicate_near_claim" and "fraud_subtype" in labels.columns:
             return labels[labels["fraud_subtype"].astype(str) == "near_duplicate_claim"].copy()
         subset = labels[labels["fraud_type"].astype(str) == fraud_type].copy()
@@ -545,7 +826,14 @@ class FraudInjectionEngine:
             )
             self._set_claim_date_fields(new_claim, new_date)
             new_claim["claim_sequence_in_episode"] = new_sequence
-            prepared = self._prepare_near_duplicate_children(tables, old_claim_id, new_claim_id, str(new_claim["claim_date"]), staged_children)
+            prepared = self._prepare_near_duplicate_children(
+                tables,
+                old_claim_id,
+                new_claim_id,
+                str(new_claim["claim_date"]),
+                staged_children,
+                source_claim_total=float(getattr(claim, "total_points", 0.0) or 0.0),
+            )
             valid, amount, reason = self._validate_prepared_inserted_claim(new_claim, prepared)
             if not valid:
                 self._record_candidate_skip("duplicate_near_claim", old_claim_id, claim.patient_id, claim.provider_id, "claims", old_claim_id, reason)
@@ -564,9 +852,10 @@ class FraudInjectionEngine:
             self._extend_episode_to_claim_date(tables, str(claim.episode_id), new_date)
             self._append_label(
                 labels, new_claim_id, claim.patient_id, claim.provider_id,
-                "duplicate_billing", "near_duplicate_claim", "FRD_DUP_002", "moderate",
+                "duplicate_near_claim", "near_duplicate_claim", "FRD_DUP_002", "moderate",
                 amount, f"near duplicate claim within {day_shift} days", "claims",
                 new_claim_id, old_claim_id, new_claim_id,
+                source_claim_id=old_claim_id,
             )
             produced += 1
             if produced >= self._planned_count("duplicate_near_claim"):
@@ -630,10 +919,20 @@ class FraudInjectionEngine:
             pool = pool[pool["care_setting_compatibility"].astype(str).isin(["both", "outpatient"])]
         if pool.empty:
             return None
-        upper = max(old_points * 5, old_points + 1)
-        plausible = pool[pd.to_numeric(pool["points_per_unit"], errors="coerce") <= upper]
-        if not plausible.empty:
-            pool = plausible
+        multiplier_bound = self._difficulty_value("upcoding_max_amount_multiplier")
+        if multiplier_bound is None:
+            # Preserve the historical legacy selection: <=5x was preferred,
+            # but a higher candidate was allowed when the preferred pool was
+            # empty. Corrected scenarios below treat their bounds as hard.
+            preferred_upper = max(old_points * 5.0, old_points + 1)
+            plausible = pool[pd.to_numeric(pool["points_per_unit"], errors="coerce") <= preferred_upper]
+            if not plausible.empty:
+                pool = plausible
+        else:
+            upper = old_points * float(multiplier_bound)
+            pool = pool[pd.to_numeric(pool["points_per_unit"], errors="coerce") <= upper]
+            if pool.empty:
+                return None
         return pool.sort_values("points_per_unit").iloc[min(len(pool) - 1, max(0, len(pool) // 2))]
 
     def _inject_excessive_testing(self, tables: dict[str, pd.DataFrame], labels: list[dict[str, object]]) -> None:
@@ -668,6 +967,10 @@ class FraudInjectionEngine:
         if eligible.empty:
             eligible = provider_claims.sort_values("claim_count", ascending=False)
         sampled_providers = self._sample(eligible, min(planned, len(eligible)))
+        clinical_rules = load_clinical_rule_files() if self._clinical_compatibility_enforced() else {}
+        peer_rate_multiplier = float(self._difficulty_value("overuse_peer_rate_multiplier"))
+        max_tests_per_claim_value = self._difficulty_value("overuse_max_tests_per_claim")
+        max_tests_per_claim = None if max_tests_per_claim_value is None else int(max_tests_per_claim_value)
         provider_context_by_provider = {
             str(provider_id): group.sort_values("claim_date")
             for provider_id, group in provider_context.groupby(provider_context["provider_id"].astype(str), sort=False)
@@ -683,15 +986,40 @@ class FraudInjectionEngine:
             baseline_rate = float(getattr(provider, "baseline_test_rate", 0.0))
             peer_p95 = float(getattr(provider, "peer_p95", baseline_rate))
             peer_mean = float(getattr(provider, "peer_mean", baseline_rate))
-            target_tests = int(np.ceil(max(peer_p95 * float(provider.claim_count), peer_mean * 1.5 * float(provider.claim_count), baseline_rate * provider.claim_count + 1)))
+            target_tests = int(
+                np.ceil(
+                    max(
+                        peer_p95 * float(provider.claim_count),
+                        peer_mean * peer_rate_multiplier * float(provider.claim_count),
+                        baseline_rate * provider.claim_count + 1,
+                    )
+                )
+            )
             tests_to_add = max(target_tests - int(getattr(provider, "test_count", 0)), len(affected))
             templates = self._sample(templates_unique, min(max(2, tests_to_add), len(templates_unique)))
             if templates.empty:
                 continue
             amount_by_claim: dict[str, float] = {}
+            additions_by_claim: dict[str, int] = {}
+            added_count = 0
             for j in range(tests_to_add):
                 claim = affected.iloc[j % len(affected)]
-                template = templates.iloc[j % len(templates)]
+                claim_key = str(claim["claim_id"])
+                if max_tests_per_claim is not None and additions_by_claim.get(claim_key, 0) >= max_tests_per_claim:
+                    continue
+                compatible_templates = self._compatible_test_templates(templates, claim, clinical_rules)
+                if compatible_templates.empty:
+                    self._record_candidate_skip(
+                        "excessive_testing",
+                        claim["claim_id"],
+                        claim["patient_id"],
+                        claim["provider_id"],
+                        "claim_procedures",
+                        claim["claim_id"],
+                        "no_clinically_compatible_test_template",
+                    )
+                    continue
+                template = compatible_templates.iloc[j % len(compatible_templates)]
                 row = template.copy()
                 row["claim_procedure_id"] = self._next_child_ids(tables["claim_procedures"], "claim_procedure_id", "CPR", 1)[0]
                 row["claim_id"] = claim["claim_id"]
@@ -702,8 +1030,10 @@ class FraudInjectionEngine:
                 row["provider_specialty"] = claim.get("selected_specialty", row.get("provider_specialty", ""))
                 row["diagnosis_chapter"] = str(claim.get("primary_diagnosis_code", ""))[:1]
                 new_rows.append(row)
-                amount_by_claim[str(claim["claim_id"])] = amount_by_claim.get(str(claim["claim_id"]), 0.0) + float(row["total_points"])
-            post_rate = (float(getattr(provider, "test_count", 0)) + tests_to_add) / max(float(provider.claim_count), 1.0)
+                amount_by_claim[claim_key] = amount_by_claim.get(claim_key, 0.0) + float(row["total_points"])
+                additions_by_claim[claim_key] = additions_by_claim.get(claim_key, 0) + 1
+                added_count += 1
+            post_rate = (float(getattr(provider, "test_count", 0)) + added_count) / max(float(provider.claim_count), 1.0)
             for claim_id, amount in amount_by_claim.items():
                 claim = affected[affected["claim_id"].astype(str) == claim_id].iloc[0]
                 self._append_label(
@@ -711,15 +1041,43 @@ class FraudInjectionEngine:
                     "excessive_testing", "provider_level_peer_outlier", "FRD_TEST_001", "moderate",
                     amount, "provider test rate raised above peer baseline across multiple claims", "claim_procedures",
                     str(claim["claim_id"]), baseline_rate, post_rate,
+                    affected_entity_type="provider",
+                    affected_entity_id=provider.provider_id,
+                    mutation_event_id=f"EVT_EXCESSIVE_TESTING_{provider.provider_id}",
                 )
                 self._annotate_last_audit(
                     baseline_test_rate=round(baseline_rate, 4),
                     post_injection_test_rate=round(post_rate, 4),
                     peer_group_p95=round(peer_p95, 4),
                     affected_claim_count=int(len(amount_by_claim)),
-                    subtype_evidence=f"provider_id={provider.provider_id};tests_added={tests_to_add}",
+                    subtype_evidence=f"provider_id={provider.provider_id};tests_added={added_count};difficulty={self.config.fraud_difficulty_scenario}",
                 )
         tables["claim_procedures"] = pd.concat([procedures, pd.DataFrame(new_rows)], ignore_index=True)
+
+    def _compatible_test_templates(
+        self,
+        templates: pd.DataFrame,
+        claim: pd.Series,
+        rules: dict[str, object],
+    ) -> pd.DataFrame:
+        if templates.empty or not self._clinical_compatibility_enforced():
+            return templates
+        icd10 = str(claim.get("primary_diagnosis_code", ""))
+        specialty = str(claim.get("selected_specialty", ""))
+        mask = templates.apply(
+            lambda row: diagnosis_procedure_compatible(
+                icd10,
+                str(row.get("procedure_category", "")),
+                rules.get("diagnosis_procedure_compatibility"),
+            )
+            and provider_specialty_procedure_compatible(
+                specialty,
+                str(row.get("procedure_category", "")),
+                rules.get("provider_specialty_procedure_rules"),
+            ),
+            axis=1,
+        )
+        return templates[mask].copy()
 
     def _inject_drug_overprescribing(self, tables: dict[str, pd.DataFrame], labels: list[dict[str, object]]) -> None:
         drugs = tables["claim_drugs"]
@@ -810,17 +1168,39 @@ class FraudInjectionEngine:
                 peer_p95 = int(days_peer_p95.get(str(row.drug_class), base_days))
                 new_days = max(base_days + 1, peer_p95 + 7, 84)
                 quantity_multiplier = int(np.ceil(new_days / base_days))
-                new_quantity = int(row.quantity) * quantity_multiplier
+                old_quantity = max(int(row.quantity), 1)
+                new_quantity = old_quantity * quantity_multiplier
+                multiplier_bound = self._difficulty_value("drug_overprescribing_max_amount_multiplier")
+                if multiplier_bound is not None:
+                    max_quantity = int(
+                        np.floor(
+                            (old_total * float(multiplier_bound))
+                            / max(float(row.points_per_unit), 1e-9)
+                        )
+                    )
+                    new_quantity = min(new_quantity, max_quantity)
+                    if new_quantity <= old_quantity:
+                        continue
+                    new_days = max(
+                        base_days + 1,
+                        int(np.floor(base_days * new_quantity / old_quantity)),
+                    )
                 new_total = round(new_quantity * float(row.points_per_unit), 2)
                 tables["claim_drugs"].loc[mask, "days_supply"] = new_days
                 tables["claim_drugs"].loc[mask, "quantity"] = new_quantity
                 tables["claim_drugs"].loc[mask, "total_points"] = new_total
-                evidence = {"old_days_supply": base_days, "new_days_supply": new_days, "peer_p95_days_supply": peer_p95}
+                evidence = {
+                    "old_days_supply": base_days,
+                    "new_days_supply": new_days,
+                    "peer_p95_days_supply": peer_p95,
+                    "configured_amount_multiplier_upper_bound": multiplier_bound,
+                }
             if self._append_label(
                 labels, label_claim_id, row.patient_id, row.provider_id,
                 "drug_overprescribing", subtype, "FRD_DRUG_001", "severe",
                 max(new_total - old_total, new_total), "drug prescribing pattern exceeds clinical baseline",
                 "claim_drugs", evidence_key, old_total, new_total,
+                source_claim_id=row.claim_id,
             ):
                 self._annotate_last_audit(subtype_evidence=json.dumps(evidence, ensure_ascii=False, sort_keys=True))
                 produced += 1
@@ -844,6 +1224,12 @@ class FraudInjectionEngine:
             pool = same_route
         if higher_cost:
             pool = pool[pd.to_numeric(pool["points_per_unit"], errors="coerce") > old_points]
+        multiplier_bound = self._difficulty_value("drug_overprescribing_max_amount_multiplier")
+        if multiplier_bound is not None:
+            pool = pool[
+                pd.to_numeric(pool["points_per_unit"], errors="coerce")
+                <= old_points * float(multiplier_bound)
+            ]
         if pool.empty:
             return None
         return pool.sort_values("points_per_unit", ascending=not higher_cost).iloc[0]
@@ -864,6 +1250,21 @@ class FraudInjectionEngine:
         if not wanted:
             wanted = ["urology", "psychiatric"] if str(getattr(row, "drug_class", "")) not in {"urology", "psychiatric"} else ["respiratory"]
         pool = master[master["drug_class"].astype(str).isin(wanted)].copy()
+        old_points = float(getattr(row, "points_per_unit", 0.0) or 0.0)
+        # This subtype is part of drug *overprescribing*, so an incompatible
+        # substitution must also increase the independently reconstructed
+        # bill.  Selecting the cheapest incompatible class could otherwise
+        # lower the relational claim total while still emitting a positive
+        # fraud label.
+        pool = pool[
+            pd.to_numeric(pool["points_per_unit"], errors="coerce") > old_points
+        ]
+        multiplier_bound = self._difficulty_value("drug_overprescribing_max_amount_multiplier")
+        if multiplier_bound is not None:
+            pool = pool[
+                pd.to_numeric(pool["points_per_unit"], errors="coerce")
+                <= old_points * float(multiplier_bound)
+            ]
         if pool.empty:
             return None
         return pool.sort_values("points_per_unit").iloc[0]
@@ -1110,6 +1511,7 @@ class FraudInjectionEngine:
                 "phantom_billing", "artificial_short_episode", "FRD_PHANTOM_001", "moderate",
                 amount, "artificial short episode and low-probability claim",
                 "claims", new_claim_id, "absent", new_claim_id,
+                source_claim_id=claim.claim_id,
             )
             self._annotate_last_audit(
                 prior_patient_provider_visits=prior_visits,
@@ -1316,6 +1718,7 @@ class FraudInjectionEngine:
                 "provider_collusion", "shared_patient_cluster", "FRD_COLLUSION_001", "systematic",
                 amount, "cross-provider repeated billing pattern",
                 "claims", new_claim_id, str(claim.claim_id), new_claim_id,
+                source_claim_id=claim.claim_id,
             )
             fraud_density = min(1.0, clean_density + (offset + 1) / max(len(provider_ids) * max(len(shared_patients), 1), 1))
             self._annotate_last_audit(
@@ -1386,6 +1789,544 @@ class FraudInjectionEngine:
             claims["total_yen"] = claims["total_cost_yen"]
         tables["claims"] = claims
 
+    @staticmethod
+    def _relational_claim_totals(tables: dict[str, pd.DataFrame]) -> pd.Series:
+        """Recompute claim totals from base points and billable child tables.
+
+        This intentionally does not read ``claims.total_points`` so the
+        counterfactual audit is independent of both the label amount and the
+        mutation-audit amount written during injection.
+        """
+
+        claims = tables.get("claims", pd.DataFrame())
+        if claims.empty or "claim_id" not in claims.columns:
+            return pd.Series(dtype=float)
+        claim_ids = claims["claim_id"].astype(str)
+        base = pd.to_numeric(
+            claims.get("base_points", pd.Series(0.0, index=claims.index)),
+            errors="coerce",
+        ).fillna(0.0)
+        totals = pd.Series(base.to_numpy(dtype=float), index=claim_ids.to_numpy()).groupby(level=0).sum()
+        for table_name, points_column in [
+            ("claim_procedures", "total_points"),
+            ("claim_drugs", "total_points"),
+            ("claim_dpc", "total_dpc_points"),
+        ]:
+            table = tables.get(table_name, pd.DataFrame())
+            if table.empty or "claim_id" not in table.columns or points_column not in table.columns:
+                continue
+            points = pd.to_numeric(table[points_column], errors="coerce").fillna(0.0)
+            child_totals = points.groupby(table["claim_id"].astype(str)).sum()
+            totals = totals.add(child_totals, fill_value=0.0)
+        return totals.round(2).sort_index()
+
+    def _build_counterfactual_delta_audit(
+        self,
+        clean_tables: dict[str, pd.DataFrame],
+        fraud_tables: dict[str, pd.DataFrame],
+        labels: pd.DataFrame,
+    ) -> pd.DataFrame:
+        columns = [
+            "schema_version", "fraud_mechanism", "fraud_family", "fraud_subtype",
+            "mutation_id", "mutation_event_id", "claim_id", "source_claim_id",
+            "patient_id", "provider_id", "inserted_claim_flag",
+            "affected_entity_type", "affected_entity_id", "requested_unit_definition",
+            "clean_total_points", "injected_total_points",
+            "independently_recomputed_delta_points", "independently_recomputed_delta_yen",
+            "reported_delta_points_before_reconciliation", "delta_correction_points",
+            "legacy_delta_corrected_flag", "reconciliation_status",
+            "fraud_difficulty_scenario", "configured_amount_multiplier_upper_bound",
+            "configured_near_duplicate_quantity_perturbation_probability",
+            "configured_overuse_peer_rate_multiplier", "configured_overuse_max_tests_per_claim",
+            "clinical_compatibility_enforced", "source_clean_total_points",
+            "observed_claim_total_multiplier", "difficulty_bound_status",
+        ]
+        if labels.empty:
+            return pd.DataFrame(columns=columns)
+
+        clean_totals = self._relational_claim_totals(clean_tables)
+        injected_totals = self._relational_claim_totals(fraud_tables)
+        clean_claim_ids = set(clean_totals.index.astype(str))
+        injected_claim_ids = set(injected_totals.index.astype(str))
+        event_column = "mutation_event_id" if "mutation_event_id" in labels.columns else "mutation_id"
+        event_counts = labels.groupby(labels["claim_id"].astype(str))[event_column].nunique()
+        rows: list[dict[str, object]] = []
+        for label in labels.itertuples(index=False):
+            claim_id = str(label.claim_id)
+            clean_total = float(clean_totals.get(claim_id, 0.0))
+            injected_total = float(injected_totals.get(claim_id, 0.0))
+            independent_delta = round(injected_total - clean_total, 2)
+            reported_delta = round(float(getattr(label, "fraud_amount_points", 0.0) or 0.0), 2)
+            if claim_id not in injected_claim_ids:
+                status = "FAIL_MISSING_INJECTED_CLAIM"
+            elif independent_delta <= 0:
+                status = "FAIL_NON_POSITIVE_INDEPENDENT_DELTA"
+            elif int(event_counts.get(claim_id, 0)) > 1:
+                status = "WARN_MULTI_EVENT_CLAIM_ATTRIBUTION"
+            else:
+                status = "PASS"
+            mechanism = str(getattr(label, "fraud_mechanism", getattr(label, "fraud_type", "")))
+            inserted_flag = int(getattr(label, "inserted_claim_flag", int(claim_id not in clean_claim_ids)) or 0)
+            source_claim_id = str(getattr(label, "source_claim_id", "") or "")
+            source_clean_total = float(clean_totals.get(source_claim_id, clean_total))
+            raw_multiplier_bound = getattr(
+                label,
+                "configured_amount_multiplier_upper_bound",
+                self._amount_multiplier_upper_bound(mechanism),
+            )
+            multiplier_bound = (
+                None
+                if raw_multiplier_bound is None or pd.isna(raw_multiplier_bound)
+                else float(raw_multiplier_bound)
+            )
+            observed_multiplier = (
+                round(injected_total / source_clean_total, 6)
+                if source_clean_total > 0
+                else np.nan
+            )
+            if multiplier_bound is None:
+                difficulty_bound_status = "NOT_APPLICABLE"
+            elif pd.isna(observed_multiplier):
+                difficulty_bound_status = "FAIL_MISSING_SOURCE_TOTAL"
+            elif float(observed_multiplier) <= multiplier_bound + 1e-9:
+                difficulty_bound_status = "PASS"
+            else:
+                difficulty_bound_status = "FAIL_EXCEEDS_BOUND"
+            correction = round(independent_delta - reported_delta, 2)
+            rows.append(
+                {
+                    "schema_version": str(getattr(label, "schema_version", self.config.schema_version)),
+                    "fraud_mechanism": mechanism,
+                    "fraud_family": str(getattr(label, "fraud_family", self._fraud_family(mechanism))),
+                    "fraud_subtype": str(getattr(label, "fraud_subtype", "")),
+                    "mutation_id": str(label.mutation_id),
+                    "mutation_event_id": str(getattr(label, "mutation_event_id", label.mutation_id)),
+                    "claim_id": claim_id,
+                    "source_claim_id": source_claim_id,
+                    "patient_id": str(label.patient_id),
+                    "provider_id": str(label.provider_id),
+                    "inserted_claim_flag": inserted_flag,
+                    "affected_entity_type": str(getattr(label, "affected_entity_type", "claim")),
+                    "affected_entity_id": str(getattr(label, "affected_entity_id", claim_id)),
+                    "requested_unit_definition": str(
+                        getattr(label, "requested_unit_definition", self._requested_unit_definition(mechanism))
+                    ),
+                    "clean_total_points": round(clean_total, 2),
+                    "injected_total_points": round(injected_total, 2),
+                    "independently_recomputed_delta_points": independent_delta,
+                    "independently_recomputed_delta_yen": int(round(independent_delta * self.config.cost_yen_per_point)),
+                    "reported_delta_points_before_reconciliation": reported_delta,
+                    "delta_correction_points": correction,
+                    "legacy_delta_corrected_flag": int(abs(correction) > 0.005),
+                    "reconciliation_status": status,
+                    "fraud_difficulty_scenario": str(
+                        getattr(label, "fraud_difficulty_scenario", self.config.fraud_difficulty_scenario)
+                    ),
+                    "configured_amount_multiplier_upper_bound": multiplier_bound,
+                    "configured_near_duplicate_quantity_perturbation_probability": getattr(
+                        label,
+                        "configured_near_duplicate_quantity_perturbation_probability",
+                        self._difficulty_value("near_duplicate_quantity_perturbation_probability"),
+                    ),
+                    "configured_overuse_peer_rate_multiplier": getattr(
+                        label,
+                        "configured_overuse_peer_rate_multiplier",
+                        self._difficulty_value("overuse_peer_rate_multiplier"),
+                    ),
+                    "configured_overuse_max_tests_per_claim": getattr(
+                        label,
+                        "configured_overuse_max_tests_per_claim",
+                        self._difficulty_value("overuse_max_tests_per_claim"),
+                    ),
+                    "clinical_compatibility_enforced": int(
+                        getattr(
+                            label,
+                            "clinical_compatibility_enforced",
+                            int(self._clinical_compatibility_enforced()),
+                        )
+                    ),
+                    "source_clean_total_points": round(source_clean_total, 2),
+                    "observed_claim_total_multiplier": observed_multiplier,
+                    "difficulty_bound_status": difficulty_bound_status,
+                }
+            )
+        return pd.DataFrame.from_records(rows, columns=columns)
+
+    def _apply_independent_counterfactual_deltas(
+        self,
+        labels: pd.DataFrame,
+        audit: pd.DataFrame,
+        counterfactual: pd.DataFrame,
+    ) -> tuple[pd.DataFrame, pd.DataFrame]:
+        if labels.empty or counterfactual.empty:
+            return labels, audit
+        labels = labels.copy()
+        audit = audit.copy()
+        indexed = counterfactual.set_index("mutation_id", drop=False)
+        fields = [
+            "clean_total_points",
+            "injected_total_points",
+            "independently_recomputed_delta_points",
+            "independently_recomputed_delta_yen",
+        ]
+        for field_name in fields:
+            values = labels["mutation_id"].astype(str).map(indexed[field_name])
+            labels[field_name] = values
+            if not audit.empty:
+                audit[field_name] = audit["mutation_id"].astype(str).map(indexed[field_name])
+        statuses = labels["mutation_id"].astype(str).map(indexed["reconciliation_status"])
+        labels["counterfactual_reconciliation_status"] = statuses
+        if not audit.empty:
+            audit["counterfactual_reconciliation_status"] = audit["mutation_id"].astype(str).map(
+                indexed["reconciliation_status"]
+            )
+        positive = pd.to_numeric(labels["independently_recomputed_delta_points"], errors="coerce").fillna(0.0) > 0
+        labels.loc[positive, "fraud_amount_points"] = labels.loc[positive, "independently_recomputed_delta_points"]
+        labels.loc[positive, "fraud_amount_yen"] = labels.loc[positive, "independently_recomputed_delta_yen"].astype(int)
+        if not audit.empty:
+            audit_positive = pd.to_numeric(audit["independently_recomputed_delta_points"], errors="coerce").fillna(0.0) > 0
+            audit.loc[audit_positive, "delta_points"] = audit.loc[audit_positive, "independently_recomputed_delta_points"]
+            audit.loc[audit_positive, "delta_yen"] = audit.loc[audit_positive, "independently_recomputed_delta_yen"].astype(int)
+            audit.loc[:, "counterfactual_claim_total_before"] = audit["clean_total_points"]
+            audit.loc[:, "counterfactual_claim_total_after"] = audit["injected_total_points"]
+        return labels, audit
+
+    def _build_mechanism_reconciliation(
+        self,
+        plan: pd.DataFrame,
+        labels: pd.DataFrame,
+        audit: pd.DataFrame,
+        counterfactual: pd.DataFrame,
+    ) -> pd.DataFrame:
+        rows: list[dict[str, object]] = []
+        for plan_row in plan.itertuples(index=False):
+            mechanism = str(getattr(plan_row, "fraud_mechanism", plan_row.fraud_type))
+            subset = self._labels_for_plan_type(labels, mechanism)
+            mutation_ids = set(subset.get("mutation_id", pd.Series(dtype=str)).dropna().astype(str))
+            audit_subset = audit[audit["mutation_id"].astype(str).isin(mutation_ids)] if mutation_ids and not audit.empty else audit.head(0)
+            counter_subset = counterfactual[counterfactual["mutation_id"].astype(str).isin(mutation_ids)] if mutation_ids and not counterfactual.empty else counterfactual.head(0)
+            difficulty_summary = self._counterfactual_difficulty_summary(counter_subset, mechanism)
+            reconciliation_status = str(getattr(plan_row, "reconciliation_status", "PASS"))
+            if str(difficulty_summary["difficulty_bound_status"]).startswith("FAIL"):
+                reconciliation_status = "FAIL"
+            rows.append(
+                {
+                    "schema_version": str(getattr(plan_row, "schema_version", self.config.schema_version)),
+                    "fraud_mechanism": mechanism,
+                    "fraud_family": self._fraud_family(mechanism),
+                    "configured_subtypes": "|".join(self.SUBTYPES_BY_MECHANISM.get(mechanism, ())),
+                    "requested_unit_definition": self._requested_unit_definition(mechanism),
+                    "allocation_basis": str(self.config.allocation_basis),
+                    "composition_allocation_basis": str(
+                        getattr(
+                            plan_row,
+                            "composition_allocation_basis",
+                            self.config.composition_allocation_basis,
+                        )
+                    ),
+                    "fraud_type_weight": float(getattr(plan_row, "fraud_type_weight", 0.0)),
+                    "fraud_type_weight_share": float(
+                        getattr(plan_row, "fraud_type_weight_share", 0.0)
+                    ),
+                    "requested_count": int(plan_row.requested_count),
+                    "eligible_count": int(plan_row.eligible_count),
+                    "planned_count": int(plan_row.planned_count),
+                    "skipped_count": int(plan_row.skipped_count),
+                    "skip_reasons": str(getattr(plan_row, "skip_reason", "") or ""),
+                    "attempted_mutation_count": int(getattr(plan_row, "attempted_mutation_count", 0)),
+                    "successful_mutation_event_count": int(getattr(plan_row, "successful_mutation_event_count", 0)),
+                    "failed_mutation_count": int(getattr(plan_row, "failed_mutation_count", 0)),
+                    "audit_row_count": int(len(audit_subset)),
+                    "inserted_claim_count": int(getattr(plan_row, "inserted_claim_count", 0)),
+                    "unique_affected_claim_count": int(getattr(plan_row, "actual_unique_claim_count", 0)),
+                    "unique_affected_patient_count": int(getattr(plan_row, "actual_unique_patient_count", 0)),
+                    "unique_affected_provider_count": int(getattr(plan_row, "actual_unique_provider_count", 0)),
+                    "final_label_row_count": int(getattr(plan_row, "actual_label_count", 0)),
+                    "independently_recomputed_delta_points": round(
+                        float(pd.to_numeric(counter_subset.get("independently_recomputed_delta_points", 0), errors="coerce").fillna(0.0).sum()),
+                        2,
+                    ) if not counter_subset.empty else 0.0,
+                    "independently_recomputed_delta_yen": int(
+                        pd.to_numeric(counter_subset.get("independently_recomputed_delta_yen", 0), errors="coerce").fillna(0).sum()
+                    ) if not counter_subset.empty else 0,
+                    "actual_shortfall_reason": str(getattr(plan_row, "actual_shortfall_reason", "") or ""),
+                    **difficulty_summary,
+                    "reconciliation_status": reconciliation_status,
+                }
+            )
+        return pd.DataFrame(rows)
+
+    @staticmethod
+    def _allocated_subtype_count(total: int, subtype_index: int, subtype_count: int) -> int:
+        if subtype_count <= 0:
+            return 0
+        base, remainder = divmod(max(int(total), 0), subtype_count)
+        return base + int(subtype_index < remainder)
+
+    def _build_subtype_reconciliation(
+        self,
+        plan: pd.DataFrame,
+        labels: pd.DataFrame,
+        audit: pd.DataFrame,
+        counterfactual: pd.DataFrame,
+    ) -> pd.DataFrame:
+        rows: list[dict[str, object]] = []
+        for plan_row in plan.itertuples(index=False):
+            mechanism = str(getattr(plan_row, "fraud_mechanism", plan_row.fraud_type))
+            configured = list(self.SUBTYPES_BY_MECHANISM.get(mechanism, ()))
+            observed = (
+                sorted(set(self._labels_for_plan_type(labels, mechanism).get("fraud_subtype", pd.Series(dtype=str)).astype(str)))
+                if not labels.empty
+                else []
+            )
+            subtypes = configured + [value for value in observed if value not in configured]
+            for index, subtype in enumerate(subtypes):
+                subset = self._labels_for_plan_type(labels, mechanism)
+                subset = subset[subset.get("fraud_subtype", pd.Series("", index=subset.index)).astype(str).eq(subtype)]
+                event_column = "mutation_event_id" if "mutation_event_id" in subset.columns else "mutation_id"
+                successful = int(subset[event_column].dropna().astype(str).nunique()) if not subset.empty else 0
+                requested = self._allocated_subtype_count(int(plan_row.requested_count), index, len(configured)) if index < len(configured) else 0
+                planned = self._allocated_subtype_count(int(plan_row.planned_count), index, len(configured)) if index < len(configured) else 0
+                skipped = self._allocated_subtype_count(int(plan_row.skipped_count), index, len(configured)) if index < len(configured) else 0
+                failed = max(planned - successful, 0)
+                mutation_ids = set(subset.get("mutation_id", pd.Series(dtype=str)).dropna().astype(str))
+                audit_subset = audit[audit["mutation_id"].astype(str).isin(mutation_ids)] if mutation_ids and not audit.empty else audit.head(0)
+                counter_subset = counterfactual[counterfactual["mutation_id"].astype(str).isin(mutation_ids)] if mutation_ids and not counterfactual.empty else counterfactual.head(0)
+                inserted = int(
+                    subset.loc[pd.to_numeric(subset.get("inserted_claim_flag", 0), errors="coerce").fillna(0).astype(int).eq(1), "claim_id"].nunique()
+                ) if not subset.empty else 0
+                accounting_ok = requested == planned + skipped and planned == successful + failed and successful <= planned
+                if not counter_subset.empty:
+                    accounting_ok = accounting_ok and not counter_subset["reconciliation_status"].astype(str).str.startswith("FAIL").any()
+                difficulty_summary = self._counterfactual_difficulty_summary(counter_subset, mechanism)
+                accounting_ok = accounting_ok and not str(
+                    difficulty_summary["difficulty_bound_status"]
+                ).startswith("FAIL")
+                rows.append(
+                    {
+                        "schema_version": str(self.config.schema_version),
+                        "fraud_mechanism": mechanism,
+                        "fraud_family": self._fraud_family(mechanism),
+                        "fraud_subtype": subtype,
+                        "requested_unit_definition": self._requested_unit_definition(mechanism),
+                        "allocation_basis": str(self.config.allocation_basis),
+                        "composition_allocation_basis": str(
+                            getattr(
+                                plan_row,
+                                "composition_allocation_basis",
+                                self.config.composition_allocation_basis,
+                            )
+                        ),
+                        "fraud_type_weight": float(getattr(plan_row, "fraud_type_weight", 0.0)),
+                        "fraud_type_weight_share": float(
+                            getattr(plan_row, "fraud_type_weight_share", 0.0)
+                        ),
+                        "requested_count": requested,
+                        "eligible_count": int(plan_row.eligible_count),
+                        "eligible_count_scope": "mechanism_shared",
+                        "planned_count": planned,
+                        "skipped_count": skipped,
+                        "skip_reasons": str(getattr(plan_row, "skip_reason", "") or ""),
+                        "attempted_mutation_count": planned,
+                        "successful_mutation_event_count": successful,
+                        "failed_mutation_count": failed,
+                        "audit_row_count": int(len(audit_subset)),
+                        "inserted_claim_count": inserted,
+                        "unique_affected_claim_count": int(subset["claim_id"].nunique()) if not subset.empty else 0,
+                        "unique_affected_patient_count": int(subset["patient_id"].nunique()) if not subset.empty else 0,
+                        "unique_affected_provider_count": int(subset["provider_id"].nunique()) if not subset.empty else 0,
+                        "final_label_row_count": int(len(subset)),
+                        "independently_recomputed_delta_points": round(
+                            float(pd.to_numeric(counter_subset.get("independently_recomputed_delta_points", 0), errors="coerce").fillna(0.0).sum()),
+                            2,
+                        ) if not counter_subset.empty else 0.0,
+                        "independently_recomputed_delta_yen": int(
+                            pd.to_numeric(counter_subset.get("independently_recomputed_delta_yen", 0), errors="coerce").fillna(0).sum()
+                        ) if not counter_subset.empty else 0,
+                        **difficulty_summary,
+                        "reconciliation_status": "PASS" if accounting_ok else "FAIL",
+                    }
+                )
+        return pd.DataFrame(rows)
+
+    def _counterfactual_difficulty_summary(
+        self,
+        counterfactual: pd.DataFrame,
+        mechanism: str,
+    ) -> dict[str, object]:
+        statuses = (
+            counterfactual.get("difficulty_bound_status", pd.Series(dtype=str)).astype(str)
+            if not counterfactual.empty
+            else pd.Series(dtype=str)
+        )
+        if statuses.str.startswith("FAIL").any():
+            bound_status = "FAIL"
+        elif statuses.eq("PASS").any():
+            bound_status = "PASS"
+        else:
+            bound_status = "NOT_APPLICABLE"
+        observed = pd.to_numeric(
+            counterfactual.get("observed_claim_total_multiplier", pd.Series(dtype=float)),
+            errors="coerce",
+        ).dropna()
+        return {
+            "fraud_difficulty_scenario": str(self.config.fraud_difficulty_scenario),
+            "configured_amount_multiplier_upper_bound": self._amount_multiplier_upper_bound(mechanism),
+            "configured_near_duplicate_quantity_perturbation_probability": self._difficulty_value(
+                "near_duplicate_quantity_perturbation_probability"
+            ),
+            "configured_overuse_peer_rate_multiplier": self._difficulty_value(
+                "overuse_peer_rate_multiplier"
+            ),
+            "configured_overuse_max_tests_per_claim": self._difficulty_value(
+                "overuse_max_tests_per_claim"
+            ),
+            "clinical_compatibility_enforced": int(self._clinical_compatibility_enforced()),
+            "max_observed_claim_total_multiplier": (
+                round(float(observed.max()), 6) if not observed.empty else np.nan
+            ),
+            "difficulty_bound_status": bound_status,
+        }
+
+    def _build_prevalence_reconciliation(
+        self,
+        clean_tables: dict[str, pd.DataFrame],
+        fraud_tables: dict[str, pd.DataFrame],
+        plan: pd.DataFrame,
+        labels: pd.DataFrame,
+        audit: pd.DataFrame,
+    ) -> dict[str, object]:
+        clean_claim_ids = set(clean_tables.get("claims", pd.DataFrame()).get("claim_id", pd.Series(dtype=str)).astype(str))
+        final_claim_ids = set(fraud_tables.get("claims", pd.DataFrame()).get("claim_id", pd.Series(dtype=str)).astype(str))
+        labeled_claim_ids = set(labels.get("claim_id", pd.Series(dtype=str)).astype(str)) if not labels.empty else set()
+        inserted_claim_ids = labeled_claim_ids - clean_claim_ids
+        affected_clean_claim_ids = labeled_claim_ids & clean_claim_ids
+        clean_claim_count = len(clean_claim_ids)
+        final_claim_count = len(final_claim_ids)
+        requested_count = int(pd.to_numeric(plan.get("requested_count", 0), errors="coerce").fillna(0).sum())
+        planned_count = int(pd.to_numeric(plan.get("planned_count", 0), errors="coerce").fillna(0).sum())
+        event_column = "mutation_event_id" if "mutation_event_id" in labels.columns else "mutation_id"
+        successful_events = int(labels[event_column].dropna().astype(str).nunique()) if not labels.empty else 0
+        label_rows = int(len(labels))
+        labeled_claim_count = int(len(labeled_claim_ids))
+        affected_provider_count = int(labels["provider_id"].nunique()) if not labels.empty else 0
+        final_provider_count = int(fraud_tables.get("providers", pd.DataFrame()).get("provider_id", pd.Series(dtype=str)).nunique())
+        target_rate = self.config.target_requested_mutation_event_rate
+        denominator = int(self.config.requested_mutation_event_denominator or clean_claim_count)
+
+        def rate_payload(numerator: int, denominator_value: int) -> dict[str, object]:
+            return {
+                "numerator": int(numerator),
+                "denominator": int(denominator_value),
+                "value": round(float(numerator) / denominator_value, 10) if denominator_value else 0.0,
+            }
+
+        return {
+            "schema_version": str(self.config.schema_version),
+            "allocation_basis": str(self.config.allocation_basis),
+            "composition_allocation_basis": str(self.config.composition_allocation_basis),
+            "fraud_type_weights": {
+                str(row.fraud_mechanism): float(row.fraud_type_weight)
+                for row in plan.itertuples(index=False)
+                if float(row.fraud_type_weight) > 0
+            },
+            "requested_unit_definition": "mutation_event",
+            "target_requested_mutation_event_rate": None if target_rate is None else float(target_rate),
+            "legacy_target_fraud_rate": None if target_rate is None else float(target_rate),
+            "legacy_target_fraud_rate_semantics": "deprecated alias for target_requested_mutation_event_rate; not final claim prevalence",
+            "fraud_difficulty_scenario": str(self.config.fraud_difficulty_scenario),
+            "fraud_difficulty_controls": {
+                "clinical_compatibility_enforced": self._clinical_compatibility_enforced(),
+                "upcoding_max_amount_multiplier": self._json_optional_number(
+                    self._difficulty_value("upcoding_max_amount_multiplier")
+                ),
+                "drug_overprescribing_max_amount_multiplier": self._json_optional_number(
+                    self._difficulty_value("drug_overprescribing_max_amount_multiplier")
+                ),
+                "near_duplicate_max_amount_multiplier": self._json_optional_number(
+                    self._difficulty_value("near_duplicate_max_amount_multiplier")
+                ),
+                "near_duplicate_quantity_perturbation_probability": self._json_optional_number(
+                    self._difficulty_value("near_duplicate_quantity_perturbation_probability")
+                ),
+                "overuse_peer_rate_multiplier": self._json_optional_number(
+                    self._difficulty_value("overuse_peer_rate_multiplier")
+                ),
+                "overuse_max_tests_per_claim": self._json_optional_number(
+                    self._difficulty_value("overuse_max_tests_per_claim")
+                ),
+            },
+            "requested_mutation_event_count": requested_count,
+            "requested_mutation_event_denominator": denominator,
+            "requested_mutation_event_rate": rate_payload(requested_count, denominator),
+            "planned_mutation_event_count": planned_count,
+            "successful_mutation_event_count": successful_events,
+            "successful_mutation_event_rate": rate_payload(successful_events, denominator),
+            "unique_affected_clean_claim_count": int(len(affected_clean_claim_ids)),
+            "inserted_claim_count": int(len(inserted_claim_ids)),
+            "clean_claim_count": clean_claim_count,
+            "final_claim_count": final_claim_count,
+            "final_unique_labeled_claim_count": labeled_claim_count,
+            "final_unique_labeled_claim_prevalence": rate_payload(labeled_claim_count, final_claim_count),
+            "label_row_count": label_rows,
+            "label_row_rate": rate_payload(label_rows, final_claim_count),
+            "inserted_claim_prevalence": rate_payload(len(inserted_claim_ids), final_claim_count),
+            "affected_provider_count": affected_provider_count,
+            "final_provider_count": final_provider_count,
+            "provider_level_prevalence": rate_payload(affected_provider_count, final_provider_count),
+            "mutation_audit_row_count": int(len(audit)),
+            "by_mechanism": [
+                {
+                    "fraud_mechanism": str(row.fraud_mechanism),
+                    "requested_count": int(row.requested_count),
+                    "planned_count": int(row.planned_count),
+                    "successful_mutation_event_count": int(row.successful_mutation_event_count),
+                    "final_label_row_count": int(row.actual_label_count),
+                    "unique_affected_claim_count": int(row.actual_unique_claim_count),
+                    "inserted_claim_count": int(row.inserted_claim_count),
+                    "fraud_type_weight": float(row.fraud_type_weight),
+                    "fraud_type_weight_share": float(row.fraud_type_weight_share),
+                    "composition_allocation_basis": str(row.composition_allocation_basis),
+                    "fraud_difficulty_scenario": str(row.fraud_difficulty_scenario),
+                    "configured_amount_multiplier_upper_bound": self._json_optional_number(
+                        self._amount_multiplier_upper_bound(row.fraud_mechanism)
+                    ),
+                    "clinical_compatibility_enforced": bool(
+                        int(row.clinical_compatibility_enforced)
+                    ),
+                }
+                for row in plan.itertuples(index=False)
+            ],
+        }
+
+    def _write_reconciliation_artifacts(
+        self,
+        mechanism_reconciliation: pd.DataFrame,
+        subtype_reconciliation: pd.DataFrame,
+        prevalence_reconciliation: dict[str, object],
+        counterfactual_audit: pd.DataFrame,
+    ) -> None:
+        for destination in [self.synthetic_dir, self.fraud_dir]:
+            mechanism_reconciliation.to_csv(
+                destination / "fraud_mechanism_reconciliation.csv",
+                index=False,
+                encoding="utf-8-sig",
+            )
+            subtype_reconciliation.to_csv(
+                destination / "fraud_subtype_reconciliation.csv",
+                index=False,
+                encoding="utf-8-sig",
+            )
+            counterfactual_audit.to_csv(
+                destination / "fraud_counterfactual_delta_audit.csv",
+                index=False,
+                encoding="utf-8-sig",
+            )
+            (destination / "fraud_prevalence_reconciliation.json").write_text(
+                json.dumps(prevalence_reconciliation, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+
     def _prepare_near_duplicate_children(
         self,
         tables: dict[str, pd.DataFrame],
@@ -1393,6 +2334,7 @@ class FraudInjectionEngine:
         new_claim_id: str,
         new_claim_date: str,
         staged_children: dict[str, list[pd.DataFrame]],
+        source_claim_total: float | None = None,
     ) -> dict[str, pd.DataFrame]:
         prepared: dict[str, pd.DataFrame] = {}
         specs = [
@@ -1414,10 +2356,23 @@ class FraudInjectionEngine:
                 self._shift_child_dates(rows, new_claim_date)
             if table_name == "claim_procedures" and not rows.empty:
                 rows = rows.head(2).copy()
-                if self.rng.random() < 0.35 and "quantity" in rows.columns and "points_per_unit" in rows.columns:
+                perturbation_probability = float(
+                    self._difficulty_value("near_duplicate_quantity_perturbation_probability")
+                )
+                if self.rng.random() < perturbation_probability and "quantity" in rows.columns and "points_per_unit" in rows.columns:
                     idx = rows.index[0]
-                    rows.loc[idx, "quantity"] = int(rows.loc[idx, "quantity"]) + 1
-                    rows.loc[idx, "total_points"] = round(float(rows.loc[idx, "quantity"]) * float(rows.loc[idx, "points_per_unit"]), 2)
+                    proposed_quantity = int(rows.loc[idx, "quantity"]) + 1
+                    proposed_total = round(proposed_quantity * float(rows.loc[idx, "points_per_unit"]), 2)
+                    proposed_claim_total = float(source_claim_total or 0.0) + proposed_total - float(rows.loc[idx, "total_points"])
+                    multiplier_bound = self._difficulty_value("near_duplicate_max_amount_multiplier")
+                    within_bound = (
+                        multiplier_bound is None
+                        or not source_claim_total
+                        or proposed_claim_total <= float(source_claim_total) * float(multiplier_bound)
+                    )
+                    if within_bound:
+                        rows.loc[idx, "quantity"] = proposed_quantity
+                        rows.loc[idx, "total_points"] = proposed_total
             prepared[table_name] = rows
         return prepared
 
@@ -1648,6 +2603,11 @@ class FraudInjectionEngine:
         evidence_key: object,
         before_value: object,
         after_value: object,
+        *,
+        source_claim_id: object | None = None,
+        affected_entity_type: str = "claim",
+        affected_entity_id: object | None = None,
+        mutation_event_id: str | None = None,
     ) -> bool:
         claim_key = str(claim_id)
         existing = self._claim_mutation_counts.get(claim_key, 0)
@@ -1656,11 +2616,48 @@ class FraudInjectionEngine:
         self._claim_mutation_counts[claim_key] = existing + 1
         amount_points = round(max(float(amount_points), 0.0), 2)
         mutation_id = f"MUT{len(getattr(self, '_audit_rows', [])) + 1:012d}"
+        mechanism = str(fraud_type)
+        family = self._fraud_family(mechanism)
+        clean_claim_ids = getattr(self, "_clean_claim_ids", {claim_key})
+        inserted_claim_flag = int(claim_key not in clean_claim_ids)
+        source_claim_key = (
+            str(source_claim_id)
+            if source_claim_id is not None
+            else ("" if inserted_claim_flag else claim_key)
+        )
+        entity_id = str(affected_entity_id) if affected_entity_id is not None else claim_key
+        event_id = str(mutation_event_id or mutation_id)
+        requested_unit = self._requested_unit_definition(mechanism)
+        schema_version = str(getattr(self.config, "schema_version", self.SCHEMA_VERSION))
+        difficulty_scenario = str(self.config.fraud_difficulty_scenario)
+        amount_multiplier_bound = self._amount_multiplier_upper_bound(mechanism)
+        near_perturbation_probability = self._difficulty_value(
+            "near_duplicate_quantity_perturbation_probability"
+        )
+        overuse_peer_rate_multiplier = self._difficulty_value("overuse_peer_rate_multiplier")
+        overuse_max_tests_per_claim = self._difficulty_value("overuse_max_tests_per_claim")
+        compatibility_enforced = int(self._clinical_compatibility_enforced())
         rule_version = "v2.0"
         getattr(self, "_audit_rows").append(
             {
                 "mutation_id": mutation_id,
-                "fraud_type": fraud_type,
+                "fraud_type": mechanism,
+                "schema_version": schema_version,
+                "fraud_mechanism": mechanism,
+                "fraud_family": family,
+                "fraud_subtype": fraud_subtype,
+                "mutation_event_id": event_id,
+                "source_claim_id": source_claim_key,
+                "inserted_claim_flag": inserted_claim_flag,
+                "affected_entity_type": str(affected_entity_type),
+                "affected_entity_id": entity_id,
+                "requested_unit_definition": requested_unit,
+                "fraud_difficulty_scenario": difficulty_scenario,
+                "configured_amount_multiplier_upper_bound": amount_multiplier_bound,
+                "configured_near_duplicate_quantity_perturbation_probability": near_perturbation_probability,
+                "configured_overuse_peer_rate_multiplier": overuse_peer_rate_multiplier,
+                "configured_overuse_max_tests_per_claim": overuse_max_tests_per_claim,
+                "clinical_compatibility_enforced": compatibility_enforced,
                 "table_name": evidence_table,
                 "primary_key": str(evidence_key),
                 "claim_id": str(claim_id),
@@ -1677,6 +2674,11 @@ class FraudInjectionEngine:
                 "fraud_row_hash": self._stable_hash(after_value),
                 "counterfactual_claim_total_before": str(before_value),
                 "counterfactual_claim_total_after": str(after_value),
+                "clean_total_points": np.nan,
+                "injected_total_points": np.nan,
+                "independently_recomputed_delta_points": np.nan,
+                "independently_recomputed_delta_yen": np.nan,
+                "counterfactual_reconciliation_status": "PENDING",
                 "mutation_reason": explanation,
                 "rule_version": rule_version,
                 "seed": int(self.config.random_seed),
@@ -1690,7 +2692,7 @@ class FraudInjectionEngine:
                 "provider_id": str(provider_id),
                 "fraud_flag": 1,
                 "is_fraud": 1,
-                "fraud_type": fraud_type,
+                "fraud_type": mechanism,
                 "fraud_subtype": fraud_subtype,
                 "fraud_rule_id": rule_id,
                 "rule_version": rule_version,
@@ -1703,9 +2705,122 @@ class FraudInjectionEngine:
                 "label_confidence": 0.95,
                 "injected_at_stage": "fraud_injection",
                 "explanation": explanation,
+                "schema_version": schema_version,
+                "fraud_mechanism": mechanism,
+                "fraud_family": family,
+                "mutation_event_id": event_id,
+                "source_claim_id": source_claim_key,
+                "inserted_claim_flag": inserted_claim_flag,
+                "affected_entity_type": str(affected_entity_type),
+                "affected_entity_id": entity_id,
+                "requested_unit_definition": requested_unit,
+                "fraud_difficulty_scenario": difficulty_scenario,
+                "configured_amount_multiplier_upper_bound": amount_multiplier_bound,
+                "configured_near_duplicate_quantity_perturbation_probability": near_perturbation_probability,
+                "configured_overuse_peer_rate_multiplier": overuse_peer_rate_multiplier,
+                "configured_overuse_max_tests_per_claim": overuse_max_tests_per_claim,
+                "clinical_compatibility_enforced": compatibility_enforced,
+                "clean_total_points": np.nan,
+                "injected_total_points": np.nan,
+                "independently_recomputed_delta_points": np.nan,
+                "independently_recomputed_delta_yen": np.nan,
+                "counterfactual_reconciliation_status": "PENDING",
             }
         )
         return True
+
+    @classmethod
+    def _fraud_family(cls, mechanism: object) -> str:
+        return cls.FRAUD_FAMILY_BY_MECHANISM.get(str(mechanism), str(mechanism))
+
+    @classmethod
+    def _requested_unit_definition(cls, mechanism: object) -> str:
+        return cls.REQUESTED_UNIT_BY_MECHANISM.get(str(mechanism), "mutation_event")
+
+    def _difficulty_value(self, name: str) -> object:
+        explicit = getattr(self.config, name, None)
+        if explicit is not None:
+            return explicit
+        profile = self.DIFFICULTY_PROFILES[str(self.config.fraud_difficulty_scenario)]
+        return profile.get(name)
+
+    @staticmethod
+    def _json_optional_number(value: object) -> float | None:
+        if value is None or pd.isna(value):
+            return None
+        return float(value)
+
+    def _clinical_compatibility_enforced(self) -> bool:
+        return bool(self.config.require_clinical_compatibility) or str(
+            self.config.fraud_difficulty_scenario
+        ) != "legacy"
+
+    def _validate_difficulty_configuration(self) -> None:
+        unknown_weight_types = sorted(
+            set(self.config.fraud_type_weights) - self.VALID_FRAUD_TYPES
+        )
+        if unknown_weight_types:
+            raise ValueError(f"Unknown fraud_type_weights key(s): {unknown_weight_types}")
+        non_positive_requested = sorted(
+            mechanism
+            for mechanism, requested_count in self._requested_counts().items()
+            if requested_count > 0
+            and mechanism in self.config.fraud_type_weights
+            and float(self.config.fraud_type_weights[mechanism]) <= 0
+        )
+        if non_positive_requested:
+            raise ValueError(
+                "fraud_type_weights must be positive for requested fraud mechanisms: "
+                f"{non_positive_requested}"
+            )
+        valid_composition_bases = {
+            "disabled_zero_counts",
+            "equal_weights_largest_remainder",
+            "fraud_type_weights_largest_remainder",
+            "explicit_mechanism_counts",
+        }
+        if self.config.composition_allocation_basis not in valid_composition_bases:
+            raise ValueError(
+                "composition_allocation_basis must identify disabled, equal-weight, "
+                "weighted largest-remainder, or explicit-count allocation."
+            )
+        scenario = str(self.config.fraud_difficulty_scenario)
+        if scenario not in self.DIFFICULTY_PROFILES:
+            raise ValueError(
+                "fraud_difficulty_scenario must be legacy, corrected_primary, or harder_challenge."
+            )
+        for name in (
+            "upcoding_max_amount_multiplier",
+            "drug_overprescribing_max_amount_multiplier",
+            "near_duplicate_max_amount_multiplier",
+            "overuse_peer_rate_multiplier",
+        ):
+            value = getattr(self.config, name, None)
+            if value is not None and float(value) < 1.0:
+                raise ValueError(f"{name} must be at least 1.0 when supplied.")
+        probability = getattr(
+            self.config,
+            "near_duplicate_quantity_perturbation_probability",
+            None,
+        )
+        if probability is not None and not 0 <= float(probability) <= 1:
+            raise ValueError(
+                "near_duplicate_quantity_perturbation_probability must be between 0 and 1."
+            )
+        maximum = getattr(self.config, "overuse_max_tests_per_claim", None)
+        if maximum is not None and int(maximum) <= 0:
+            raise ValueError("overuse_max_tests_per_claim must be positive when supplied.")
+
+    def _amount_multiplier_upper_bound(self, mechanism: object) -> float | None:
+        field = {
+            "upcoding": "upcoding_max_amount_multiplier",
+            "drug_overprescribing": "drug_overprescribing_max_amount_multiplier",
+            "duplicate_near_claim": "near_duplicate_max_amount_multiplier",
+        }.get(str(mechanism))
+        if field is None:
+            return None
+        value = self._difficulty_value(field)
+        return None if value is None else float(value)
 
     def _claim_can_receive_label(self, claim_id: object) -> bool:
         if self.config.allow_multi_fraud_claims:
@@ -2044,13 +3159,40 @@ class FraudInjectionEngine:
             seq += 1
         return out
 
-    def _validate_outputs(self, fraud_tables: dict[str, pd.DataFrame], labels: pd.DataFrame, clean_tables: dict[str, pd.DataFrame]) -> None:
+    def _validate_outputs(
+        self,
+        fraud_tables: dict[str, pd.DataFrame],
+        labels: pd.DataFrame,
+        clean_tables: dict[str, pd.DataFrame],
+        *,
+        counterfactual_audit: pd.DataFrame | None = None,
+        mechanism_reconciliation: pd.DataFrame | None = None,
+    ) -> None:
         if labels.empty:
             if self._configured_mutation_count() == 0 or sum(getattr(self, "_planned_counts", {}).values()) == 0:
                 return
             raise ValueError("fraud_labels.csv must contain at least one fraud row.")
         if not labels["fraud_type"].isin(self.VALID_FRAUD_TYPES).all():
             raise ValueError("fraud_labels.csv contains invalid fraud_type values.")
+        required_taxonomy = {
+            "schema_version", "fraud_mechanism", "fraud_family", "fraud_subtype",
+            "mutation_id", "mutation_event_id", "source_claim_id", "inserted_claim_flag",
+            "affected_entity_type", "affected_entity_id", "requested_unit_definition",
+        }
+        missing_taxonomy = required_taxonomy - set(labels.columns)
+        if missing_taxonomy:
+            raise ValueError(f"fraud_labels.csv is missing V2 accounting columns: {sorted(missing_taxonomy)}")
+        if not labels["fraud_type"].astype(str).equals(labels["fraud_mechanism"].astype(str)):
+            raise ValueError("fraud_type legacy alias must equal fraud_mechanism.")
+        expected_families = labels["fraud_mechanism"].map(self._fraud_family)
+        if not labels["fraud_family"].astype(str).equals(expected_families.astype(str)):
+            raise ValueError("fraud_family does not match the canonical mechanism taxonomy.")
+        near = labels[labels["fraud_subtype"].astype(str).eq("near_duplicate_claim")]
+        if not near.empty and not near["fraud_mechanism"].astype(str).eq("duplicate_near_claim").all():
+            raise ValueError("Near-duplicate labels must use fraud_mechanism=duplicate_near_claim.")
+        inserted = labels[pd.to_numeric(labels["inserted_claim_flag"], errors="coerce").fillna(0).astype(int).eq(1)]
+        if not inserted.empty and inserted["source_claim_id"].fillna("").astype(str).str.strip().eq("").any():
+            raise ValueError("Inserted fraud claims must identify source_claim_id.")
         if not (labels["fraud_flag"] == 1).all():
             raise ValueError("fraud_flag must be 1 for injected fraud labels.")
         claim_ids = set(fraud_tables["claims"]["claim_id"].astype(str))
@@ -2058,6 +3200,48 @@ class FraudInjectionEngine:
             raise ValueError("fraud_labels.csv references missing claims.")
         if (labels["fraud_amount_points"] <= 0).any():
             raise ValueError("Every fraud label must have positive fraud_amount_points.")
+        if counterfactual_audit is not None and not counterfactual_audit.empty:
+            if counterfactual_audit["mutation_id"].duplicated().any():
+                raise ValueError("fraud_counterfactual_delta_audit.csv must contain one row per mutation_id.")
+            missing_counterfactual = set(labels["mutation_id"].astype(str)) - set(counterfactual_audit["mutation_id"].astype(str))
+            if missing_counterfactual:
+                raise ValueError("Every fraud label must have independently recomputed counterfactual evidence.")
+            failed = counterfactual_audit["reconciliation_status"].astype(str).str.startswith("FAIL")
+            if failed.any():
+                raise ValueError("Independent counterfactual delta reconciliation failed.")
+            if "difficulty_bound_status" in counterfactual_audit.columns:
+                difficulty_failed = counterfactual_audit["difficulty_bound_status"].astype(str).str.startswith("FAIL")
+                if difficulty_failed.any():
+                    raise ValueError("Fraud difficulty amount-multiplier reconciliation failed.")
+            independent = pd.to_numeric(counterfactual_audit["independently_recomputed_delta_points"], errors="coerce")
+            if independent.isna().any() or (independent <= 0).any():
+                raise ValueError("Independent counterfactual deltas must be positive and numeric.")
+        if mechanism_reconciliation is not None and not mechanism_reconciliation.empty:
+            if mechanism_reconciliation["fraud_mechanism"].duplicated().any():
+                raise ValueError("fraud_mechanism_reconciliation.csv must contain one row per mechanism.")
+            required_composition = {
+                "composition_allocation_basis",
+                "fraud_type_weight",
+                "fraud_type_weight_share",
+            }
+            missing_composition = required_composition - set(mechanism_reconciliation.columns)
+            if missing_composition:
+                raise ValueError(
+                    "fraud mechanism reconciliation is missing composition fields: "
+                    f"{sorted(missing_composition)}"
+                )
+            weights = pd.to_numeric(
+                mechanism_reconciliation["fraud_type_weight"], errors="coerce"
+            )
+            shares = pd.to_numeric(
+                mechanism_reconciliation["fraud_type_weight_share"], errors="coerce"
+            )
+            if weights.isna().any() or shares.isna().any() or (weights < 0).any() or (shares < 0).any():
+                raise ValueError("Fraud composition weights and shares must be non-negative numeric values.")
+            if float(weights.sum()) > 0 and abs(float(shares.sum()) - 1.0) > 1e-8:
+                raise ValueError("Fraud composition weight shares must sum to one.")
+            if mechanism_reconciliation["reconciliation_status"].astype(str).eq("FAIL").any():
+                raise ValueError("Fraud mechanism accounting failed reconciliation.")
         if fraud_tables["claims"]["total_points"].sum() <= clean_tables["claims"]["total_points"].sum():
             raise ValueError("Fraud-injected claims should have higher total points than clean claims.")
         self._validate_no_orphan_child_rows(fraud_tables)

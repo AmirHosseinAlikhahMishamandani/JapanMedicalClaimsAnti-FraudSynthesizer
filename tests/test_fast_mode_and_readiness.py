@@ -32,6 +32,23 @@ def test_tiny_pipeline_under_30_seconds(tmp_path):
     assert time.monotonic() - started < 30
     assert not list(out.glob("*.parquet"))
     assert (out / "validation_report_v2.csv").exists()
+    assert (out / "validation_clean" / "validation_report_v2.json").exists()
+    assert (out / "validation_injected" / "validation_report_v2.json").exists()
+    assert json.loads(
+        (out / "validation_clean" / "validation_report_v2.json").read_text(encoding="utf-8")
+    )["dataset_kind"] == "clean"
+    assert json.loads(
+        (out / "validation_injected" / "validation_report_v2.json").read_text(encoding="utf-8")
+    )["dataset_kind"] == "fraud_injected"
+    for name in [
+        "provider_linkage_diagnostics.csv",
+        "provider_linkage_manifest.json",
+        "procedure_simulation_assumptions.json",
+        "drug_simulation_assumptions.json",
+    ]:
+        assert (out / name).exists()
+        assert (out / "clean" / name).exists()
+        assert (out / "fraud_injected" / name).exists()
     performance = json.loads((out / "performance_report.json").read_text(encoding="utf-8"))
     assert performance["gate_status"] in {"PASS", "REPORT_ONLY"}
     assert performance["stages"]

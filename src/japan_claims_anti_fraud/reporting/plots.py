@@ -1,8 +1,8 @@
-"""Publication-quality PNG plot writers for ML experiment reports.
+"""Publication-quality PNG and SVG plot writers for ML experiment reports.
 
 The public API intentionally preserves the historical ``*_svg`` function names
-used by the CLI/tests, but the implementation writes PNG files.  If a caller
-passes an ``.svg`` path, the suffix is automatically changed to ``.png``.
+used by the CLI/tests.  Each rendered PNG is accompanied by a true vector SVG
+with the same stem so release and manuscript workflows can choose either.
 
 The report generator is data-driven and tolerant of missing optional CSV files:
 it creates each figure only when the corresponding source artifact exists with
@@ -13,7 +13,6 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Iterable, Sequence
-import math
 
 import numpy as np
 import pandas as pd
@@ -64,15 +63,16 @@ def write_experiment_report_svgs(experiment_dir: str | Path) -> list[Path]:
         )
 
     model_comparison = _read_csv_if_exists(exp_dir / "model_comparison.csv")
-    if _has_columns(model_comparison, ["model", "pr_auc"]):
+    comparison_metric = _first_existing_column(model_comparison, ["pr_auc", "mean_pr_auc", "selection_mean"])
+    if model_comparison is not None and comparison_metric and "model" in model_comparison.columns:
         written.append(
             write_bar_svg(
-                model_comparison.sort_values("pr_auc", ascending=False),
+                model_comparison.sort_values(comparison_metric, ascending=False),
                 "model",
-                "pr_auc",
+                comparison_metric,
                 exp_dir / "model_comparison_pr_auc.png",
-                title="Model comparison by PR-AUC",
-                x_label="PR-AUC",
+                title="Development model comparison",
+                x_label=comparison_metric,
                 max_rows=20,
                 )
         )
@@ -117,8 +117,8 @@ def write_experiment_report_svgs(experiment_dir: str | Path) -> list[Path]:
         )
 
     calibration_curve = _read_csv_if_exists(exp_dir / "calibration_curve.csv")
-    pred_col = _first_existing_column(calibration_curve, ["mean_predicted", "predicted_probability", "mean_score"])
-    obs_col = _first_existing_column(calibration_curve, ["observed_rate", "fraction_of_positives", "actual_rate"])
+    pred_col = _first_existing_column(calibration_curve, ["mean_predicted_probability", "mean_predicted", "predicted_probability", "mean_score"])
+    obs_col = _first_existing_column(calibration_curve, ["observed_fraction", "observed_rate", "fraction_of_positives", "actual_rate"])
     if calibration_curve is not None and pred_col and obs_col:
         written.append(
             write_calibration_svg(
@@ -148,7 +148,9 @@ def write_experiment_report_svgs(experiment_dir: str | Path) -> list[Path]:
                 )
         )
 
-    feature_importance = _read_csv_if_exists(exp_dir / "feature_importance.csv")
+    feature_importance = _read_csv_if_exists(exp_dir / "model_feature_importance.csv")
+    if feature_importance is None:
+        feature_importance = _read_csv_if_exists(exp_dir / "feature_importance.csv")
     importance_col = _first_existing_column(feature_importance, ["importance", "coefficient", "gain", "weight"])
     if feature_importance is not None and importance_col and "feature" in feature_importance.columns:
         written.append(
@@ -180,14 +182,20 @@ def write_experiment_report_svgs(experiment_dir: str | Path) -> list[Path]:
 
     shap_summary = _read_csv_if_exists(exp_dir / "shap_summary.csv")
     shap_col = _first_existing_column(shap_summary, ["mean_abs_shap", "importance", "contribution_proxy"])
-    if shap_summary is not None and shap_col and "feature" in shap_summary.columns:
+    actual_shap = False
+    if shap_summary is not None:
+        if "method" in shap_summary.columns:
+            actual_shap = shap_summary["method"].astype(str).str.lower().eq("shap").all()
+        elif "status" in shap_summary.columns:
+            actual_shap = shap_summary["status"].astype(str).str.upper().eq("ACTUAL_SHAP").all()
+    if actual_shap and shap_col and "feature" in shap_summary.columns:
         written.append(
             write_bar_svg(
                 shap_summary.sort_values(shap_col, ascending=False),
                 "feature",
                 shap_col,
                 exp_dir / "feature_importance" / "shap_summary.png",
-                title="SHAP / contribution summary",
+                title="SHAP summary",
                 x_label=shap_col,
                 max_rows=25,
                 )
@@ -811,6 +819,7 @@ def _png_path(path: str | Path) -> Path:
 def _save(fig, output_path: Path) -> Path:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(output_path, format="png", dpi=PNG_DPI, bbox_inches="tight", facecolor="white")
+    fig.savefig(output_path.with_suffix(".svg"), format="svg", bbox_inches="tight", facecolor="white")
     plt.close(fig)
     return output_path
 

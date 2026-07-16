@@ -4,6 +4,7 @@ import hashlib
 import importlib.metadata
 import json
 import platform
+import shutil
 import subprocess
 import sys
 import time
@@ -83,6 +84,9 @@ def run_pipeline(
     max_drugs: int | None = None,
     write_parquet: bool | None = None,
     fraud_config: FraudConfig | None = None,
+    ml_config: MLConfig | None = None,
+    validation_config: ValidationConfig | None = None,
+    canonical_output_dir: str | Path | None = None,
 ) -> Path:
     """Run the end-to-end generator and return the output directory.
 
@@ -137,6 +141,9 @@ def run_pipeline(
         procedure_dir / "Medical procedures —Initial_follow-up consultation fees — by month__外来.csv",
         procedure_dir / "Medical procedures —Initial_follow-up consultation fees — by month__外来（加算）.csv",
     ]
+    resolved_published_output_dir = (
+        Path(canonical_output_dir) if canonical_output_dir is not None else synthetic_dir
+    )
     generation_config = GenerationConfig(
         n_patients=config.n_patients,
         n_episodes=config.n_episodes,
@@ -146,7 +153,7 @@ def run_pipeline(
         inpatient_ratio=config.inpatient_ratio,
         dpc_claim_ratio=config.dpc_claim_ratio,
         drug_claim_ratio=config.drug_claim_ratio,
-        output_dir=synthetic_dir,
+        output_dir=resolved_published_output_dir,
         fast_test_mode=config.fast_test_mode,
         max_providers=config.max_providers,
         max_actions=config.max_actions,
@@ -155,7 +162,11 @@ def run_pipeline(
     )
     active_fraud_config = fraud_config if fraud_config is not None else FraudConfig(enabled=config.inject_fraud, seed=_stage_seed(config.seed, 8))
     if not config.inject_fraud:
-        active_fraud_config = FraudConfig(enabled=False, seed=active_fraud_config.seed)
+        active_fraud_config = FraudConfig.from_dict(
+            {**active_fraud_config.to_dict(), "enabled": False}
+        )
+    active_ml_config = ml_config if ml_config is not None else MLConfig(random_seed=config.seed)
+    active_validation_config = validation_config if validation_config is not None else ValidationConfig()
     performance_report = _new_performance_report(config)
 
     print("1/10 patients.csv")
@@ -173,7 +184,7 @@ def run_pipeline(
 
     print("2/10 providers.csv + provider_specialties.csv")
     stage_started = time.perf_counter()
-    ProviderGenerator(
+    provider_generator = ProviderGenerator(
         mhlw_hospital_master_csv=data_dir / "mhlw_hospital_master.csv",
         city_population_csv=data_dir / "japan_city_population_2020_ja.csv",
         dpc_dir=dpc_dir,
@@ -182,7 +193,8 @@ def run_pipeline(
             random_seed=_stage_seed(config.seed, 2),
             max_providers=config.max_providers if config.max_providers is not None else (100 if config.fast_test_mode else None),
         ),
-    ).generate_to_csv(
+    )
+    provider_generator.generate_to_csv(
         providers_csv=synthetic_dir / "providers.csv",
         provider_specialties_csv=synthetic_dir / "provider_specialties.csv",
     )
@@ -255,6 +267,8 @@ def run_pipeline(
         claims_csv=synthetic_dir / "claims.csv",
         claim_diagnoses_csv=synthetic_dir / "claim_diagnoses.csv",
         medical_action_master_csv=data_dir / "medical_action_master.csv",
+        patients_csv=synthetic_dir / "patients.csv",
+        episodes_csv=synthetic_dir / "episodes.csv",
         config=ProcedureAssignmentConfig(
             random_seed=_stage_seed(config.seed, 6),
             max_actions=config.max_actions if config.max_actions is not None else (500 if config.fast_test_mode else None),
@@ -262,6 +276,7 @@ def run_pipeline(
     ).generate_to_csv(
         updated_claims_csv=synthetic_dir / "claims.csv",
         claim_procedures_csv=synthetic_dir / "claim_procedures.csv",
+        assumption_manifest_path=synthetic_dir / "procedure_simulation_assumptions.json",
     )
     _record_performance_stage(performance_report, "procedures", stage_started, [synthetic_dir / "claims.csv", synthetic_dir / "claim_procedures.csv"])
 
@@ -271,6 +286,8 @@ def run_pipeline(
         claims_csv=synthetic_dir / "claims.csv",
         claim_diagnoses_csv=synthetic_dir / "claim_diagnoses.csv",
         drug_master_csv=data_dir / "drug_master.csv",
+        patients_csv=synthetic_dir / "patients.csv",
+        episodes_csv=synthetic_dir / "episodes.csv",
         config=DrugAssignmentConfig(
             random_seed=_stage_seed(config.seed, 7),
             max_drugs=config.max_drugs if config.max_drugs is not None else (500 if config.fast_test_mode else None),
@@ -283,6 +300,7 @@ def run_pipeline(
     ).generate_to_csv(
         updated_claims_csv=synthetic_dir / "claims.csv",
         claim_drugs_csv=synthetic_dir / "claim_drugs.csv",
+        assumption_manifest_path=synthetic_dir / "drug_simulation_assumptions.json",
     )
     _record_performance_stage(performance_report, "drugs", stage_started, [synthetic_dir / "claims.csv", synthetic_dir / "claim_drugs.csv"])
 
@@ -300,6 +318,14 @@ def run_pipeline(
     )
     _enrich_v2_tables(synthetic_dir)
     _generate_provider_patient_edges(synthetic_dir)
+    _write_provider_linkage_manifest(
+        output_dir=synthetic_dir,
+        source_reference=data_dir / "mhlw_hospital_master.csv",
+        full_reference_rows=len(
+            getattr(provider_generator, "full_hospital_master", provider_generator.hospital_master)
+        ),
+        configured_max_providers=provider_generator.config.max_providers,
+    )
     _record_performance_stage(performance_report, "dpc_and_graph_edges", stage_started, [synthetic_dir / "claims.csv", synthetic_dir / "claim_dpc.csv", synthetic_dir / "provider_patient_edges.csv"])
 
     if config.inject_fraud:
@@ -311,6 +337,10 @@ def run_pipeline(
             config=_fraud_injection_config_from_v2(active_fraud_config, n_claims),
         ).generate()
         target_dir = synthetic_dir / "fraud_injected"
+        _propagate_generation_sidecars(
+            synthetic_dir,
+            destinations=[synthetic_dir / "clean", target_dir],
+        )
         _enrich_v2_tables(target_dir)
         _generate_provider_patient_edges(target_dir)
         _record_performance_stage(performance_report, "fraud_injection", stage_started, [target_dir / "claims.csv", target_dir / "fraud_labels.csv", target_dir / "fraud_mutation_audit.csv"])
@@ -320,9 +350,79 @@ def run_pipeline(
 
     print("10/10 validation and inventories")
     stage_started = time.perf_counter()
-    _, _, validation_manifest = ValidationEngine(synthetic_dir, target_dir=target_dir, output_dir=synthetic_dir).generate()
-    build_validation_report(target_dir, synthetic_dir / "validation_report_v2.json")
-    build_reference_fidelity_report(target_dir, data_dir, synthetic_dir / "reference_fidelity_report.csv", fast_mode=config.fast_test_mode)
+    upstream_fraud_gate = (
+        _write_upstream_fraud_gate(
+            output_dir=synthetic_dir,
+            target_dir=target_dir,
+            fraud_config=active_fraud_config,
+        )
+        if config.inject_fraud
+        else None
+    )
+    clean_target_dir = synthetic_dir / "clean" if config.inject_fraud else synthetic_dir
+    validation_clean_dir = synthetic_dir / "validation_clean"
+    _, _, clean_validation_manifest = ValidationEngine(
+        synthetic_dir,
+        target_dir=clean_target_dir,
+        output_dir=validation_clean_dir,
+        config=active_validation_config,
+    ).generate()
+    clean_validation_manifest = _canonicalize_validation_engine_manifest(
+        validation_clean_dir / "dataset_manifest.json",
+        canonical_root=resolved_published_output_dir,
+        canonical_dataset_dir=(
+            resolved_published_output_dir / "clean"
+            if config.inject_fraud
+            else resolved_published_output_dir
+        ),
+    )
+    build_reference_fidelity_report(
+        clean_target_dir,
+        data_dir,
+        validation_clean_dir / "reference_fidelity_report.csv",
+        fast_mode=config.fast_test_mode,
+        validation_config=active_validation_config,
+    )
+    build_validation_report(clean_target_dir, validation_clean_dir / "validation_report_v2.json")
+
+    validation_manifest = clean_validation_manifest
+    primary_validation_dir = validation_clean_dir
+    validation_injected_dir: Path | None = None
+    if config.inject_fraud:
+        validation_injected_dir = synthetic_dir / "validation_injected"
+        _, _, validation_manifest = ValidationEngine(
+            synthetic_dir,
+            target_dir=target_dir,
+            output_dir=validation_injected_dir,
+            config=active_validation_config,
+        ).generate()
+        validation_manifest = _canonicalize_validation_engine_manifest(
+            validation_injected_dir / "dataset_manifest.json",
+            canonical_root=resolved_published_output_dir,
+            canonical_dataset_dir=resolved_published_output_dir / "fraud_injected",
+        )
+        build_reference_fidelity_report(
+            target_dir,
+            data_dir,
+            validation_injected_dir / "reference_fidelity_report.csv",
+            fast_mode=config.fast_test_mode,
+            validation_config=active_validation_config,
+        )
+        build_validation_report(target_dir, validation_injected_dir / "validation_report_v2.json")
+        primary_validation_dir = validation_injected_dir
+
+    validation_scope_gate = _write_validation_scope_evidence(
+        output_dir=synthetic_dir,
+        clean_target_dir=clean_target_dir,
+        clean_validation_dir=validation_clean_dir,
+        injected_target_dir=target_dir if config.inject_fraud else None,
+        injected_validation_dir=validation_injected_dir,
+        validation_config=active_validation_config,
+        injection_enabled=config.inject_fraud,
+        upstream_fraud_gate=upstream_fraud_gate,
+    )
+
+    _copy_validation_compatibility_artifacts(primary_validation_dir, synthetic_dir)
     if (synthetic_dir / "reference_fidelity_report.csv").exists():
         (synthetic_dir / "fidelity_report.csv").write_text(
             (synthetic_dir / "reference_fidelity_report.csv").read_text(encoding="utf-8-sig"),
@@ -339,9 +439,10 @@ def run_pipeline(
         data_dir=data_dir,
         generation_config=generation_config,
         fraud_config=active_fraud_config,
-        ml_config=MLConfig(random_seed=config.seed),
-        validation_config=ValidationConfig(),
+        ml_config=active_ml_config,
+        validation_config=active_validation_config,
         validation_manifest=validation_manifest,
+        validation_scope_gate=validation_scope_gate,
         performance_report=performance_report,
     )
     if config.write_inventory:
@@ -402,6 +503,9 @@ def run_pipeline_from_generation_config(
     *,
     project_root: str | Path | None = None,
     fraud_config: FraudConfig | None = None,
+    ml_config: MLConfig | None = None,
+    validation_config: ValidationConfig | None = None,
+    canonical_output_dir: str | Path | None = None,
     inject_fraud: bool | None = None,
     write_inventory: bool = False,
 ) -> Path:
@@ -427,6 +531,9 @@ def run_pipeline_from_generation_config(
         max_drugs=generation_config.max_drugs,
         write_parquet=generation_config.write_parquet,
         fraud_config=fraud_config,
+        ml_config=ml_config,
+        validation_config=validation_config,
+        canonical_output_dir=canonical_output_dir,
     )
 
 
@@ -438,6 +545,48 @@ def _dpc_probability_from_generation_config(config: PipelineConfig) -> float:
     if config.inpatient_ratio <= 0:
         return 0.0
     return float(min(max(config.dpc_claim_ratio / max(config.inpatient_ratio, 1e-9), 0.0), 1.0))
+
+
+def _largest_remainder_fraud_allocation(
+    total: int,
+    ordered_types: list[str],
+    weights: dict[str, float],
+    minimum_per_type: int,
+) -> dict[str, int]:
+    """Deterministic Hamilton allocation after required per-type minima."""
+
+    if not ordered_types:
+        return {}
+    minimum = max(int(minimum_per_type), 0)
+    minimum_total = minimum * len(ordered_types)
+    if int(total) < minimum_total:
+        raise ValueError("total fraud mutations cannot satisfy the per-type minimum.")
+    resolved = {fraud_type: float(weights[fraud_type]) for fraud_type in ordered_types}
+    weight_total = sum(resolved.values())
+    if weight_total <= 0:
+        raise ValueError("enabled fraud type weights must have a positive sum.")
+    remaining = int(total) - minimum_total
+    quotas = {
+        fraud_type: remaining * resolved[fraud_type] / weight_total
+        for fraud_type in ordered_types
+    }
+    allocations = {
+        fraud_type: minimum + int(quotas[fraud_type])
+        for fraud_type in ordered_types
+    }
+    unallocated = int(total) - sum(allocations.values())
+    order = sorted(
+        range(len(ordered_types)),
+        key=lambda index: (
+            -(quotas[ordered_types[index]] - int(quotas[ordered_types[index]])),
+            index,
+        ),
+    )
+    for index in order[:unallocated]:
+        allocations[ordered_types[index]] += 1
+    if sum(allocations.values()) != int(total):
+        raise AssertionError("largest-remainder fraud allocation did not preserve the target total.")
+    return allocations
 
 
 def _fraud_injection_config_from_v2(config: FraudConfig, n_claims: int) -> FraudInjectionConfig:
@@ -453,10 +602,28 @@ def _fraud_injection_config_from_v2(config: FraudConfig, n_claims: int) -> Fraud
         "provider_collusion",
     ]
     zero_counts = {fraud_type: 0 for fraud_type in all_types}
+    configured_weights = {
+        fraud_type: float(config.fraud_type_weights.get(fraud_type, 1.0))
+        for fraud_type in config.fraud_types
+    }
 
     if not config.enabled:
         return FraudInjectionConfig(
+            schema_version=config.schema_version,
             random_seed=config.seed,
+            target_requested_mutation_event_rate=float(config.target_requested_mutation_event_rate),
+            requested_mutation_event_denominator=int(n_claims),
+            allocation_basis=config.allocation_basis,
+            composition_allocation_basis="disabled_zero_counts",
+            fraud_type_weights=configured_weights,
+            fraud_difficulty_scenario=config.fraud_difficulty_scenario,
+            upcoding_max_amount_multiplier=config.upcoding_max_amount_multiplier,
+            drug_overprescribing_max_amount_multiplier=config.drug_overprescribing_max_amount_multiplier,
+            near_duplicate_max_amount_multiplier=config.near_duplicate_max_amount_multiplier,
+            near_duplicate_quantity_perturbation_probability=config.near_duplicate_quantity_perturbation_probability,
+            overuse_peer_rate_multiplier=config.overuse_peer_rate_multiplier,
+            overuse_max_tests_per_claim=config.overuse_max_tests_per_claim,
+            require_clinical_compatibility=config.require_clinical_compatibility,
             duplicate_billing_count=zero_counts["duplicate_billing"],
             duplicate_near_claim_count=zero_counts["duplicate_near_claim"],
             upcoding_count=zero_counts["upcoding"],
@@ -473,22 +640,48 @@ def _fraud_injection_config_from_v2(config: FraudConfig, n_claims: int) -> Fraud
 
     enabled_types = [fraud_type for fraud_type in all_types if fraud_type in config.fraud_types]
     counts = {fraud_type: 0 for fraud_type in all_types}
+    composition_allocation_basis = (
+        "fraud_type_weights_largest_remainder"
+        if config.fraud_type_weights
+        else "equal_weights_largest_remainder"
+    )
     if enabled_types:
         target_mutations = max(
             len(enabled_types),
-            int(round(n_claims * config.target_fraud_rate)),
+            int(round(n_claims * float(config.target_requested_mutation_event_rate))),
             int(config.minimum_fraud_labels),
             len(enabled_types) * int(config.minimum_fraud_labels_per_type),
         )
-        base_count, remainder = divmod(target_mutations, len(enabled_types))
-        for index, fraud_type in enumerate(enabled_types):
-            counts[fraud_type] = max(
-                base_count + (1 if index < remainder else 0),
-                int(config.minimum_fraud_labels_per_type),
+        enabled_weights = {
+            fraud_type: float(config.fraud_type_weights.get(fraud_type, 1.0))
+            for fraud_type in enabled_types
+        }
+        counts.update(
+            _largest_remainder_fraud_allocation(
+                target_mutations,
+                enabled_types,
+                enabled_weights,
+                max(1, int(config.minimum_fraud_labels_per_type)),
             )
+        )
+        configured_weights = enabled_weights
 
     return FraudInjectionConfig(
+        schema_version=config.schema_version,
         random_seed=config.seed,
+        target_requested_mutation_event_rate=float(config.target_requested_mutation_event_rate),
+        requested_mutation_event_denominator=int(n_claims),
+        allocation_basis=config.allocation_basis,
+        composition_allocation_basis=composition_allocation_basis,
+        fraud_type_weights=configured_weights,
+        fraud_difficulty_scenario=config.fraud_difficulty_scenario,
+        upcoding_max_amount_multiplier=config.upcoding_max_amount_multiplier,
+        drug_overprescribing_max_amount_multiplier=config.drug_overprescribing_max_amount_multiplier,
+        near_duplicate_max_amount_multiplier=config.near_duplicate_max_amount_multiplier,
+        near_duplicate_quantity_perturbation_probability=config.near_duplicate_quantity_perturbation_probability,
+        overuse_peer_rate_multiplier=config.overuse_peer_rate_multiplier,
+        overuse_max_tests_per_claim=config.overuse_max_tests_per_claim,
+        require_clinical_compatibility=config.require_clinical_compatibility,
         duplicate_billing_count=counts["duplicate_billing"],
         duplicate_near_claim_count=counts["duplicate_near_claim"],
         upcoding_count=counts["upcoding"],
@@ -516,6 +709,7 @@ def _write_lineage_artifacts(
     ml_config: MLConfig,
     validation_config: ValidationConfig,
     validation_manifest: dict[str, object],
+    validation_scope_gate: dict[str, object] | None = None,
     performance_report: dict[str, object] | None = None,
 ) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -523,13 +717,39 @@ def _write_lineage_artifacts(
     fraud_config.to_yaml(output_dir / "fraud_config.yaml")
     ml_config.to_yaml(output_dir / "ml_config.yaml")
     validation_config.to_yaml(output_dir / "validation_config.yaml")
+    row_inventories = _write_scope_row_inventories(
+        output_dir=output_dir,
+        target_dir=target_dir,
+        canonical_output_dir=Path(generation_config.output_dir),
+    )
+    resolved_config_sha256 = {
+        name: _sha256(output_dir / name)
+        for name in [
+            "generation_config.yaml",
+            "fraud_config.yaml",
+            "ml_config.yaml",
+            "validation_config.yaml",
+        ]
+    }
+    scope_gate_path = output_dir / "validation_scope_gate.json"
+    if validation_scope_gate is None and scope_gate_path.exists():
+        validation_scope_gate = json.loads(scope_gate_path.read_text(encoding="utf-8"))
+    validation_scope_gate = validation_scope_gate or {
+        "validation_status": validation_manifest.get("validation_status", "FAIL"),
+        "required_scopes": [],
+        "scope_statuses": {},
+    }
+    scope_status = str(validation_scope_gate.get("validation_status", "FAIL"))
 
     validation_report_csv = output_dir / "validation_report.csv"
     validation_report = pd.read_csv(validation_report_csv).to_dict(orient="records")
     _write_json(
         output_dir / "validation_report.json",
         {
-            "validation_status": validation_manifest.get("validation_status", "FAIL"),
+            "validation_status": scope_status,
+            "validation_scope_manifest_sha256": validation_scope_gate.get(
+                "validation_scope_manifest_sha256"
+            ),
             "checks": validation_report,
         },
     )
@@ -542,6 +762,8 @@ def _write_lineage_artifacts(
         "n_patients": generation_config.n_patients,
         "n_episodes": generation_config.n_episodes,
         "config_hash": _config_hash(generation_config, fraud_config, ml_config, validation_config),
+        "resolved_config_sha256": resolved_config_sha256,
+        "canonical_published_output_dir": str(generation_config.output_dir),
         "reference_data_hash": _reference_data_hash(data_dir),
         "table_rows": _table_row_counts(output_dir),
         "target_table_rows": _table_row_counts(target_dir),
@@ -567,9 +789,24 @@ def _write_lineage_artifacts(
             str(stage.get("stage")): float(stage.get("runtime_seconds", 0.0))
             for stage in (performance_report or {}).get("stages", [])
         },
-        "validation_status": validation_manifest.get("validation_status", "FAIL"),
+        "validation_status": scope_status,
         "validation_checks": validation_manifest.get("validation_checks"),
+        "validation_required_scopes": validation_scope_gate.get("required_scopes", []),
+        "validation_scope_statuses": validation_scope_gate.get("scope_statuses", {}),
+        "validation_scope_manifest_sha256": validation_scope_gate.get(
+            "validation_scope_manifest_sha256"
+        ),
+        "validation_scope_gate_sha256": (
+            _sha256(scope_gate_path) if scope_gate_path.exists() else None
+        ),
+        "row_inventory_sha256": {
+            scope: _sha256(path)
+            for scope, path in row_inventories.items()
+        },
     }
+    upstream_gate_path = output_dir / "upstream_fraud_gate.json"
+    if upstream_gate_path.exists():
+        manifest["upstream_fraud_gate_sha256"] = _sha256(upstream_gate_path)
     validate_manifest(manifest)
     _write_json(output_dir / "manifest.json", manifest)
     _write_json(output_dir / "file_hashes.json", _output_file_hashes(output_dir, artifact_files=False))
@@ -578,7 +815,14 @@ def _write_lineage_artifacts(
 
 
 def _new_performance_report(config: PipelineConfig) -> dict[str, object]:
-    mode = "tiny" if config.fast_test_mode and config.n_patients <= 100 else "small" if config.n_patients <= 10_000 else "medium"
+    if not config.fast_test_mode and config.n_patients >= 50_000 and config.n_episodes >= 150_000:
+        mode = "manuscript"
+    elif config.fast_test_mode and config.n_patients <= 100:
+        mode = "tiny"
+    elif config.n_patients <= 10_000:
+        mode = "small"
+    else:
+        mode = "medium"
     gates = {
         "tiny": {"max_runtime_seconds": 30},
         "small": {"max_runtime_seconds": 300},
@@ -727,6 +971,15 @@ def _output_file_hashes(output_dir: Path, *, artifact_files: bool = False) -> di
         "internal_distribution_summary.csv",
         "dataset_manifest.json",
         "performance_report.json",
+        "provider_linkage_diagnostics.csv",
+        "provider_linkage_manifest.json",
+        "procedure_simulation_assumptions.json",
+        "drug_simulation_assumptions.json",
+        "upstream_fraud_gate.json",
+        "validation_scope_manifest.json",
+        "validation_scope_gate.json",
+        "clean_row_inventory.json",
+        "injected_row_inventory.json",
         "file_hashes.json",
         "file_hashes_data.json",
         "file_hashes_artifacts.json",
@@ -734,7 +987,7 @@ def _output_file_hashes(output_dir: Path, *, artifact_files: bool = False) -> di
     for path in sorted(output_dir.rglob("*")):
         if not path.is_file() or path.name in {"file_hashes.json", "file_hashes_data.json", "file_hashes_artifacts.json"}:
             continue
-        if path.name == "manifest.json" or path.name.endswith("_manifest.json"):
+        if path.name == "manifest.json":
             continue
         if path.suffix.lower() not in {".csv", ".json", ".yaml", ".parquet"}:
             continue
@@ -743,6 +996,536 @@ def _output_file_hashes(output_dir: Path, *, artifact_files: bool = False) -> di
             continue
         hashes[path.relative_to(output_dir).as_posix()] = _sha256(path)
     return hashes
+
+
+def _write_provider_linkage_manifest(
+    *,
+    output_dir: Path,
+    source_reference: Path,
+    full_reference_rows: int,
+    configured_max_providers: int | None,
+) -> None:
+    """Bind provider linkage evidence to its public source and synthetic tables."""
+
+    providers = output_dir / "providers.csv"
+    specialties = output_dir / "provider_specialties.csv"
+    diagnostics = output_dir / "provider_linkage_diagnostics.csv"
+    required = [source_reference, providers, specialties, diagnostics]
+    missing = [str(path) for path in required if not path.exists()]
+    if missing:
+        raise FileNotFoundError(f"Provider linkage manifest inputs are missing: {missing}")
+    payload = {
+        "schema_version": "1.0",
+        "artifact": "provider_linkage_diagnostics",
+        "reference_scope": "full_public_source",
+        "configured_max_providers": configured_max_providers,
+        "source_reference": {
+            "file": source_reference.name,
+            "sha256": _sha256(source_reference),
+            "rows": int(full_reference_rows),
+        },
+        "synthetic_providers": {
+            "file": providers.name,
+            "sha256": _sha256(providers),
+            "rows": _count_csv_rows(providers),
+        },
+        "provider_specialties": {
+            "file": specialties.name,
+            "sha256": _sha256(specialties),
+            "rows": _count_csv_rows(specialties),
+        },
+        "diagnostics": {
+            "file": diagnostics.name,
+            "sha256": _sha256(diagnostics),
+            "rows": _count_csv_rows(diagnostics),
+        },
+    }
+    _write_json(output_dir / "provider_linkage_manifest.json", payload)
+
+
+def _propagate_generation_sidecars(source_dir: Path, *, destinations: list[Path]) -> None:
+    """Copy immutable generation evidence beside clean and injected table views."""
+
+    names = [
+        "provider_linkage_diagnostics.csv",
+        "provider_linkage_manifest.json",
+        "procedure_simulation_assumptions.json",
+        "drug_simulation_assumptions.json",
+    ]
+    for destination in destinations:
+        destination.mkdir(parents=True, exist_ok=True)
+        for name in names:
+            source = source_dir / name
+            if source.exists():
+                shutil.copy2(source, destination / name)
+
+
+def _copy_validation_compatibility_artifacts(source_dir: Path, output_dir: Path) -> None:
+    """Expose the primary validation view at the historical run-root paths."""
+
+    for source in sorted(source_dir.iterdir()):
+        if source.is_file() and source.suffix.lower() in {".csv", ".json", ".md"}:
+            shutil.copy2(source, output_dir / source.name)
+
+
+def _canonicalize_validation_engine_manifest(
+    path: Path,
+    *,
+    canonical_root: Path,
+    canonical_dataset_dir: Path,
+) -> dict[str, object]:
+    """Replace staging-only paths with the declared publication destination."""
+
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["target_dir"] = str(canonical_dataset_dir)
+    payload["canonical_published_root"] = str(canonical_root)
+    try:
+        dataset_prefix = canonical_dataset_dir.relative_to(canonical_root)
+    except ValueError:
+        dataset_prefix = Path(canonical_dataset_dir.name)
+    for descriptor in payload.get("files", []):
+        if not isinstance(descriptor, dict):
+            continue
+        name = Path(str(descriptor.get("file", ""))).name
+        descriptor["file"] = (dataset_prefix / name).as_posix() if str(dataset_prefix) != "." else name
+    _write_json(path, payload)
+    return payload
+
+
+def _write_upstream_fraud_gate(
+    *,
+    output_dir: Path,
+    target_dir: Path,
+    fraud_config: FraudConfig,
+) -> dict[str, object]:
+    """Bind the upstream fraud eligibility contract to on-disk evidence."""
+
+    artifact_names = {
+        "injection_plan": "fraud_injection_plan.csv",
+        "mutation_audit": "fraud_mutation_audit.csv",
+        "fraud_labels": "fraud_labels.csv",
+        "mechanism_reconciliation": "fraud_mechanism_reconciliation.csv",
+        "prevalence_reconciliation": "fraud_prevalence_reconciliation.json",
+    }
+    artifact_paths: dict[str, Path] = {}
+    missing_artifacts: list[str] = []
+    for role, name in artifact_names.items():
+        candidate = target_dir / name
+        if not candidate.exists():
+            candidate = output_dir / name
+        if candidate.exists():
+            artifact_paths[role] = candidate
+        else:
+            missing_artifacts.append(name)
+
+    plan_path = artifact_paths.get("injection_plan")
+    labels_path = artifact_paths.get("fraud_labels")
+    audit_path = artifact_paths.get("mutation_audit")
+    prevalence_path = artifact_paths.get("prevalence_reconciliation")
+    plan = pd.read_csv(plan_path) if plan_path is not None else pd.DataFrame()
+    labels = pd.read_csv(labels_path) if labels_path is not None else pd.DataFrame()
+    audit = pd.read_csv(audit_path) if audit_path is not None else pd.DataFrame()
+    prevalence = (
+        json.loads(prevalence_path.read_text(encoding="utf-8"))
+        if prevalence_path is not None
+        else {}
+    )
+
+    requested = _numeric_frame_column(plan, "requested_count")
+    planned = _numeric_frame_column(plan, "planned_count")
+    actual = _numeric_frame_column(plan, "actual_label_count")
+    successful = _numeric_frame_column(plan, "successful_mutation_event_count")
+    requested_shortfall = requested > planned
+    actual_shortfall = actual < planned
+    skip_reason = plan.get("skip_reason", pd.Series("", index=plan.index)).fillna("").astype(str).str.strip()
+    actual_reason = plan.get("actual_shortfall_reason", pd.Series("", index=plan.index)).fillna("").astype(str).str.strip()
+    unexplained_shortfalls = int((requested_shortfall & skip_reason.eq("")).sum() + (actual_shortfall & actual_reason.eq("")).sum())
+    reconciliation_failures = int(
+        plan.get("reconciliation_status", pd.Series("FAIL", index=plan.index))
+        .fillna("FAIL")
+        .astype(str)
+        .str.upper()
+        .ne("PASS")
+        .sum()
+    )
+
+    mechanism_column = "fraud_type" if "fraud_type" in plan.columns else "fraud_mechanism"
+    actual_by_mechanism: dict[str, int] = {}
+    if mechanism_column in plan.columns and not plan.empty:
+        actual_by_mechanism = {
+            str(key): int(value)
+            for key, value in actual.groupby(plan[mechanism_column].astype(str)).sum().items()
+        }
+    configured_mechanisms = list(fraud_config.fraud_types) if fraud_config.enabled else []
+    minimum_total = int(fraud_config.minimum_fraud_labels)
+    minimum_per_mechanism = int(fraud_config.minimum_fraud_labels_per_type)
+    observed_total = int(len(labels))
+    per_mechanism_below_minimum = {
+        mechanism: int(actual_by_mechanism.get(mechanism, 0))
+        for mechanism in configured_mechanisms
+        if int(actual_by_mechanism.get(mechanism, 0)) < minimum_per_mechanism
+    }
+
+    missing_label_mutations = 0
+    if not labels.empty and "mutation_id" in labels.columns:
+        if audit.empty or "mutation_id" not in audit.columns:
+            missing_label_mutations = int(len(labels))
+        else:
+            missing_label_mutations = int(
+                (~labels["mutation_id"].astype(str).isin(audit["mutation_id"].astype(str))).sum()
+            )
+    prevalence_matches = all(
+        [
+            int(prevalence.get("label_row_count", -1)) == observed_total,
+            int(prevalence.get("mutation_audit_row_count", -1)) == int(len(audit)),
+            int(prevalence.get("successful_mutation_event_count", -1))
+            == int(successful.sum()),
+        ]
+    )
+    count_reconciliation_matches = int(actual.sum()) == observed_total
+
+    checks = {
+        "required_artifacts_present": not missing_artifacts,
+        "plan_reconciliation_passes": reconciliation_failures == 0,
+        "shortfalls_are_explained": unexplained_shortfalls == 0,
+        "configured_total_minimum_met": observed_total >= minimum_total,
+        "configured_per_mechanism_minima_met": not per_mechanism_below_minimum,
+        "plan_label_counts_match": count_reconciliation_matches,
+        "labels_reconcile_to_mutation_audit": missing_label_mutations == 0,
+        "prevalence_manifest_counts_match": prevalence_matches,
+    }
+    artifacts = {
+        role: _artifact_descriptor(output_dir, path)
+        for role, path in sorted(artifact_paths.items())
+    }
+    payload = {
+        "schema_version": "upstream-fraud-gate-v1",
+        "status": "PASS" if all(checks.values()) else "FAIL",
+        "resolved_fraud_config_sha256": _canonical_config_sha256(fraud_config),
+        "configured": {
+            "enabled_mechanisms": configured_mechanisms,
+            "minimum_total_fraud_labels": minimum_total,
+            "minimum_fraud_labels_per_configured_mechanism": minimum_per_mechanism,
+        },
+        "observed": {
+            "total_fraud_label_rows": observed_total,
+            "plan_actual_label_rows": int(actual.sum()),
+            "successful_mutation_events": int(successful.sum()),
+            "mutation_audit_rows": int(len(audit)),
+            "actual_label_rows_by_mechanism": dict(sorted(actual_by_mechanism.items())),
+            "per_mechanism_below_minimum": per_mechanism_below_minimum,
+            "unexplained_shortfall_rows": unexplained_shortfalls,
+            "plan_reconciliation_failure_rows": reconciliation_failures,
+            "labels_missing_from_mutation_audit": missing_label_mutations,
+        },
+        "checks": checks,
+        "missing_artifacts": missing_artifacts,
+        "artifacts": artifacts,
+    }
+    _write_json(output_dir / "upstream_fraud_gate.json", payload)
+    return payload
+
+
+def _write_validation_scope_evidence(
+    *,
+    output_dir: Path,
+    clean_target_dir: Path,
+    clean_validation_dir: Path,
+    injected_target_dir: Path | None,
+    injected_validation_dir: Path | None,
+    validation_config: ValidationConfig,
+    injection_enabled: bool,
+    upstream_fraud_gate: dict[str, object] | None,
+) -> dict[str, object]:
+    """Write the two-scope validation manifest and its cryptographic gate."""
+
+    validation_config_sha256 = _canonical_config_sha256(validation_config)
+    scopes = {
+        "clean": _validation_scope_descriptor(
+            output_dir=output_dir,
+            source_dir=clean_target_dir,
+            validation_dir=clean_validation_dir,
+            expected_dataset_kind="clean",
+            validation_config=validation_config,
+        )
+    }
+    required_scopes = ["clean"]
+    if injection_enabled:
+        required_scopes.append("injected")
+        if injected_target_dir is None or injected_validation_dir is None:
+            scopes["injected"] = {
+                "expected_dataset_kind": "fraud_injected",
+                "status": "FAIL",
+                "missing_required_reports": ["validation_injected"],
+            }
+        else:
+            scopes["injected"] = _validation_scope_descriptor(
+                output_dir=output_dir,
+                source_dir=injected_target_dir,
+                validation_dir=injected_validation_dir,
+                expected_dataset_kind="fraud_injected",
+                validation_config=validation_config,
+            )
+
+    upstream_descriptor: dict[str, object] | None = None
+    upstream_path = output_dir / "upstream_fraud_gate.json"
+    if injection_enabled:
+        upstream_descriptor = {
+            **_artifact_descriptor(output_dir, upstream_path),
+            "status": str((upstream_fraud_gate or {}).get("status", "FAIL")),
+        }
+    manifest = {
+        "schema_version": "validation-scope-manifest-v1",
+        "validation_profile_version": validation_config.profile_version,
+        "validation_config_sha256": validation_config_sha256,
+        "separate_clean_injected_validation": bool(
+            validation_config.separate_clean_injected_validation
+        ),
+        "injection_enabled": bool(injection_enabled),
+        "required_scopes": required_scopes,
+        "upstream_fraud_gate": upstream_descriptor,
+        "scopes": scopes,
+    }
+    manifest_path = output_dir / "validation_scope_manifest.json"
+    _write_json(manifest_path, manifest)
+    scope_statuses = {
+        scope: str(scopes.get(scope, {}).get("status", "FAIL"))
+        for scope in required_scopes
+    }
+    upstream_passes = not injection_enabled or str((upstream_fraud_gate or {}).get("status")) == "PASS"
+    validation_status = (
+        "PASS"
+        if upstream_passes and all(status == "PASS" for status in scope_statuses.values())
+        else "FAIL"
+    )
+    gate = {
+        "schema_version": "validation-scope-gate-v1",
+        "validation_status": validation_status,
+        "validation_profile_version": validation_config.profile_version,
+        "validation_config_sha256": validation_config_sha256,
+        "validation_scope_manifest": manifest_path.name,
+        "validation_scope_manifest_sha256": _sha256(manifest_path),
+        "required_scopes": required_scopes,
+        "scope_statuses": scope_statuses,
+        "upstream_fraud_gate_required": bool(injection_enabled),
+        "upstream_fraud_gate_status": (
+            str((upstream_fraud_gate or {}).get("status", "FAIL"))
+            if injection_enabled
+            else "NOT_REQUIRED"
+        ),
+    }
+    _write_json(output_dir / "validation_scope_gate.json", gate)
+    return gate
+
+
+def _validation_scope_descriptor(
+    *,
+    output_dir: Path,
+    source_dir: Path,
+    validation_dir: Path,
+    expected_dataset_kind: str,
+    validation_config: ValidationConfig,
+) -> dict[str, object]:
+    required_report_names = [
+        "validation_report.csv",
+        "dataset_manifest.json",
+        "validation_report_v2.json",
+        "validation_report_v2.csv",
+        "reference_fidelity_report.csv",
+        "privacy_report.csv",
+    ]
+    missing_reports = [name for name in required_report_names if not (validation_dir / name).exists()]
+    v2_path = validation_dir / "validation_report_v2.json"
+    engine_path = validation_dir / "dataset_manifest.json"
+    fidelity_path = validation_dir / "reference_fidelity_report.csv"
+    v2 = json.loads(v2_path.read_text(encoding="utf-8")) if v2_path.exists() else {}
+    engine = json.loads(engine_path.read_text(encoding="utf-8")) if engine_path.exists() else {}
+    fidelity = pd.read_csv(fidelity_path) if fidelity_path.exists() else pd.DataFrame()
+    fidelity_failures = int(
+        fidelity.get("status", pd.Series(dtype=str)).astype(str).eq("FAIL").sum()
+    )
+    config_sha256 = _canonical_config_sha256(validation_config)
+    fidelity_profile_bound = bool(
+        not fidelity.empty
+        and {"validation_profile_version", "validation_config_sha256"}.issubset(
+            fidelity.columns
+        )
+        and fidelity.get("validation_profile_version", pd.Series(dtype=str))
+        .astype(str)
+        .eq(validation_config.profile_version)
+        .all()
+        and fidelity.get("validation_config_sha256", pd.Series(dtype=str))
+        .astype(str)
+        .eq(config_sha256)
+        .all()
+    )
+    report_artifacts = {
+        _relative_artifact_path(output_dir, path): _sha256(path)
+        for path in sorted(validation_dir.iterdir())
+        if path.is_file() and path.suffix.lower() in {".csv", ".json", ".md"}
+    }
+    source_table_names = [
+        "patients.csv",
+        "providers.csv",
+        "provider_specialties.csv",
+        "episodes.csv",
+        "claims.csv",
+        "claim_diagnoses.csv",
+        "claim_procedures.csv",
+        "claim_drugs.csv",
+        "claim_dpc.csv",
+        "provider_patient_edges.csv",
+    ]
+    if expected_dataset_kind == "fraud_injected":
+        source_table_names.extend(
+            ["fraud_labels.csv", "fraud_mutation_audit.csv", "fraud_injection_plan.csv"]
+        )
+    source_tables = {
+        _relative_artifact_path(output_dir, path): {
+            "sha256": _sha256(path),
+            "rows": _count_csv_rows(path),
+        }
+        for name in source_table_names
+        if (path := source_dir / name).exists()
+    }
+    expected_source_names = set(source_table_names[:9])
+    if expected_dataset_kind == "fraud_injected":
+        expected_source_names.update({"fraud_labels.csv", "fraud_mutation_audit.csv", "fraud_injection_plan.csv"})
+    present_source_names = {Path(name).name for name in source_tables}
+    missing_source_tables = sorted(expected_source_names - present_source_names)
+    dataset_kind_matches = str(v2.get("dataset_kind", "")) == expected_dataset_kind
+    scope_checks = {
+        "required_reports_present": not missing_reports,
+        "required_source_tables_present": not missing_source_tables,
+        "v2_dataset_kind_matches_scope": dataset_kind_matches,
+        "v2_validation_status_passes": str(v2.get("validation_status", "FAIL")) == "PASS",
+        "engine_validation_status_passes": str(engine.get("validation_status", "FAIL")) == "PASS",
+        "fidelity_thresholds_pass": fidelity_failures == 0,
+        "fidelity_profile_is_bound": fidelity_profile_bound,
+    }
+    return {
+        "expected_dataset_kind": expected_dataset_kind,
+        "reported_dataset_kind": v2.get("dataset_kind"),
+        "source_directory": _relative_artifact_path(output_dir, source_dir),
+        "validation_directory": _relative_artifact_path(output_dir, validation_dir),
+        "validation_report_status": v2.get("validation_status", "FAIL"),
+        "engine_validation_status": engine.get("validation_status", "FAIL"),
+        "fidelity_failure_rows": fidelity_failures,
+        "checks": scope_checks,
+        "status": "PASS" if all(scope_checks.values()) else "FAIL",
+        "missing_required_reports": missing_reports,
+        "missing_required_source_tables": missing_source_tables,
+        "report_artifact_sha256": report_artifacts,
+        "source_table_evidence": source_tables,
+    }
+
+
+def _numeric_frame_column(frame: pd.DataFrame, name: str) -> pd.Series:
+    if name not in frame.columns:
+        return pd.Series(0, index=frame.index, dtype="int64")
+    return pd.to_numeric(frame[name], errors="coerce").fillna(0)
+
+
+def _artifact_descriptor(root: Path, path: Path) -> dict[str, object]:
+    if not path.exists():
+        return {"path": _relative_artifact_path(root, path), "exists": False}
+    descriptor: dict[str, object] = {
+        "path": _relative_artifact_path(root, path),
+        "exists": True,
+        "sha256": _sha256(path),
+    }
+    if path.suffix.lower() == ".csv":
+        descriptor["rows"] = _count_csv_rows(path)
+    return descriptor
+
+
+def _relative_artifact_path(root: Path, path: Path) -> str:
+    try:
+        return path.relative_to(root).as_posix()
+    except ValueError:
+        return path.name
+
+
+def _canonical_config_sha256(config: object) -> str:
+    payload = config.to_dict() if hasattr(config, "to_dict") else dict(config)
+    encoded = json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _write_scope_row_inventories(
+    *,
+    output_dir: Path,
+    target_dir: Path,
+    canonical_output_dir: Path,
+) -> dict[str, Path]:
+    """Write explicit clean/injected table row-and-byte inventories."""
+
+    clean_dir = (
+        output_dir / "clean"
+        if target_dir != output_dir and (output_dir / "clean").is_dir()
+        else output_dir
+    )
+    scopes: list[tuple[str, str, Path, Path]] = [
+        (
+            "clean",
+            "clean",
+            clean_dir,
+            canonical_output_dir / "clean" if clean_dir != output_dir else canonical_output_dir,
+        )
+    ]
+    if target_dir != output_dir and (target_dir / "fraud_labels.csv").exists():
+        scopes.append(
+            (
+                "injected",
+                "fraud_injected",
+                target_dir,
+                canonical_output_dir / "fraud_injected",
+            )
+        )
+    written: dict[str, Path] = {}
+    for scope_name, dataset_kind, source_dir, canonical_dir in scopes:
+        tables: dict[str, dict[str, object]] = {}
+        for path in sorted(source_dir.glob("*.csv")):
+            if source_dir == output_dir and _is_validation_or_reporting_csv(path.name):
+                continue
+            relative_path = _relative_artifact_path(output_dir, path)
+            tables[relative_path] = {
+                "rows": _count_csv_rows(path),
+                "sha256": _sha256(path),
+            }
+        payload = {
+            "schema_version": "scope-row-inventory-v1",
+            "scope": scope_name,
+            "dataset_kind": dataset_kind,
+            "canonical_published_dataset_dir": str(canonical_dir),
+            "table_count": len(tables),
+            "total_rows": int(sum(int(item["rows"]) for item in tables.values())),
+            "tables": tables,
+        }
+        inventory_path = output_dir / f"{scope_name}_row_inventory.json"
+        _write_json(inventory_path, payload)
+        written[scope_name] = inventory_path
+    return written
+
+
+def _is_validation_or_reporting_csv(name: str) -> bool:
+    return (
+        name.endswith("_report.csv")
+        or name.startswith("validation_report")
+        or name
+        in {
+            "distribution_summary.csv",
+            "internal_distribution_summary.csv",
+            "reference_fidelity_report.csv",
+            "fidelity_report.csv",
+        }
+    )
 
 
 def _count_csv_rows(path: Path) -> int:

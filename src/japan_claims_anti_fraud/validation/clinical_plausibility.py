@@ -37,6 +37,7 @@ def validate_clinical_plausibility(
         passed: bool,
         rows_failed: int = 0,
         severity: str = "high",
+        denominator: int | None = None,
         *,
         failed_rule_id: str = "",
         failed_rule_family: str = "",
@@ -53,6 +54,9 @@ def validate_clinical_plausibility(
         status = "PASS"
         if total_failed:
             status = "EXPECTED_FRAUD_SIGNAL" if unjustified_rows == 0 and expected_signal_rows > 0 else "FAIL"
+        evaluated = int(denominator if denominator is not None else max(total_failed, 0))
+        numerator = max(evaluated - int(unjustified_rows), 0)
+        pass_rate = float(numerator / evaluated) if evaluated else 1.0
         rows.append(
             {
                 "family": "clinical",
@@ -68,6 +72,17 @@ def validate_clinical_plausibility(
                 "failed_rule_family": failed_rule_family,
                 "failed_rows": int(rows_failed),
                 "example_rows": _examples_json(examples),
+                "evidence_class": "internal_clinical_rule_consistency",
+                "evidence_role": "software_validation",
+                "numerator": numerator,
+                "denominator": evaluated,
+                "metric_value": pass_rate,
+                "threshold": 1.0,
+                "interpretation": (
+                    "All evaluated clean rows must satisfy the rule; only violations explicitly "
+                    "allowed by the fraud policy may be reported as expected injected signals."
+                ),
+                "directly_targeted": False,
             }
         )
 
@@ -78,9 +93,6 @@ def validate_clinical_plausibility(
 
     patient_context = patients[["patient_id", "age", "sex"]].copy() if {"patient_id", "age", "sex"}.issubset(patients.columns) else pd.DataFrame()
     dx = normal_diagnoses.merge(patient_context, on="patient_id", how="left") if not patient_context.empty else normal_diagnoses.copy()
-    code = dx.get("icd10_code", dx.get("diagnosis_code", pd.Series("", index=dx.index))).astype(str).str.upper()
-    age = pd.to_numeric(dx.get("age", 0), errors="coerce").fillna(0)
-    sex = dx.get("sex", pd.Series("", index=dx.index)).astype(str)
     age_fail = _age_rule_failures(dx, rules["icd_age_sex_constraints"])
     if not strict_age:
         age_fail = age_fail.head(0)
@@ -88,6 +100,7 @@ def validate_clinical_plausibility(
         "age-diagnosis compatibility",
         age_fail.empty,
         len(age_fail),
+        denominator=len(dx),
         failed_rule_id=_joined_rule_ids(age_fail),
         failed_rule_family="age_diagnosis",
         examples=age_fail,
@@ -98,6 +111,7 @@ def validate_clinical_plausibility(
         "sex-diagnosis compatibility",
         sex_fail.empty,
         len(sex_fail),
+        denominator=len(dx),
         failed_rule_id=_joined_rule_ids(sex_fail),
         failed_rule_family="sex_diagnosis",
         examples=sex_fail,
@@ -106,9 +120,14 @@ def validate_clinical_plausibility(
 
     if not procedures.empty and "care_setting" in procedures.columns and "procedure_category" in procedures.columns:
         bad_outpatient = (procedures["care_setting"].astype(str) == "outpatient") & (procedures["procedure_category"].astype(str) == "inpatient_base")
-        add("inpatient-only procedure not outpatient", not bad_outpatient.any(), int(bad_outpatient.sum()))
+        add(
+            "inpatient-only procedure not outpatient",
+            not bad_outpatient.any(),
+            int(bad_outpatient.sum()),
+            denominator=len(procedures),
+        )
     else:
-        add("inpatient-only procedure not outpatient", True, 0)
+        add("inpatient-only procedure not outpatient", True, 0, denominator=0)
 
     primary = normal_diagnoses[normal_diagnoses["diagnosis_role"].astype(str).str.upper() == "PRIMARY"] if "diagnosis_role" in normal_diagnoses.columns else pd.DataFrame()
     if not normal_dpc.empty and "mdc_code" in normal_dpc.columns and not primary.empty:
@@ -127,13 +146,14 @@ def validate_clinical_plausibility(
             "DPC-MDC-diagnosis compatibility",
             not bad_dpc.any(),
             int(bad_dpc.sum()),
+            denominator=len(dpc_ctx),
             failed_rule_id="dpc_mdc_icd_compatibility",
             failed_rule_family="dpc_mdc_icd",
             examples=dpc_ctx.loc[bad_dpc],
             violation_id="dpc_mdc_icd_compatibility",
         )
     else:
-        add("DPC-MDC-diagnosis compatibility", True, 0)
+        add("DPC-MDC-diagnosis compatibility", True, 0, denominator=0)
 
     if not normal_procedures.empty and not primary.empty:
         proc_ctx = normal_procedures.merge(primary[["claim_id", "icd10_code"]], on="claim_id", how="left")
@@ -145,6 +165,7 @@ def validate_clinical_plausibility(
             "diagnosis-procedure compatibility",
             not bad_proc.any(),
             int(bad_proc.sum()),
+            denominator=len(proc_ctx),
             failed_rule_id="diagnosis_procedure_compatibility",
             failed_rule_family="diagnosis_procedure",
             examples=proc_ctx.loc[bad_proc],
@@ -159,14 +180,15 @@ def validate_clinical_plausibility(
                 "provider-specialty-procedure compatibility",
                 not bad_specialty.any(),
                 int(bad_specialty.sum()),
+                denominator=len(proc_ctx),
                 failed_rule_id="provider_specialty_procedure_rules",
                 failed_rule_family="provider_specialty_procedure",
                 examples=proc_ctx.loc[bad_specialty],
                 violation_id="provider_specialty_procedure_compatibility",
             )
     else:
-        add("diagnosis-procedure compatibility", True, 0)
-        add("provider-specialty-procedure compatibility", True, 0)
+        add("diagnosis-procedure compatibility", True, 0, denominator=0)
+        add("provider-specialty-procedure compatibility", True, 0, denominator=0)
 
     if not normal_drugs.empty and not primary.empty:
         drug_ctx = normal_drugs.merge(primary[["claim_id", "icd10_code"]], on="claim_id", how="left")
@@ -178,13 +200,14 @@ def validate_clinical_plausibility(
             "diagnosis-drug compatibility",
             not bad_drug.any(),
             int(bad_drug.sum()),
+            denominator=len(drug_ctx),
             failed_rule_id="diagnosis_drug_compatibility",
             failed_rule_family="diagnosis_drug",
             examples=drug_ctx.loc[bad_drug],
             violation_id="diagnosis_drug_compatibility",
         )
     else:
-        add("diagnosis-drug compatibility", True, 0)
+        add("diagnosis-drug compatibility", True, 0, denominator=0)
     return pd.DataFrame(rows)
 
 

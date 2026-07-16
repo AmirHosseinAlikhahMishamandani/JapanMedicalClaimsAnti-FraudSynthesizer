@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from collections import defaultdict
 from typing import Iterable, Optional
 
 import numpy as np
@@ -19,6 +20,12 @@ from japan_claims_anti_fraud.validation.clinical_plausibility import (
     diagnosis_procedure_compatible,
     load_clinical_rule_files,
     provider_specialty_procedure_compatible,
+)
+from japan_claims_anti_fraud.generators.simulation_assumptions import (
+    assumption_rows,
+    first_finite_attribute,
+    stable_unit_interval,
+    write_assumption_manifest,
 )
 
 _CATALOG_CACHE: dict[tuple[str, int], dict[str, dict[str, object]]] = {}
@@ -35,6 +42,13 @@ class ProcedureAssignmentConfig:
     dpc_supporting_procedure_probability: float = 0.18
     dpc_surgery_probability: float = 0.22
     inpatient_surgery_probability: float = 0.30
+    longitudinal_continuity_probability: float = 0.70
+    procedure_switch_probability: float = 0.12
+    escalation_probability: float = 0.18
+    elective_discontinuation_probability: float = 0.08
+    patient_heterogeneity_strength: float = 0.24
+    legitimate_high_utilization_min_prior_claims: int = 3
+    assumption_manifest_path: str | None = None
     max_actions: int | None = None
 
 
@@ -51,6 +65,10 @@ class ProcedureAssignmentGenerator:
         "points_per_unit", "total_points", "service_date", "care_setting", "is_addon",
         "is_surgery", "is_test", "is_consultation", "procedure_family", "procedure_intensity",
         "diagnosis_chapter", "provider_specialty", "compatibility_fallback_reason",
+        "episode_position", "prior_patient_claim_count", "prior_same_diagnosis_count",
+        "prior_same_procedure_family_count", "longitudinal_decision",
+        "clinical_context_score", "legitimate_hard_negative_flag",
+        "simulation_assumption_id",
     ]
 
     def __init__(
@@ -59,37 +77,55 @@ class ProcedureAssignmentGenerator:
         claim_diagnoses_csv: str | Path,
         medical_action_master_csv: str | Path,
         config: Optional[ProcedureAssignmentConfig] = None,
+        patients_csv: str | Path | None = None,
+        episodes_csv: str | Path | None = None,
     ) -> None:
         self.claims_csv = Path(claims_csv)
         self.claim_diagnoses_csv = Path(claim_diagnoses_csv)
         self.medical_action_master_csv = Path(medical_action_master_csv)
+        self.patients_csv = Path(patients_csv) if patients_csv is not None else None
+        self.episodes_csv = Path(episodes_csv) if episodes_csv is not None else None
         self.config = config or ProcedureAssignmentConfig()
         self.rng = np.random.default_rng(self.config.random_seed)
         self._assert_files_exist([self.claims_csv, self.claim_diagnoses_csv, self.medical_action_master_csv])
         self.claims = self._load_claims()
         self.primary_diagnoses = self._load_primary_diagnoses()
+        self.patient_context = self._load_patient_context()
+        self.episode_context = self._load_episode_context()
         self.catalog = self._build_catalog()
         self.clinical_rules = load_clinical_rule_files()
 
     def generate(self) -> tuple[pd.DataFrame, pd.DataFrame]:
-        ctx = self.claims.merge(self.primary_diagnoses, on="claim_id", how="left")
+        ctx = self._claim_context()
         if ctx[["diagnosis_code", "icd10_code", "is_chronic"]].isna().any().any():
             raise ValueError("Every claim must have a primary diagnosis before procedure assignment.")
 
         rows: list[tuple[object, ...]] = []
         seq = 1
-        for claim in ctx.itertuples(index=False):
-            for action_key, fallback_reason in self._action_keys_for_claim(claim):
+        history: dict[str, dict[str, object]] = defaultdict(self._empty_history)
+        ordered = ctx.sort_values(["patient_id", "claim_date", "claim_id"], kind="mergesort")
+        for claim in ordered.itertuples(index=False):
+            state = history[str(claim.patient_id)]
+            context = self._history_context(claim, state)
+            selected = self._action_keys_for_claim(claim, context)
+            for action_key, fallback_reason in selected:
                 action = self.catalog[action_key]
-                rows.append(self._procedure_tuple(seq, claim, action, fallback_reason))
+                decision = self._longitudinal_decision(action_key, action, state, context)
+                rows.append(self._procedure_tuple(seq, claim, action, fallback_reason, context, decision))
                 seq += 1
+            self._update_history(state, claim, selected)
 
         procedures = pd.DataFrame.from_records(rows, columns=self.CLAIM_PROCEDURE_COLUMNS)
         updated_claims = self._apply_claim_totals(self.claims, procedures)
         self._validate_outputs(updated_claims, procedures)
         return updated_claims, procedures
 
-    def generate_to_csv(self, updated_claims_csv: str | Path, claim_procedures_csv: str | Path) -> tuple[pd.DataFrame, pd.DataFrame]:
+    def generate_to_csv(
+        self,
+        updated_claims_csv: str | Path,
+        claim_procedures_csv: str | Path,
+        assumption_manifest_path: str | Path | None = None,
+    ) -> tuple[pd.DataFrame, pd.DataFrame]:
         updated_claims_csv = Path(updated_claims_csv)
         claim_procedures_csv = Path(claim_procedures_csv)
         updated_claims_csv.parent.mkdir(parents=True, exist_ok=True)
@@ -97,7 +133,61 @@ class ProcedureAssignmentGenerator:
         updated_claims, procedures = self.generate()
         updated_claims.to_csv(updated_claims_csv, index=False, encoding="utf-8-sig")
         procedures.to_csv(claim_procedures_csv, index=False, encoding="utf-8-sig")
+        manifest_path = assumption_manifest_path or self.config.assumption_manifest_path
+        if manifest_path is not None:
+            write_assumption_manifest(
+                manifest_path,
+                generator="procedure_assignment",
+                seed=self.config.random_seed,
+                assumptions=self.simulation_assumption_manifest(),
+            )
         return updated_claims, procedures
+
+    def simulation_assumption_manifest(self) -> list[dict[str, object]]:
+        """Return every treatment-path probability as an explicit assumption."""
+
+        definitions = [
+            ("PROC_CHRONIC_MANAGEMENT", "chronic_management_probability", "Controls optional chronic management rows."),
+            ("PROC_FOLLOWUP_TEST", "followup_test_probability", "Controls optional tests at follow-up."),
+            ("PROC_CONSULT_TEST", "consultation_test_probability", "Controls optional tests at initial consultation."),
+            ("PROC_DPC_SUPPORT", "dpc_supporting_procedure_probability", "Controls non-surgical DPC supporting actions."),
+            ("PROC_DPC_SURGERY", "dpc_surgery_probability", "Controls compatible DPC surgery assignment."),
+            ("PROC_INPATIENT_SURGERY", "inpatient_surgery_probability", "Controls compatible fee-for-service inpatient surgery."),
+            ("PROC_CONTINUITY", "longitudinal_continuity_probability", "Controls persistence of compatible prior care patterns."),
+            ("PROC_SWITCH", "procedure_switch_probability", "Controls bounded switching among compatible diagnostic actions."),
+            ("PROC_ESCALATION", "escalation_probability", "Controls context-driven escalation for higher-acuity episodes."),
+            ("PROC_DISCONTINUE", "elective_discontinuation_probability", "Controls discontinuation of optional repeated management actions."),
+            ("PROC_HETEROGENEITY", "patient_heterogeneity_strength", "Adds stable patient-level variation within diagnosis/provider strata."),
+        ]
+        rows = [
+            {"assumption_id": assumption_id, "parameter": parameter, "rationale": rationale}
+            for assumption_id, parameter, rationale in definitions
+        ]
+        rows.extend(
+            [
+                {
+                    "assumption_id": "PROC_HARD_NEGATIVE_THRESHOLD",
+                    "parameter": "legitimate_high_utilization_min_prior_claims",
+                    "rationale": "Flags compatible chronic or acute care after sustained prior utilization as a legitimate hard negative.",
+                },
+                {
+                    "assumption_id": "PROC_CONTEXT_SCORE",
+                    "value": "0.20*age + 0.25*comorbidity + 0.25*acute_setting + 0.15*episode_position + 0.15*prior_utilization",
+                    "rationale": "Traceable bounded context score used only to vary compatible simulated care.",
+                },
+                {
+                    "assumption_id": "PROC_TEST_SELECTION",
+                    "value": "ICD-prefix family mapping; stable within-context 0.55 blood-test split; alternative branch for switching",
+                    "rationale": "Deterministic compatible test-family selection heuristic, not an observed treatment rate.",
+                },
+                {
+                    "assumption_id": "PROC_HISTORY_ORDER",
+                    "value": "patient_id, claim_date, claim_id stable ascending order",
+                    "rationale": "Defines the longitudinal history available to each simulated claim.",
+                },
+            ]
+        )
+        return assumption_rows("procedure_assignment", self.config, rows)
 
     def _load_claims(self) -> pd.DataFrame:
         df = pd.read_csv(
@@ -128,6 +218,124 @@ class ProcedureAssignmentGenerator:
             raise ValueError("Every claim must have exactly one primary diagnosis.")
         primary["is_chronic"] = pd.to_numeric(primary["is_chronic"], errors="coerce").fillna(0).astype(int)
         return primary
+
+    def _load_patient_context(self) -> pd.DataFrame:
+        if self.patients_csv is None or not self.patients_csv.exists():
+            return pd.DataFrame(columns=["patient_id"])
+        patients = pd.read_csv(self.patients_csv, dtype={"patient_id": "string"})
+        keep = [
+            column
+            for column in ["patient_id", "age", "sex", "comorbidity_count", "comorbidity_score", "chronic_risk_score"]
+            if column in patients.columns
+        ]
+        if "patient_id" not in keep:
+            return pd.DataFrame(columns=["patient_id"])
+        return patients[keep].drop_duplicates("patient_id", keep="first")
+
+    def _load_episode_context(self) -> pd.DataFrame:
+        if self.episodes_csv is None or not self.episodes_csv.exists():
+            return pd.DataFrame(columns=["episode_id"])
+        episodes = pd.read_csv(self.episodes_csv, dtype={"episode_id": "string"})
+        keep = [
+            column
+            for column in ["episode_id", "episode_type", "selected_specialty", "duration_days", "expected_claim_count"]
+            if column in episodes.columns
+        ]
+        if "episode_id" not in keep:
+            return pd.DataFrame(columns=["episode_id"])
+        renamed = {
+            column: f"episode_{column}"
+            for column in keep
+            if column != "episode_id" and column in self.claims.columns
+        }
+        return episodes[keep].drop_duplicates("episode_id", keep="first").rename(columns=renamed)
+
+    def _claim_context(self) -> pd.DataFrame:
+        context = self.claims.merge(self.primary_diagnoses, on="claim_id", how="left")
+        if not self.patient_context.empty:
+            context = context.merge(self.patient_context, on="patient_id", how="left", suffixes=("", "_patient"))
+        if not self.episode_context.empty and "episode_id" in context.columns:
+            context = context.merge(self.episode_context, on="episode_id", how="left")
+        if "claim_sequence_in_episode" not in context.columns:
+            context["claim_sequence_in_episode"] = (
+                context.sort_values(["episode_id", "claim_date", "claim_id"], kind="mergesort")
+                .groupby("episode_id")
+                .cumcount()
+                .add(1)
+                .reindex(context.index)
+            )
+        return context
+
+    @staticmethod
+    def _empty_history() -> dict[str, object]:
+        return {
+            "claim_count": 0,
+            "diagnosis_counts": defaultdict(int),
+            "action_counts": defaultdict(int),
+            "family_counts": defaultdict(int),
+            "last_action_date": {},
+        }
+
+    def _history_context(self, claim: object, state: dict[str, object]) -> dict[str, object]:
+        diagnosis = self._normalize_icd10(claim.icd10_code)
+        age = first_finite_attribute(claim, ("age", "age_patient"))
+        comorbidity = first_finite_attribute(
+            claim,
+            (
+                "comorbidity_score",
+                "comorbidity_count",
+                "comorbidity_score_patient",
+                "comorbidity_count_patient",
+                "chronic_risk_score",
+                "chronic_risk_score_patient",
+            ),
+        )
+        if comorbidity > 1:
+            comorbidity = min(comorbidity / 6.0, 1.0)
+        position = max(
+            int(first_finite_attribute(claim, ("claim_sequence_in_episode",), default=1.0)),
+            1,
+        )
+        claim_type = str(claim.claim_type)
+        acuity = 1.0 if claim_type in {"emergency", "inpatient_fee_for_service", "dpc"} else 0.0
+        score = min(
+            1.0,
+            0.20 * min(age / 100.0, 1.0)
+            + 0.25 * min(max(comorbidity, 0.0), 1.0)
+            + 0.25 * acuity
+            + 0.15 * min((position - 1) / 3.0, 1.0)
+            + 0.15 * min(int(state["claim_count"]) / 6.0, 1.0),
+        )
+        patient_propensity = stable_unit_interval(
+            self.config.random_seed,
+            "procedure_patient_propensity",
+            getattr(claim, "patient_id", ""),
+        )
+        raw_sex = getattr(claim, "sex", getattr(claim, "sex_patient", ""))
+        sex = "" if pd.isna(raw_sex) else str(raw_sex)
+        return {
+            "diagnosis": diagnosis,
+            "sex": sex,
+            "episode_position": position,
+            "prior_patient_claim_count": int(state["claim_count"]),
+            "prior_same_diagnosis_count": int(state["diagnosis_counts"].get(diagnosis, 0)),
+            "prior_diagnostic_test_count": int(state["family_counts"].get("diagnostic_test", 0)),
+            "clinical_context_score": round(score, 4),
+            "patient_propensity": patient_propensity,
+        }
+
+    def _probability_event(self, claim: object, name: str, probability: float, context: dict[str, object]) -> bool:
+        heterogeneity = (float(context["patient_propensity"]) - 0.5) * self.config.patient_heterogeneity_strength
+        adjusted = min(max(float(probability) + heterogeneity, 0.0), 1.0)
+        draw = stable_unit_interval(
+            self.config.random_seed,
+            "procedure_decision",
+            getattr(claim, "claim_id", ""),
+            name,
+            context.get("sex", ""),
+            getattr(claim, "selected_specialty", ""),
+        )
+        return draw < adjusted
 
     def _build_catalog(self) -> dict[str, dict[str, object]]:
         cache_key = (
@@ -209,44 +417,96 @@ class ProcedureAssignmentGenerator:
         _CATALOG_CACHE[cache_key] = {key: value.copy() for key, value in catalog.items()}
         return catalog
 
-    def _action_keys_for_claim(self, claim: object) -> list[tuple[str, str]]:
+    def _action_keys_for_claim(
+        self,
+        claim: object,
+        context: dict[str, object] | None = None,
+    ) -> list[tuple[str, str]]:
+        context = context or {
+            "patient_propensity": 0.5,
+            "clinical_context_score": 0.0,
+            "episode_position": 1,
+            "prior_patient_claim_count": 0,
+            "prior_same_diagnosis_count": 0,
+        }
         claim_type = str(claim.claim_type)
         icd10 = self._normalize_icd10(claim.icd10_code)
         keys: list[str] = []
 
         if claim_type == "consultation":
             keys.append("initial_consultation")
-            if self.rng.random() < self.config.consultation_test_probability:
-                keys.append(self._test_key_for_icd(icd10))
+            if self._probability_event(claim, "consultation_test", self.config.consultation_test_probability, context):
+                keys.append(self._test_key_for_icd(icd10, claim))
         elif claim_type == "followup":
             keys.append("followup_consultation")
-            if int(claim.is_chronic) == 1 and self.rng.random() < self.config.chronic_management_probability:
+            chronic_probability = self.config.chronic_management_probability
+            if int(context["prior_same_diagnosis_count"]) > 0:
+                chronic_probability = max(chronic_probability, self.config.longitudinal_continuity_probability)
+            if (
+                int(claim.is_chronic) == 1
+                and self._probability_event(claim, "chronic_management", chronic_probability, context)
+                and not self._probability_event(
+                    claim,
+                    "elective_management_discontinuation",
+                    self.config.elective_discontinuation_probability,
+                    context,
+                )
+            ):
                 keys.append("chronic_management")
-            if self.rng.random() < self.config.followup_test_probability:
-                keys.append(self._test_key_for_icd(icd10))
+            followup_probability = self.config.followup_test_probability + 0.12 * float(context["clinical_context_score"])
+            test_key = None
+            if self._probability_event(claim, "followup_test", followup_probability, context):
+                test_key = self._test_key_for_icd(icd10, claim)
+            if (
+                int(context.get("prior_diagnostic_test_count", 0)) > 0
+                and self._probability_event(claim, "procedure_switch", self.config.procedure_switch_probability, context)
+            ):
+                # Switching chooses an alternative compatible path; it must not
+                # silently add a second test and turn switching into overuse.
+                test_key = self._test_key_for_icd(icd10, claim, prefer_alternative=True)
+            if test_key is not None:
+                keys.append(test_key)
         elif claim_type == "diagnostic":
-            keys.extend(["followup_consultation", self._test_key_for_icd(icd10)])
-            if self._starts_with_any(icd10, ("I", "G", "S", "T", "C")) and self.rng.random() < 0.35:
+            keys.extend(["followup_consultation", self._test_key_for_icd(icd10, claim)])
+            escalation_probability = 0.20 + 0.35 * float(context["clinical_context_score"])
+            if (
+                self._starts_with_any(icd10, ("I", "G", "S", "T", "C"))
+                and self._probability_event(claim, "diagnostic_escalation", escalation_probability, context)
+            ):
                 keys.append("mri")
         elif claim_type == "emergency":
-            keys.extend(["initial_consultation", "emergency_management", self._test_key_for_icd(icd10)])
+            keys.extend(["initial_consultation", "emergency_management", self._test_key_for_icd(icd10, claim)])
             if self._starts_with_any(icd10, ("S", "T", "M")):
                 keys.append("plain_xray")
         elif claim_type == "inpatient_fee_for_service":
             keys.append("inpatient_base")
-            keys.append(self._test_key_for_icd(icd10))
+            keys.append(self._test_key_for_icd(icd10, claim))
             surgery = self._surgery_key_for_icd(icd10)
-            if surgery and self.rng.random() < self.config.inpatient_surgery_probability:
+            surgery_probability = self.config.inpatient_surgery_probability + 0.20 * float(context["clinical_context_score"])
+            if surgery and self._probability_event(claim, "inpatient_surgery", surgery_probability, context):
                 keys.append(surgery)
         elif claim_type == "dpc":
             surgery = self._surgery_key_for_icd(icd10)
-            if surgery and self.rng.random() < self.config.dpc_surgery_probability:
+            if surgery and self._probability_event(
+                claim,
+                "dpc_surgery",
+                self.config.dpc_surgery_probability + 0.20 * float(context["clinical_context_score"]),
+                context,
+            ):
                 keys.append(surgery)
-            elif self.rng.random() < self.config.dpc_supporting_procedure_probability:
-                keys.append(self._test_key_for_icd(icd10))
+            elif self._probability_event(claim, "dpc_support", self.config.dpc_supporting_procedure_probability, context):
+                keys.append(self._test_key_for_icd(icd10, claim))
+
+        if (
+            float(context["clinical_context_score"]) >= 0.55
+            and claim_type not in {"dpc", "emergency"}
+            and self._probability_event(claim, "context_escalation", self.config.escalation_probability, context)
+        ):
+            keys.append(self._test_key_for_icd(icd10, claim, prefer_alternative=True))
 
         if not keys and claim_type != "dpc":
             keys.append("followup_consultation")
+        keys = list(dict.fromkeys(keys))
         return self._repair_action_keys_for_compatibility(claim, keys)
 
     def _repair_action_keys_for_compatibility(self, claim: object, keys: list[str]) -> list[tuple[str, str]]:
@@ -290,11 +550,23 @@ class ProcedureAssignmentGenerator:
             return False
         return True
 
-    def _test_key_for_icd(self, icd10: str) -> str:
+    def _test_key_for_icd(
+        self,
+        icd10: str,
+        claim: object | None = None,
+        *,
+        prefer_alternative: bool = False,
+    ) -> str:
         if self._starts_with_any(icd10, ("S", "T", "M", "I6", "G", "H")):
-            return "plain_xray"
+            return "mri" if prefer_alternative and "mri" in self.catalog else "plain_xray"
         if self._starts_with_any(icd10, ("J", "A", "B", "N1", "N3", "K", "C", "D", "E")):
-            return "blood_test" if self.rng.random() < 0.55 else "crp_test"
+            draw = stable_unit_interval(
+                self.config.random_seed,
+                "procedure_test_choice",
+                getattr(claim, "claim_id", icd10),
+                int(prefer_alternative),
+            )
+            return "blood_test" if (draw < 0.55) != prefer_alternative else "crp_test"
         return "biochemistry_test"
 
     def _surgery_key_for_icd(self, icd10: str) -> Optional[str]:
@@ -308,10 +580,35 @@ class ProcedureAssignmentGenerator:
             return "fracture_reduction"
         return None
 
-    def _procedure_tuple(self, seq: int, claim: object, action: dict[str, object], fallback_reason: str = "none") -> tuple[object, ...]:
+    def _procedure_tuple(
+        self,
+        seq: int,
+        claim: object,
+        action: dict[str, object],
+        fallback_reason: str = "none",
+        context: dict[str, object] | None = None,
+        longitudinal_decision: str = "initiated",
+    ) -> tuple[object, ...]:
+        context = context or {
+            "episode_position": 1,
+            "prior_patient_claim_count": 0,
+            "prior_same_diagnosis_count": 0,
+            "clinical_context_score": 0.0,
+            "prior_same_procedure_family_count": 0,
+        }
         quantity = 1
         points_per_unit = float(action["points"])
         total_points = round(quantity * points_per_unit, 2)
+        family = self._procedure_family(str(action["category"]))
+        prior_family_count = int(context.get("prior_same_procedure_family_count", 0))
+        legitimate_hard_negative = int(
+            int(context.get("prior_patient_claim_count", 0))
+            >= int(self.config.legitimate_high_utilization_min_prior_claims)
+            and (
+                int(getattr(claim, "is_chronic", 0)) == 1
+                or str(claim.claim_type) in {"emergency", "inpatient_fee_for_service", "dpc"}
+            )
+        )
         return (
             f"{self.config.procedure_id_prefix}{seq:012d}",
             str(claim.claim_id),
@@ -330,12 +627,54 @@ class ProcedureAssignmentGenerator:
             int(action["is_surgery"]),
             int(action["is_test"]),
             int(action["is_consultation"]),
-            self._procedure_family(str(action["category"])),
+            family,
             self._procedure_intensity(float(action["points"])),
             self._normalize_icd10(claim.icd10_code)[:1],
             str(claim.selected_specialty),
             str(fallback_reason),
+            int(context.get("episode_position", 1)),
+            int(context.get("prior_patient_claim_count", 0)),
+            int(context.get("prior_same_diagnosis_count", 0)),
+            prior_family_count,
+            str(longitudinal_decision),
+            float(context.get("clinical_context_score", 0.0)),
+            legitimate_hard_negative,
+            "PROC_LONGITUDINAL_CONTEXT_V12",
         )
+
+    def _longitudinal_decision(
+        self,
+        action_key: str,
+        action: dict[str, object],
+        state: dict[str, object],
+        context: dict[str, object],
+    ) -> str:
+        family = self._procedure_family(str(action["category"]))
+        context["prior_same_procedure_family_count"] = int(state["family_counts"].get(family, 0))
+        if int(state["action_counts"].get(action_key, 0)) > 0:
+            return "continued"
+        if int(state["family_counts"].get(family, 0)) > 0:
+            return "switched_within_family"
+        if float(context.get("clinical_context_score", 0.0)) >= 0.55 and str(action["category"]) in {"imaging", "surgery", "laboratory"}:
+            return "escalated"
+        return "initiated"
+
+    def _update_history(
+        self,
+        state: dict[str, object],
+        claim: object,
+        selected: list[tuple[str, str]],
+    ) -> None:
+        diagnosis = self._normalize_icd10(claim.icd10_code)
+        state["claim_count"] = int(state["claim_count"]) + 1
+        state["diagnosis_counts"][diagnosis] += 1
+        for action_key, _ in selected:
+            if action_key not in self.catalog:
+                continue
+            state["action_counts"][action_key] += 1
+            family = self._procedure_family(str(self.catalog[action_key]["category"]))
+            state["family_counts"][family] += 1
+            state["last_action_date"][action_key] = pd.Timestamp(claim.claim_date)
 
     def _apply_claim_totals(self, claims: pd.DataFrame, procedures: pd.DataFrame) -> pd.DataFrame:
         updated = claims.copy()

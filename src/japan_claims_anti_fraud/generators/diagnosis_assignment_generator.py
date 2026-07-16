@@ -12,6 +12,7 @@ procedure/drug/DPC assignment. It keeps fraud injection separate.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -547,11 +548,19 @@ class DiagnosisAssignmentGenerator:
     @classmethod
     def _starts_with_any(cls, code: object, prefixes: Iterable[str]) -> bool:
         normalized = cls._normalize_icd10(code)
-        return any(normalized.startswith(cls._normalize_icd10(prefix)) for prefix in prefixes)
+        normalized_prefixes = cls._normalized_prefixes(tuple(str(prefix) for prefix in prefixes))
+        return normalized.startswith(normalized_prefixes)
+
+    @staticmethod
+    @lru_cache(maxsize=256)
+    def _normalized_prefixes(prefixes: tuple[str, ...]) -> tuple[str, ...]:
+        """Normalize repeated clinical prefix sets once, preserving semantics."""
+
+        return tuple(str(prefix).strip().upper().replace(".", "") for prefix in prefixes)
 
     def _is_dpc_mapped_code(self, code: object) -> bool:
         normalized = self._normalize_icd10(code)
-        return normalized in self.dpc_icd_codes or any(normalized.startswith(prefix) for prefix in self.dpc_icd_prefixes)
+        return normalized in self.dpc_icd_codes or normalized.startswith(self.dpc_icd_prefixes)
 
     @staticmethod
     def _contains_any_token(text: object, tokens: Iterable[str]) -> bool:

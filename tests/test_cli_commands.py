@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import pandas as pd
+
 from japan_claims_anti_fraud.cli import main
 from japan_claims_anti_fraud.config import FraudConfig, GenerationConfig, MLConfig
 
@@ -68,3 +70,8 @@ def test_cli_generate_accepts_fraud_config(tmp_path):
     )
     assert (run_dir / "fraud_injected" / "fraud_labels.csv").exists()
     assert FraudConfig.from_yaml(run_dir / "fraud_config.yaml").enabled is True
+    assert main(["validate", "--run-dir", str(run_dir)]) == 0
+    report = pd.read_csv(run_dir / "validation_report_v2.csv")
+    valid_claim_check = report[report.get("check", "").astype(str).eq("every label has valid claim")]
+    assert not valid_claim_check.empty
+    assert valid_claim_check["status"].eq("PASS").all()
