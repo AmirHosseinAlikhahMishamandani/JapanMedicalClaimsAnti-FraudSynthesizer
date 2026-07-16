@@ -7,8 +7,10 @@ excessive_testing:
   allowed_violations:
     - provider_specialty_procedure_compatibility
 drug_overprescribing:
-  allowed_violations:
-    - diagnosis_drug_compatibility
+  allowed_violations: []
+  subtype_allowed_violations:
+    diagnosis_incompatible_prescribing:
+      - diagnosis_drug_compatibility
 dpc_severity_upcoding:
   allowed_violations:
     - dpc_mdc_icd_compatibility

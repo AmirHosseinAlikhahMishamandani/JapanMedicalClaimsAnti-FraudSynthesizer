@@ -18,6 +18,7 @@ import pandas as pd
 
 from japan_claims_anti_fraud.generators.claim_generator import ClaimGenerator
 from japan_claims_anti_fraud.validation.clinical_plausibility import (
+    diagnosis_drug_compatible,
     diagnosis_procedure_compatible,
     dpc_mdc_icd_compatible,
     load_clinical_rule_files,
@@ -807,7 +808,7 @@ class FraudInjectionEngine:
         # A near duplicate must be derived from an otherwise clean source
         # claim. Copying a source changed by an earlier mechanism compounds
         # mutations in the inserted claim even though it receives one label.
-        eligible = self._filter_mutable_claims(eligible)
+        eligible = self._filter_pristine_copy_sources(eligible)
         sample = self._sample(eligible, len(eligible))
         if sample.empty:
             return
@@ -1211,7 +1212,12 @@ class FraudInjectionEngine:
                 self._copy_child_rows(tables, "claim_procedures", str(row.claim_id), new_claim_id, "claim_procedure_id", "CPR", claim_date=refill_date)
                 self._copy_child_rows(tables, "claim_dpc", str(row.claim_id), new_claim_id, "claim_dpc_id", "DPC", claim_date=refill_date)
             elif subtype == "duplicate_therapeutic_class":
-                replacement = self._select_same_therapeutic_drug(drug_master, row, higher_cost=False)
+                replacement = self._select_same_therapeutic_drug(
+                    drug_master,
+                    row,
+                    higher_cost=False,
+                    icd10=str(claim_icd.get(str(row.claim_id), "")),
+                )
                 new_row = pd.Series(row._asdict())
                 new_row["claim_drug_id"] = self._next_child_ids(tables["claim_drugs"], "claim_drug_id", "CDR", 1)[0]
                 if replacement is not None:
@@ -1260,7 +1266,12 @@ class FraudInjectionEngine:
                 new_total = float(new_row["total_points"])
                 evidence = {"therapeutic_class": str(row.therapeutic_class), "second_drug_code": str(new_row["drug_code"])}
             elif subtype == "high_cost_substitution":
-                replacement = self._select_same_therapeutic_drug(drug_master, row, higher_cost=True)
+                replacement = self._select_same_therapeutic_drug(
+                    drug_master,
+                    row,
+                    higher_cost=True,
+                    icd10=str(claim_icd.get(str(row.claim_id), "")),
+                )
                 if replacement is None:
                     continue
                 new_quantity = int(row.quantity)
@@ -1322,7 +1333,14 @@ class FraudInjectionEngine:
         if new_rows:
             tables["claim_drugs"] = pd.concat([tables["claim_drugs"], pd.DataFrame(new_rows)], ignore_index=True)
 
-    def _select_same_therapeutic_drug(self, master: pd.DataFrame, row: object, *, higher_cost: bool) -> pd.Series | None:
+    def _select_same_therapeutic_drug(
+        self,
+        master: pd.DataFrame,
+        row: object,
+        *,
+        higher_cost: bool,
+        icd10: str = "",
+    ) -> pd.Series | None:
         if master.empty:
             return None
         therapeutic_class = str(getattr(row, "therapeutic_class", ""))
@@ -1335,6 +1353,19 @@ class FraudInjectionEngine:
         same_route = pool[pool["route"].astype(str) == route]
         if not same_route.empty:
             pool = same_route
+        if self._clinical_compatibility_enforced():
+            if not str(icd10).strip():
+                return None
+            rules = load_clinical_rule_files().get("diagnosis_drug_compatibility")
+            pool = pool[
+                pool["drug_class"].map(
+                    lambda drug_class: diagnosis_drug_compatible(
+                        str(icd10),
+                        str(drug_class),
+                        rules,
+                    )
+                )
+            ]
         if higher_cost:
             pool = pool[pd.to_numeric(pool["points_per_unit"], errors="coerce") > old_points]
         multiplier_bound = self._difficulty_value("drug_overprescribing_max_amount_multiplier")
@@ -1351,6 +1382,8 @@ class FraudInjectionEngine:
         if master.empty:
             return None
         code = str(icd10).upper().replace(".", "")
+        if not code:
+            return None
         incompatible_classes = {
             "I10": ["antidiabetic", "urology", "psychiatric"],
             "E11": ["antihypertensive", "urology", "respiratory"],
@@ -1363,6 +1396,16 @@ class FraudInjectionEngine:
         if not wanted:
             wanted = ["urology", "psychiatric"] if str(getattr(row, "drug_class", "")) not in {"urology", "psychiatric"} else ["respiratory"]
         pool = master[master["drug_class"].astype(str).isin(wanted)].copy()
+        rules = load_clinical_rule_files().get("diagnosis_drug_compatibility")
+        pool = pool[
+            ~pool["drug_class"].map(
+                lambda drug_class: diagnosis_drug_compatible(
+                    code,
+                    str(drug_class),
+                    rules,
+                )
+            )
+        ]
         old_points = float(getattr(row, "points_per_unit", 0.0) or 0.0)
         # This subtype is part of drug *overprescribing*, so an incompatible
         # substitution must also increase the independently reconstructed
@@ -1740,11 +1783,18 @@ class FraudInjectionEngine:
     ) -> None:
         if self._planned_count("provider_collusion") <= 0:
             return
-        claims = tables["claims"]
+        all_claims = tables["claims"]
         billable_claim_ids = self._billable_claim_ids(tables)
         if not billable_claim_ids:
             return
-        claims = claims[claims["claim_id"].astype(str).isin(billable_claim_ids)].copy()
+        claims = all_claims[
+            all_claims["claim_id"].astype(str).isin(billable_claim_ids)
+        ].copy()
+        # Collusion clones all current child rows.  Its source therefore must
+        # be an immutable clean claim that has not already been changed by an
+        # earlier mechanism; otherwise the new collusion-only label silently
+        # inherits an unlabelled compound mutation.
+        claims = self._filter_pristine_copy_sources(claims)
         providers = tables["providers"]
         if claims.empty or len(providers) < 3:
             return
@@ -1830,6 +1880,17 @@ class FraudInjectionEngine:
                     "collusion_copied_diagnosis_age_incompatible",
                 )
                 continue
+            if not self._prepared_children_clinically_compatible(prepared_children):
+                self._record_candidate_skip(
+                    "provider_collusion",
+                    claim.claim_id,
+                    claim.patient_id,
+                    target_provider,
+                    "claims",
+                    claim.claim_id,
+                    "collusion_copied_children_clinically_incompatible",
+                )
+                continue
             if not self._prepared_inserted_claim_is_auditable(new_claim, prepared_children):
                 self._record_candidate_skip(
                     "provider_collusion",
@@ -1868,7 +1929,10 @@ class FraudInjectionEngine:
                 repeated_claim_window_days=window_days,
             )
         if new_claims:
-            tables["claims"] = pd.concat([claims, pd.DataFrame(new_claims)], ignore_index=True)
+            tables["claims"] = pd.concat(
+                [all_claims, pd.DataFrame(new_claims)],
+                ignore_index=True,
+            )
         for table_name, frames in staged_children.items():
             if frames:
                 tables[table_name] = pd.concat([tables[table_name], *frames], ignore_index=True)
@@ -2579,6 +2643,74 @@ class FraudInjectionEngine:
             return dpc_points > 0
         return procedure_points + drug_points > 0
 
+    def _prepared_children_clinically_compatible(
+        self,
+        prepared: dict[str, pd.DataFrame],
+    ) -> bool:
+        """Fail closed when a copied claim bundle adds an unintended signal."""
+
+        if not self._clinical_compatibility_enforced():
+            return True
+        diagnoses = prepared.get("claim_diagnoses", pd.DataFrame())
+        if diagnoses.empty or not {"diagnosis_role", "icd10_code"}.issubset(diagnoses.columns):
+            return False
+        primary = diagnoses[
+            diagnoses["diagnosis_role"].astype(str).str.upper().eq("PRIMARY")
+        ]
+        if len(primary) != 1:
+            return False
+        icd10 = str(primary.iloc[0]["icd10_code"])
+        rules = load_clinical_rule_files()
+
+        procedures = prepared.get("claim_procedures", pd.DataFrame())
+        if not procedures.empty:
+            if "procedure_category" not in procedures.columns:
+                return False
+            procedure_ok = procedures.apply(
+                lambda row: diagnosis_procedure_compatible(
+                    icd10,
+                    str(row.get("procedure_category", "")),
+                    rules.get("diagnosis_procedure_compatibility"),
+                )
+                and provider_specialty_procedure_compatible(
+                    str(row.get("provider_specialty", "")),
+                    str(row.get("procedure_category", "")),
+                    rules.get("provider_specialty_procedure_rules"),
+                ),
+                axis=1,
+            )
+            if not bool(procedure_ok.all()):
+                return False
+
+        drugs = prepared.get("claim_drugs", pd.DataFrame())
+        if not drugs.empty:
+            if "drug_class" not in drugs.columns:
+                return False
+            drug_ok = drugs["drug_class"].map(
+                lambda drug_class: diagnosis_drug_compatible(
+                    icd10,
+                    str(drug_class),
+                    rules.get("diagnosis_drug_compatibility"),
+                )
+            )
+            if not bool(drug_ok.all()):
+                return False
+
+        dpc = prepared.get("claim_dpc", pd.DataFrame())
+        if not dpc.empty:
+            if "mdc_code" not in dpc.columns:
+                return False
+            dpc_ok = dpc["mdc_code"].map(
+                lambda mdc_code: dpc_mdc_icd_compatible(
+                    str(mdc_code),
+                    icd10,
+                    rules.get("dpc_mdc_icd_compatibility"),
+                )
+            )
+            if not bool(dpc_ok.all()):
+                return False
+        return True
+
     def _diagnoses_age_compatible(
         self,
         claim: dict[str, object] | pd.Series,
@@ -3073,6 +3205,27 @@ class FraudInjectionEngine:
         if df.empty or "claim_id" not in df.columns or self.config.allow_multi_fraud_claims:
             return df
         return df[df["claim_id"].map(self._claim_can_receive_label)].copy()
+
+    def _filter_pristine_copy_sources(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Return clean claims whose child rows have not been mutated.
+
+        Copy-based mechanisms create a new label for the inserted claim, so a
+        source changed by an earlier mechanism cannot be used even when
+        multi-fraud labels are otherwise enabled.  Falling back when
+        ``_clean_claim_ids`` is absent keeps focused unit helpers usable while
+        production runs enforce both clean provenance and zero prior changes.
+        """
+
+        if df.empty or "claim_id" not in df.columns:
+            return df
+        claim_ids = df["claim_id"].astype(str)
+        mutation_counts = getattr(self, "_claim_mutation_counts", {})
+        mask = claim_ids.map(lambda claim_id: int(mutation_counts.get(claim_id, 0)) == 0)
+        clean_claim_ids = getattr(self, "_clean_claim_ids", None)
+        if clean_claim_ids is not None:
+            clean_ids = {str(claim_id) for claim_id in clean_claim_ids}
+            mask &= claim_ids.isin(clean_ids)
+        return df.loc[mask].copy()
 
     def _annotate_last_audit(self, **values: object) -> None:
         audit_rows = getattr(self, "_audit_rows", [])

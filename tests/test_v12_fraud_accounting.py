@@ -515,6 +515,76 @@ def test_incompatible_drug_overprescribing_cannot_reduce_claim_total():
     assert engine._select_incompatible_drug(no_increase, "I10", row) is None
 
 
+def test_same_therapeutic_substitution_preserves_diagnosis_compatibility():
+    engine = object.__new__(FraudInjectionEngine)
+    engine.config = FraudInjectionConfig(fraud_difficulty_scenario="corrected_primary")
+    master = pd.DataFrame(
+        [
+            {
+                "drug_code": "INCOMPATIBLE_HIGH",
+                "drug_class": "antidiabetic",
+                "therapeutic_class": "cardiometabolic",
+                "route": "oral",
+                "points_per_unit": 20.0,
+            },
+            {
+                "drug_code": "COMPATIBLE_HIGH",
+                "drug_class": "antihypertensive",
+                "therapeutic_class": "cardiometabolic",
+                "route": "oral",
+                "points_per_unit": 15.0,
+            },
+        ]
+    )
+    row = SimpleNamespace(
+        drug_code="ORIGINAL",
+        therapeutic_class="cardiometabolic",
+        route="oral",
+        points_per_unit=10.0,
+    )
+
+    selected = engine._select_same_therapeutic_drug(
+        master,
+        row,
+        higher_cost=True,
+        icd10="I10",
+    )
+
+    assert selected is not None
+    assert selected["drug_code"] == "COMPATIBLE_HIGH"
+    assert selected["drug_class"] == "antihypertensive"
+
+
+def test_pristine_copy_source_filter_is_independent_of_multi_fraud_mode():
+    engine = object.__new__(FraudInjectionEngine)
+    engine.config = FraudInjectionConfig(allow_multi_fraud_claims=True)
+    engine._clean_claim_ids = {"CL1", "CL2"}
+    engine._claim_mutation_counts = {"CL1": 1}
+    candidates = pd.DataFrame({"claim_id": ["CL1", "CL2", "CL3"]})
+
+    filtered = engine._filter_pristine_copy_sources(candidates)
+
+    assert filtered["claim_id"].tolist() == ["CL2"]
+
+
+def test_copied_child_bundle_rejects_unintended_clinical_signal():
+    engine = object.__new__(FraudInjectionEngine)
+    engine.config = FraudInjectionConfig(fraud_difficulty_scenario="corrected_primary")
+    prepared = {
+        "claim_diagnoses": pd.DataFrame(
+            [{"diagnosis_role": "PRIMARY", "icd10_code": "I10"}]
+        ),
+        "claim_procedures": pd.DataFrame(),
+        "claim_drugs": pd.DataFrame([{"drug_class": "antidiabetic"}]),
+        "claim_dpc": pd.DataFrame(),
+    }
+
+    assert not engine._prepared_children_clinically_compatible(prepared)
+
+    prepared["claim_drugs"].loc[0, "drug_class"] = "antihypertensive"
+    assert engine._prepared_children_clinically_compatible(prepared)
+
+
 def test_near_duplicate_never_copies_a_previously_mutated_source(tmp_path, monkeypatch):
     _write_minimal_clean_run(tmp_path)
 
@@ -557,6 +627,58 @@ def test_near_duplicate_never_copies_a_previously_mutated_source(tmp_path, monke
         near["observed_claim_total_multiplier"]
         <= near["configured_amount_multiplier_upper_bound"]
     ).all()
+
+
+def test_provider_collusion_never_copies_a_previously_mutated_source(
+    tmp_path,
+    monkeypatch,
+):
+    _write_minimal_clean_run(tmp_path)
+    providers = pd.DataFrame(
+        [
+            {"provider_id": "H1", "prefecture": "Tokyo", "provider_risk_score": 0.5},
+            {"provider_id": "H2", "prefecture": "Tokyo", "provider_risk_score": 0.4},
+            {"provider_id": "H3", "prefecture": "Tokyo", "provider_risk_score": 0.3},
+        ]
+    )
+    providers.to_csv(tmp_path / "providers.csv", index=False)
+    pd.DataFrame(
+        [
+            {"provider_id": provider_id, "specialty": "internal_medicine"}
+            for provider_id in providers["provider_id"]
+        ]
+    ).to_csv(tmp_path / "provider_specialties.csv", index=False)
+
+    def sample_in_source_order(self, frame, n):
+        return frame.head(min(int(n), len(frame))).copy()
+
+    monkeypatch.setattr(FraudInjectionEngine, "_sample", sample_in_source_order)
+    FraudInjectionEngine(
+        tmp_path,
+        config=_only_mechanism(
+            duplicate_billing_count=1,
+            provider_collusion_count=1,
+            fraud_difficulty_scenario="corrected_primary",
+        ),
+    ).generate()
+
+    labels = pd.read_csv(tmp_path / "fraud_labels.csv")
+    prior_claims = set(
+        labels.loc[
+            labels["fraud_mechanism"].astype(str).eq("duplicate_billing"),
+            "claim_id",
+        ].astype(str)
+    )
+    collusion_sources = set(
+        labels.loc[
+            labels["fraud_mechanism"].astype(str).eq("provider_collusion"),
+            "source_claim_id",
+        ].astype(str)
+    )
+
+    assert len(prior_claims) == 1
+    assert len(collusion_sources) == 1
+    assert prior_claims.isdisjoint(collusion_sources)
 
 
 def test_near_duplicate_skips_copied_diagnosis_crossing_age_boundary(

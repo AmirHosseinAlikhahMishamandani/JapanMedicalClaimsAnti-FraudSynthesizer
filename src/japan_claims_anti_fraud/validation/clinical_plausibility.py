@@ -307,6 +307,12 @@ def load_fraud_expected_violation_policy(
     for fraud_type, config in payload.items():
         values = config.get("allowed_violations", []) if isinstance(config, dict) else []
         policy[str(fraud_type)] = {str(value) for value in values or []}
+        subtype_values = config.get("subtype_allowed_violations", {}) if isinstance(config, dict) else {}
+        if isinstance(subtype_values, dict):
+            for fraud_subtype, allowed in subtype_values.items():
+                policy[f"{fraud_type}:{fraud_subtype}"] = {
+                    str(value) for value in allowed or []
+                }
     return policy
 
 
@@ -333,9 +339,16 @@ def _fraud_claim_allowed_violations(
     if fraud_labels is None or fraud_labels.empty or not {"claim_id", "fraud_type"}.issubset(fraud_labels.columns):
         return {}
     claim_policy: dict[str, set[str]] = {}
-    for row in fraud_labels[["claim_id", "fraud_type"]].itertuples(index=False):
+    columns = ["claim_id", "fraud_type"]
+    if "fraud_subtype" in fraud_labels.columns:
+        columns.append("fraud_subtype")
+    for row in fraud_labels[columns].itertuples(index=False):
         claim_id = str(row.claim_id)
-        claim_policy.setdefault(claim_id, set()).update(policy.get(str(row.fraud_type), set()))
+        allowed = set(policy.get(str(row.fraud_type), set()))
+        fraud_subtype = str(getattr(row, "fraud_subtype", ""))
+        if fraud_subtype:
+            allowed.update(policy.get(f"{row.fraud_type}:{fraud_subtype}", set()))
+        claim_policy.setdefault(claim_id, set()).update(allowed)
     return claim_policy
 
 
