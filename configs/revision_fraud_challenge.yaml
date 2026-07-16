@@ -10,9 +10,9 @@ require_clinical_compatibility: true
 upcoding_max_amount_multiplier: 1.5
 drug_overprescribing_max_amount_multiplier: 1.75
 near_duplicate_max_amount_multiplier: 1.25
-near_duplicate_quantity_perturbation_probability: 0.75
-overuse_peer_rate_multiplier: 1.5
-overuse_max_tests_per_claim: 2
+near_duplicate_quantity_perturbation_probability: 0.10
+overuse_peer_rate_multiplier: 1.10
+overuse_max_tests_per_claim: 1
 fraud_type_weights:
   duplicate_billing: 0.5
   duplicate_near_claim: 3.0

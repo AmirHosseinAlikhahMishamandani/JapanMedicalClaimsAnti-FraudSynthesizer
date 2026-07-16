@@ -511,3 +511,110 @@ def test_incompatible_drug_overprescribing_cannot_reduce_claim_total():
 
     no_increase = master[master["points_per_unit"] <= row.points_per_unit]
     assert engine._select_incompatible_drug(no_increase, "I10", row) is None
+
+
+def test_near_duplicate_never_copies_a_previously_mutated_source(tmp_path, monkeypatch):
+    _write_minimal_clean_run(tmp_path)
+
+    def sample_in_source_order(self, frame, n):
+        return frame.head(min(int(n), len(frame))).copy()
+
+    monkeypatch.setattr(FraudInjectionEngine, "_sample", sample_in_source_order)
+    FraudInjectionEngine(
+        tmp_path,
+        config=_only_mechanism(
+            duplicate_billing_count=1,
+            duplicate_near_claim_count=1,
+            fraud_difficulty_scenario="corrected_primary",
+        ),
+    ).generate()
+
+    labels = pd.read_csv(tmp_path / "fraud_labels.csv")
+    duplicate_claims = set(
+        labels.loc[
+            labels["fraud_mechanism"].astype(str).eq("duplicate_billing"),
+            "claim_id",
+        ].astype(str)
+    )
+    near_sources = set(
+        labels.loc[
+            labels["fraud_mechanism"].astype(str).eq("duplicate_near_claim"),
+            "source_claim_id",
+        ].astype(str)
+    )
+    assert len(duplicate_claims) == 1
+    assert len(near_sources) == 1
+    assert duplicate_claims.isdisjoint(near_sources)
+
+    counterfactual = pd.read_csv(tmp_path / "fraud_counterfactual_delta_audit.csv")
+    near = counterfactual[
+        counterfactual["fraud_mechanism"].astype(str).eq("duplicate_near_claim")
+    ]
+    assert near["difficulty_bound_status"].eq("PASS").all()
+    assert (
+        near["observed_claim_total_multiplier"]
+        <= near["configured_amount_multiplier_upper_bound"]
+    ).all()
+
+
+def test_duplicate_therapeutic_class_enforces_full_claim_bound(tmp_path, monkeypatch):
+    _write_minimal_clean_run(tmp_path)
+    claims = pd.read_csv(tmp_path / "claims.csv")
+    claims["drug_points"] = 100.0
+    claims["total_points"] = 130.0
+    claims["total_cost_yen"] = 1300
+    claims["total_yen"] = 1300
+    claims.to_csv(tmp_path / "claims.csv", index=False)
+
+    drugs = pd.DataFrame(
+        [
+            {
+                "claim_drug_id": f"CDR{index:012d}",
+                "claim_id": f"CL{index:010d}",
+                "patient_id": f"P{index}",
+                "provider_id": "H1",
+                "drug_code": f"DRUG{index}",
+                "drug_name_ja": "試験薬",
+                "drug_name_en": "Test drug",
+                "drug_class": "analgesic",
+                "therapeutic_class": "pain",
+                "route": "oral",
+                "days_supply": 30,
+                "quantity": 2,
+                "points_per_unit": 50.0,
+                "total_points": 100.0,
+                "prescription_date": f"2026-01-{index:02d}",
+            }
+            for index in range(1, 5)
+        ]
+    )
+    drugs.to_csv(tmp_path / "claim_drugs.csv", index=False)
+
+    def sample_in_source_order(self, frame, n):
+        return frame.head(min(int(n), len(frame))).copy()
+
+    monkeypatch.setattr(FraudInjectionEngine, "_sample", sample_in_source_order)
+    monkeypatch.setattr(FraudInjectionEngine, "_drug_master", lambda self: pd.DataFrame())
+    FraudInjectionEngine(
+        tmp_path,
+        config=_only_mechanism(
+            drug_overprescribing_count=3,
+            fraud_difficulty_scenario="harder_challenge",
+        ),
+    ).generate()
+
+    counterfactual = pd.read_csv(tmp_path / "fraud_counterfactual_delta_audit.csv")
+    bounded = counterfactual[
+        counterfactual["configured_amount_multiplier_upper_bound"].notna()
+    ]
+    assert bounded["difficulty_bound_status"].eq("PASS").all()
+    assert (
+        bounded["injected_total_points"]
+        <= bounded["source_clean_total_points"]
+        * bounded["configured_amount_multiplier_upper_bound"]
+    ).all()
+
+    candidate_audit = pd.read_csv(tmp_path / "fraud_candidate_audit.csv")
+    assert candidate_audit["skip_reason"].astype(str).eq(
+        "duplicate_therapeutic_class_exceeds_amount_multiplier_bound"
+    ).any()

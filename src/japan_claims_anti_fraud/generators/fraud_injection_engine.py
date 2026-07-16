@@ -257,6 +257,7 @@ class FraudInjectionEngine:
 
         tables = self._load_tables()
         self._clean_claim_ids = set(tables["claims"]["claim_id"].astype(str))
+        self._clean_claim_totals = self._relational_claim_totals(tables)
         self._write_tables(tables, self.clean_dir)
         fraud_tables = {name: df.copy() for name, df in tables.items()}
         injection_plan = self._build_injection_plan(fraud_tables)
@@ -799,9 +800,16 @@ class FraudInjectionEngine:
             | claims["claim_id"].astype(str).isin(tables["claim_drugs"]["claim_id"].astype(str))
             | claims["claim_id"].astype(str).isin(dpc["claim_id"].astype(str))
         ].copy()
+        # A near duplicate must be derived from an otherwise clean source
+        # claim. Copying a source changed by an earlier mechanism compounds
+        # mutations in the inserted claim even though it receives one label.
+        eligible = self._filter_mutable_claims(eligible)
         sample = self._sample(eligible, len(eligible))
         if sample.empty:
             return
+        source_claim_totals = getattr(self, "_clean_claim_totals", None)
+        if source_claim_totals is None:
+            source_claim_totals = self._relational_claim_totals(tables)
         new_claims: list[dict[str, object]] = []
         staged_children: dict[str, list[pd.DataFrame]] = {
             "claim_diagnoses": [],
@@ -814,6 +822,12 @@ class FraudInjectionEngine:
             new_claim = claim._asdict()
             new_claim_id = self._next_claim_id(tables, new_claims)
             old_claim_id = str(claim.claim_id)
+            source_claim_total = float(
+                source_claim_totals.get(
+                    old_claim_id,
+                    float(getattr(claim, "total_points", 0.0) or 0.0),
+                )
+            )
             new_claim["claim_id"] = new_claim_id
             date = pd.Timestamp(claim.claim_date)
             day_shift = int(self.rng.integers(1, max(self.config.duplicate_day_window, 1) + 1))
@@ -832,11 +846,39 @@ class FraudInjectionEngine:
                 new_claim_id,
                 str(new_claim["claim_date"]),
                 staged_children,
-                source_claim_total=float(getattr(claim, "total_points", 0.0) or 0.0),
+                source_claim_total=source_claim_total,
             )
             valid, amount, reason = self._validate_prepared_inserted_claim(new_claim, prepared)
             if not valid:
                 self._record_candidate_skip("duplicate_near_claim", old_claim_id, claim.patient_id, claim.provider_id, "claims", old_claim_id, reason)
+                continue
+            multiplier_bound = self._difficulty_value("near_duplicate_max_amount_multiplier")
+            if multiplier_bound is not None and (
+                not np.isfinite(source_claim_total) or source_claim_total <= 0
+            ):
+                self._record_candidate_skip(
+                    "duplicate_near_claim",
+                    old_claim_id,
+                    claim.patient_id,
+                    claim.provider_id,
+                    "claims",
+                    old_claim_id,
+                    "missing_positive_source_claim_total_for_difficulty_bound",
+                )
+                continue
+            if (
+                multiplier_bound is not None
+                and amount > source_claim_total * float(multiplier_bound) + 1e-9
+            ):
+                self._record_candidate_skip(
+                    "duplicate_near_claim",
+                    old_claim_id,
+                    claim.patient_id,
+                    claim.provider_id,
+                    "claims",
+                    old_claim_id,
+                    "prepared_claim_total_exceeds_amount_multiplier_bound",
+                )
                 continue
             new_claim["total_points"] = round(amount, 2)
             new_claim["total_cost_yen"] = int(round(amount * self.config.cost_yen_per_point))
@@ -1086,6 +1128,9 @@ class FraudInjectionEngine:
         sample = self._sample_unique_claims(drugs, len(drugs))
         if sample.empty:
             return
+        source_claim_totals = getattr(self, "_clean_claim_totals", None)
+        if source_claim_totals is None:
+            source_claim_totals = self._relational_claim_totals(tables)
         claims = tables["claims"]
         drug_master = self._drug_master()
         primary = tables["claim_diagnoses"]
@@ -1142,7 +1187,47 @@ class FraudInjectionEngine:
                 new_row = pd.Series(row._asdict())
                 new_row["claim_drug_id"] = self._next_child_ids(tables["claim_drugs"], "claim_drug_id", "CDR", 1)[0]
                 if replacement is not None:
-                    self._apply_drug_replacement_to_series(new_row, replacement)
+                    replacement_row = new_row.copy()
+                    self._apply_drug_replacement_to_series(replacement_row, replacement)
+                    source_claim_total = float(
+                        source_claim_totals.get(str(row.claim_id), 0.0)
+                    )
+                    multiplier_bound = self._difficulty_value(
+                        "drug_overprescribing_max_amount_multiplier"
+                    )
+                    replacement_total = float(replacement_row["total_points"])
+                    if (
+                        multiplier_bound is None
+                        or (
+                            source_claim_total > 0
+                            and source_claim_total + replacement_total
+                            <= source_claim_total * float(multiplier_bound) + 1e-9
+                        )
+                    ):
+                        new_row = replacement_row
+                source_claim_total = float(
+                    source_claim_totals.get(str(row.claim_id), 0.0)
+                )
+                multiplier_bound = self._difficulty_value(
+                    "drug_overprescribing_max_amount_multiplier"
+                )
+                proposed_total = float(new_row["total_points"])
+                if multiplier_bound is not None and (
+                    not np.isfinite(source_claim_total)
+                    or source_claim_total <= 0
+                    or source_claim_total + proposed_total
+                    > source_claim_total * float(multiplier_bound) + 1e-9
+                ):
+                    self._record_candidate_skip(
+                        "drug_overprescribing",
+                        row.claim_id,
+                        row.patient_id,
+                        row.provider_id,
+                        "claim_drugs",
+                        row.claim_drug_id,
+                        "duplicate_therapeutic_class_exceeds_amount_multiplier_bound",
+                    )
+                    continue
                 new_rows.append(new_row)
                 new_total = float(new_row["total_points"])
                 evidence = {"therapeutic_class": str(row.therapeutic_class), "second_drug_code": str(new_row["drug_code"])}

@@ -94,6 +94,18 @@ def test_explicit_v12_manuscript_profiles_preserve_legacy_profiles():
     assert v12_validation.separate_clean_injected_validation is True
 
 
+def test_harder_challenge_uses_less_separable_difficulty_controls():
+    challenge = FraudConfig.from_yaml("configs/revision_fraud_challenge.yaml")
+
+    assert challenge.fraud_difficulty_scenario == "harder_challenge"
+    assert challenge.upcoding_max_amount_multiplier == 1.5
+    assert challenge.drug_overprescribing_max_amount_multiplier == 1.75
+    assert challenge.near_duplicate_max_amount_multiplier == 1.25
+    assert challenge.near_duplicate_quantity_perturbation_probability == 0.10
+    assert challenge.overuse_peer_rate_multiplier == 1.10
+    assert challenge.overuse_max_tests_per_claim == 1
+
+
 def test_manuscript_generation_config_exists_and_targets_release_run():
     config = GenerationConfig.from_yaml("configs/manuscript_generation.yaml")
     assert config.n_patients >= 50000
