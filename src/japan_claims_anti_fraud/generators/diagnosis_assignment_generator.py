@@ -19,6 +19,8 @@ from typing import Iterable, Optional
 import numpy as np
 import pandas as pd
 
+from japan_claims_anti_fraud.validation.clinical_plausibility import load_clinical_rule_files
+
 
 @dataclass(frozen=True)
 class DiagnosisAssignmentConfig:
@@ -136,6 +138,13 @@ class DiagnosisAssignmentGenerator:
         self.icd10_master_csv = Path(icd10_master_csv)
         self.dpc_icd_mapping_csv = Path(dpc_icd_mapping_csv) if dpc_icd_mapping_csv else None
         self.config = config or DiagnosisAssignmentConfig()
+        self._age_constraint_rules = tuple(
+            rule
+            for rule in load_clinical_rule_files().get("icd_age_sex_constraints", [])
+            if "max_age_years" in rule or "min_age_years" in rule
+        )
+        if not self._age_constraint_rules:
+            raise ValueError("At least one canonical ICD age-constraint rule is required.")
         self.rng = np.random.default_rng(self.config.random_seed)
         paths = [self.claims_csv, self.patients_csv, self.episodes_csv, self.disease_name_master_csv, self.icd10_master_csv]
         if self.dpc_icd_mapping_csv is not None:
@@ -295,6 +304,10 @@ class DiagnosisAssignmentGenerator:
         self.is_dpc_mapped = self.diagnosis_pool["is_dpc_mapped"].to_numpy(dtype=bool)
         self.is_female_only = self.diagnosis_pool["is_female_only"].to_numpy(dtype=bool)
         self.is_male_only = self.diagnosis_pool["is_male_only"].to_numpy(dtype=bool)
+        self.is_age_restricted = np.array(
+            [self._code_has_age_constraint(c) for c in self.icd10_code],
+            dtype=bool,
+        )
         self.all_indices = np.arange(len(self.diagnosis_pool), dtype=np.int64)
         self.chronic_indices = self.all_indices[self.is_chronic]
         self.secondary_comorbidity_indices = self.all_indices[
@@ -313,6 +326,19 @@ class DiagnosisAssignmentGenerator:
             raise ValueError(f"Claim context has missing joined values in: {missing}")
         ctx["episode_start_date"] = pd.to_datetime(ctx["episode_start_date"], errors="raise")
         ctx["episode_end_date"] = pd.to_datetime(ctx["episode_end_date"], errors="raise")
+        claim_age = pd.to_numeric(ctx["patient_age_at_claim"], errors="coerce")
+        if claim_age.isna().any() or (claim_age < 0).any():
+            raise ValueError("patient_age_at_claim must be a non-negative numeric value for every claim.")
+        ctx["patient_age_at_claim"] = claim_age
+        # A PRIMARY diagnosis is shared across an episode. Use the oldest claim
+        # age in that episode so an episode crossing the age boundary cannot
+        # receive an age-limited diagnosis on its earlier claims.
+        ctx["episode_max_patient_age_at_claim"] = ctx.groupby("episode_id", sort=False)[
+            "patient_age_at_claim"
+        ].transform("max")
+        ctx["episode_min_patient_age_at_claim"] = ctx.groupby("episode_id", sort=False)[
+            "patient_age_at_claim"
+        ].transform("min")
         return ctx
 
     def _candidate_indices(self, specialty: str, claim_type: str, care_setting: str) -> np.ndarray:
@@ -349,7 +375,14 @@ class DiagnosisAssignmentGenerator:
 
     def _sample_primary_index(self, claim: object) -> int:
         indices = self._candidate_indices(str(claim.selected_specialty), str(claim.claim_type), str(claim.care_setting))
-        indices = self._filter_by_patient_constraints(indices, claim)
+        indices = self._filter_by_patient_constraints(
+            indices,
+            claim,
+            patient_ages=(
+                float(claim.episode_min_patient_age_at_claim),
+                float(claim.episode_max_patient_age_at_claim),
+            ),
+        )
         weights = np.ones(len(indices), dtype=float)
         if str(claim.claim_type) == "followup" or int(claim.chronic_condition_flag) == 1:
             weights += self.is_chronic[indices].astype(float) * self.config.chronic_followup_primary_chronic_lift
@@ -391,21 +424,48 @@ class DiagnosisAssignmentGenerator:
         n = min(n, len(candidates))
         return self.rng.choice(candidates, size=n, replace=False)
 
-    def _filter_by_patient_constraints(self, indices: np.ndarray, claim: object) -> np.ndarray:
+    def _filter_by_patient_constraints(
+        self,
+        indices: np.ndarray,
+        claim: object,
+        *,
+        patient_age: float | None = None,
+        patient_ages: Iterable[float] | None = None,
+    ) -> np.ndarray:
         if len(indices) == 0:
             return indices
         sex = str(getattr(claim, "patient_sex", "")).upper().strip()
-        filtered = indices
-        if sex == "M":
-            filtered = filtered[~self.is_female_only[filtered]]
-        elif sex == "F":
-            filtered = filtered[~self.is_male_only[filtered]]
-        if len(filtered) == 0:
-            fallback = self.all_indices
+        if patient_ages is not None:
+            ages = tuple(float(value) for value in patient_ages)
+        else:
+            age = patient_age
+            if age is None:
+                age = pd.to_numeric(
+                    getattr(claim, "patient_age_at_claim", np.nan),
+                    errors="coerce",
+                )
+            ages = (float(age),) if not pd.isna(age) else tuple()
+        if not ages or any(not np.isfinite(age) or age < 0 for age in ages):
+            raise ValueError("patient_age_at_claim must be a non-negative numeric value.")
+
+        def compatible(candidate_indices: np.ndarray) -> np.ndarray:
+            mask = np.ones(len(candidate_indices), dtype=bool)
             if sex == "M":
-                fallback = fallback[~self.is_female_only[fallback]]
+                mask &= ~self.is_female_only[candidate_indices]
             elif sex == "F":
-                fallback = fallback[~self.is_male_only[fallback]]
+                mask &= ~self.is_male_only[candidate_indices]
+            for age in ages:
+                mask &= self._age_compatible_mask(candidate_indices, age)
+            return candidate_indices[mask]
+
+        filtered = compatible(indices)
+        if len(filtered) == 0:
+            fallback = compatible(self.all_indices)
+            if len(fallback) == 0:
+                raise ValueError(
+                    "Diagnosis pool contains no age- and sex-compatible candidates "
+                    f"for patient sex={sex!r}, ages={ages!r}."
+                )
             return fallback
         return filtered
 
@@ -425,7 +485,7 @@ class DiagnosisAssignmentGenerator:
             int(bool(is_suspected)),
             self._icd_chapter(self.icd10_code[idx]),
             self._mdc_for_icd(self.icd10_code[idx]),
-            int(self._starts_with_any(self.icd10_code[idx], ("P",))),
+            int(bool(self.is_age_restricted[idx])),
             int(bool(self.is_female_only[idx] or self.is_male_only[idx])),
             self._comorbidity_group(self.icd10_code[idx]),
         )
@@ -500,7 +560,7 @@ class DiagnosisAssignmentGenerator:
             raise ValueError("claim_diagnoses contains null values.")
 
         sex_context = claim_diagnoses.merge(
-            updated_claims[["claim_id", "episode_id", "patient_sex"]],
+            updated_claims[["claim_id", "episode_id", "patient_sex", "patient_age_at_claim"]],
             on="claim_id",
             how="left",
         )
@@ -522,6 +582,32 @@ class DiagnosisAssignmentGenerator:
         ]
         if not female_incompatible.empty:
             raise ValueError("Female patients received male-only diagnoses.")
+
+        diagnosis_age = pd.to_numeric(sex_context["patient_age_at_claim"], errors="coerce")
+        if diagnosis_age.isna().any() or (diagnosis_age < 0).any():
+            raise ValueError("Diagnosis validation requires a non-negative numeric patient age.")
+        age_incompatible = np.zeros(len(sex_context), dtype=bool)
+        normalized_codes = sex_context["icd10_code"].map(self._normalize_icd10)
+        for rule in self._age_constraint_rules:
+            prefixes = tuple(
+                self._normalize_icd10(prefix)
+                for prefix in rule.get("icd10_prefixes", []) or []
+            )
+            if not prefixes:
+                continue
+            matched = normalized_codes.str.startswith(prefixes)
+            if "max_age_years" in rule:
+                age_incompatible |= matched & (
+                    diagnosis_age > float(rule["max_age_years"])
+                )
+            if "min_age_years" in rule:
+                age_incompatible |= matched & (
+                    diagnosis_age < float(rule["min_age_years"])
+                )
+        if age_incompatible.any():
+            raise ValueError(
+                "One or more diagnoses violate canonical ICD age constraints."
+            )
 
         primary_episode_counts = sex_context[sex_context["diagnosis_role"] == "PRIMARY"].groupby("episode_id")["diagnosis_code"].nunique()
         if (primary_episode_counts > 1).any():
@@ -561,6 +647,43 @@ class DiagnosisAssignmentGenerator:
     def _is_dpc_mapped_code(self, code: object) -> bool:
         normalized = self._normalize_icd10(code)
         return normalized in self.dpc_icd_codes or normalized.startswith(self.dpc_icd_prefixes)
+
+    def _code_has_age_constraint(self, code: object) -> bool:
+        normalized = self._normalize_icd10(code)
+        return any(
+            normalized.startswith(
+                tuple(
+                    self._normalize_icd10(prefix)
+                    for prefix in rule.get("icd10_prefixes", []) or []
+                )
+            )
+            for rule in self._age_constraint_rules
+        )
+
+    def _age_compatible_mask(
+        self,
+        indices: np.ndarray,
+        age: float,
+    ) -> np.ndarray:
+        compatible = np.ones(len(indices), dtype=bool)
+        codes = self.icd10_code[indices]
+        for rule in self._age_constraint_rules:
+            prefixes = tuple(
+                self._normalize_icd10(prefix)
+                for prefix in rule.get("icd10_prefixes", []) or []
+            )
+            if not prefixes:
+                continue
+            matched = np.fromiter(
+                (str(code).startswith(prefixes) for code in codes),
+                dtype=bool,
+                count=len(codes),
+            )
+            if "max_age_years" in rule and age > float(rule["max_age_years"]):
+                compatible &= ~matched
+            if "min_age_years" in rule and age < float(rule["min_age_years"]):
+                compatible &= ~matched
+        return compatible
 
     @staticmethod
     def _contains_any_token(text: object, tokens: Iterable[str]) -> bool:

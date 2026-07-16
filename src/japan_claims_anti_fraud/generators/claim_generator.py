@@ -83,7 +83,7 @@ class ClaimGenerator:
         ClaimGeneratorConfig.
     """
 
-    REQUIRED_PATIENT_COLUMNS = {"patient_id"}
+    REQUIRED_PATIENT_COLUMNS = {"patient_id", "birth_year"}
     REQUIRED_PROVIDER_COLUMNS = {"provider_id"}
     REQUIRED_PROVIDER_SPECIALTY_COLUMNS = {"provider_id", "specialty"}
     REQUIRED_EPISODE_COLUMNS = {
@@ -191,7 +191,12 @@ class ClaimGenerator:
         claims["claim_year"] = claim_dates.dt.year.astype(int)
 
         claims["claim_type"] = claims["episode_type"].map(self.CLAIM_TYPE_BY_EPISODE_TYPE)
-        claims["patient_age_at_claim"] = claims["patient_age_at_episode"].astype(int)
+        birth_year_by_patient = self.patients.set_index("patient_id")["birth_year"]
+        claim_birth_year = claims["patient_id"].map(birth_year_by_patient)
+        claims["patient_age_at_claim"] = self._calendar_year_age_at_claim(
+            claim_dates,
+            claim_birth_year,
+        )
         claims["primary_diagnosis_code"] = self.config.default_primary_diagnosis_code
         claims["total_points"] = int(self.config.default_total_points)
         claims["total_cost_yen"] = int(self.config.default_total_cost_yen)
@@ -241,6 +246,10 @@ class ClaimGenerator:
         df["patient_id"] = df["patient_id"].astype(str).str.strip()
         if df["patient_id"].duplicated().any():
             raise ValueError("patients.csv contains duplicate patient_id values.")
+        df["birth_year"] = pd.to_numeric(df["birth_year"], errors="coerce")
+        if df["birth_year"].isna().any() or (df["birth_year"] % 1 != 0).any():
+            raise ValueError("patients.csv contains invalid birth_year values.")
+        df["birth_year"] = df["birth_year"].astype(int)
         return df
 
     def _load_providers(self) -> pd.DataFrame:
@@ -403,6 +412,22 @@ class ClaimGenerator:
         """Return 1-based claim order within each episode."""
         return np.concatenate([np.arange(1, c + 1, dtype=np.int64) for c in counts])
 
+    @staticmethod
+    def _calendar_year_age_at_claim(
+        claim_dates: pd.Series,
+        birth_years: pd.Series,
+    ) -> pd.Series:
+        """Return year-grain age because the synthetic schema has birth year only."""
+
+        dates = pd.to_datetime(claim_dates, errors="coerce")
+        years = pd.to_numeric(birth_years, errors="coerce")
+        if dates.isna().any() or years.isna().any() or (years % 1 != 0).any():
+            raise ValueError("Claim age requires valid claim dates and patient birth years.")
+        ages = dates.dt.year - years.astype(int)
+        if (ages < 0).any() or (ages > 120).any():
+            raise ValueError("Computed patient_age_at_claim is outside the supported range 0-120.")
+        return ages.astype(int)
+
     def _random_offsets_inclusive(self, max_offsets: np.ndarray) -> np.ndarray:
         # numpy Generator.integers supports scalar high, not per-row high in all versions.
         # Multiplying uniform randoms by max+1 gives inclusive integer offsets per row.
@@ -446,6 +471,17 @@ class ClaimGenerator:
 
         if not (df["claim_sequence_in_episode"] >= 1).all():
             raise ValueError("claim_sequence_in_episode must be >= 1.")
+
+        birth_year_by_patient = self.patients.set_index("patient_id")["birth_year"]
+        expected_age = self._calendar_year_age_at_claim(
+            df["claim_date"],
+            df["patient_id"].map(birth_year_by_patient),
+        )
+        observed_age = pd.to_numeric(df["patient_age_at_claim"], errors="coerce")
+        if observed_age.isna().any() or not observed_age.eq(expected_age).all():
+            raise ValueError(
+                "patient_age_at_claim must equal claim year minus patient birth year."
+            )
 
         if self.config.enforce_claim_date_bounds:
             claim_dates = pd.to_datetime(df["claim_date"], errors="coerce")

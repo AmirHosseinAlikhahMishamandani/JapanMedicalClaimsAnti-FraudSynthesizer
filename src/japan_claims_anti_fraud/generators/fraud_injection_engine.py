@@ -16,6 +16,7 @@ from typing import Iterable, Optional
 import numpy as np
 import pandas as pd
 
+from japan_claims_anti_fraud.generators.claim_generator import ClaimGenerator
 from japan_claims_anti_fraud.validation.clinical_plausibility import (
     diagnosis_procedure_compatible,
     dpc_mdc_icd_compatible,
@@ -256,6 +257,9 @@ class FraudInjectionEngine:
         self.fraud_dir.mkdir(parents=True, exist_ok=True)
 
         tables = self._load_tables()
+        self._initialize_patient_birth_year_index(tables)
+        self._validate_claim_age_consistency(tables)
+        self._validate_all_diagnosis_age_compatibility(tables)
         self._clean_claim_ids = set(tables["claims"]["claim_id"].astype(str))
         self._clean_claim_totals = self._relational_claim_totals(tables)
         self._write_tables(tables, self.clean_dir)
@@ -838,7 +842,7 @@ class FraudInjectionEngine:
                 date,
                 day_shift,
             )
-            self._set_claim_date_fields(new_claim, new_date)
+            self._set_claim_date_fields(new_claim, new_date, tables)
             new_claim["claim_sequence_in_episode"] = new_sequence
             prepared = self._prepare_near_duplicate_children(
                 tables,
@@ -887,6 +891,11 @@ class FraudInjectionEngine:
             for alias, value in self._detail_point_aliases(prepared).items():
                 if alias in new_claim:
                     new_claim[alias] = value
+            self._register_episode_claim_position(
+                str(claim.episode_id),
+                new_date,
+                new_sequence,
+            )
             new_claims.append(new_claim)
             for table_name, rows in prepared.items():
                 if not rows.empty:
@@ -1166,8 +1175,27 @@ class FraudInjectionEngine:
                     refill_gap,
                 )
                 refill_date = refill_date_ts.strftime("%Y-%m-%d")
-                self._set_claim_date_fields(new_claim, refill_date_ts)
+                self._set_claim_date_fields(new_claim, refill_date_ts, tables)
                 new_claim["claim_sequence_in_episode"] = new_sequence
+                source_diagnoses = tables["claim_diagnoses"][
+                    tables["claim_diagnoses"]["claim_id"].astype(str) == str(row.claim_id)
+                ]
+                if not self._diagnoses_age_compatible(new_claim, source_diagnoses):
+                    self._record_candidate_skip(
+                        "drug_overprescribing",
+                        row.claim_id,
+                        row.patient_id,
+                        row.provider_id,
+                        "claim_diagnoses",
+                        row.claim_id,
+                        "early_refill_copied_diagnosis_age_incompatible",
+                    )
+                    continue
+                self._register_episode_claim_position(
+                    str(new_claim["episode_id"]),
+                    refill_date_ts,
+                    new_sequence,
+                )
                 new_claims.append(new_claim)
                 new_row = pd.Series(row._asdict())
                 new_row["claim_drug_id"] = self._next_child_ids(tables["claim_drugs"], "claim_drug_id", "CDR", 1)[0]
@@ -1557,6 +1585,12 @@ class FraudInjectionEngine:
             ep["episode_type"] = "phantom_short_episode"
             ep["care_setting"] = getattr(claim, "care_setting", "outpatient")
             ep["expected_claim_count"] = 1
+            if "patient_age_at_episode" in ep.index:
+                ep["patient_age_at_episode"] = self._patient_age_for_date(
+                    str(claim.patient_id),
+                    date,
+                    tables,
+                )
             new_episodes.append(ep)
 
             new_claim = claim._asdict()
@@ -1564,6 +1598,7 @@ class FraudInjectionEngine:
             new_claim["episode_id"] = new_episode_id
             new_claim["provider_id"] = provider_id
             new_claim["claim_sequence_in_episode"] = 1
+            self._set_claim_date_fields(new_claim, date, tables)
             new_claims.append(new_claim)
             amount = max(float(getattr(claim, "total_points", 0.0)) * 0.35, 50.0)
             if template_proc is not None:
@@ -1760,9 +1795,8 @@ class FraudInjectionEngine:
                 pd.Timestamp(claim.claim_date),
                 window_days,
             )
-            self._set_claim_date_fields(new_claim, new_date)
+            self._set_claim_date_fields(new_claim, new_date, tables)
             new_claim["claim_sequence_in_episode"] = new_sequence
-            self._extend_episode_to_claim_date(tables, str(claim.episode_id), new_date)
             new_date_text = new_date.strftime("%Y-%m-%d")
             prepared_children: dict[str, pd.DataFrame] = {}
             for table_name, id_col, prefix in [
@@ -1782,6 +1816,20 @@ class FraudInjectionEngine:
                 )
                 self._shift_child_dates(rows, new_date_text)
                 prepared_children[table_name] = rows
+            if not self._diagnoses_age_compatible(
+                new_claim,
+                prepared_children.get("claim_diagnoses", pd.DataFrame()),
+            ):
+                self._record_candidate_skip(
+                    "provider_collusion",
+                    claim.claim_id,
+                    claim.patient_id,
+                    target_provider,
+                    "claim_diagnoses",
+                    claim.claim_id,
+                    "collusion_copied_diagnosis_age_incompatible",
+                )
+                continue
             if not self._prepared_inserted_claim_is_auditable(new_claim, prepared_children):
                 self._record_candidate_skip(
                     "provider_collusion",
@@ -1793,6 +1841,12 @@ class FraudInjectionEngine:
                     "copied_claim_missing_billable_child_rows",
                 )
                 continue
+            self._register_episode_claim_position(
+                str(claim.episode_id),
+                new_date,
+                new_sequence,
+            )
+            self._extend_episode_to_claim_date(tables, str(claim.episode_id), new_date)
             new_claims.append(new_claim)
             for table_name, rows in prepared_children.items():
                 if not rows.empty:
@@ -2485,6 +2539,8 @@ class FraudInjectionEngine:
         primary_count = int(diagnoses["diagnosis_role"].astype(str).str.upper().eq("PRIMARY").sum()) if "diagnosis_role" in diagnoses.columns else 0
         if primary_count != 1:
             return False, 0.0, "diagnosis_primary_count_not_one"
+        if not self._diagnoses_age_compatible(new_claim, diagnoses):
+            return False, 0.0, "copied_diagnosis_age_incompatible"
         procedure_points = self._sum_points(prepared.get("claim_procedures", pd.DataFrame()), "total_points")
         drug_points = self._sum_points(prepared.get("claim_drugs", pd.DataFrame()), "total_points")
         dpc_points = self._sum_points(prepared.get("claim_dpc", pd.DataFrame()), "total_dpc_points")
@@ -2514,12 +2570,48 @@ class FraudInjectionEngine:
         primary_count = int(diagnoses["diagnosis_role"].astype(str).str.upper().eq("PRIMARY").sum())
         if primary_count != 1:
             return False
+        if not self._diagnoses_age_compatible(new_claim, diagnoses):
+            return False
         procedure_points = self._sum_points(prepared.get("claim_procedures", pd.DataFrame()), "total_points")
         drug_points = self._sum_points(prepared.get("claim_drugs", pd.DataFrame()), "total_points")
         dpc_points = self._sum_points(prepared.get("claim_dpc", pd.DataFrame()), "total_dpc_points")
         if str(new_claim.get("claim_type", "")) == "dpc":
             return dpc_points > 0
         return procedure_points + drug_points > 0
+
+    def _diagnoses_age_compatible(
+        self,
+        claim: dict[str, object] | pd.Series,
+        diagnoses: pd.DataFrame,
+    ) -> bool:
+        if diagnoses.empty or "icd10_code" not in diagnoses.columns:
+            return False
+        if "patient_age_at_claim" not in claim:
+            return False
+        age = pd.to_numeric(claim.get("patient_age_at_claim"), errors="coerce")
+        if pd.isna(age) or float(age) < 0:
+            return False
+        rules = getattr(self, "_icd_age_constraint_rules", None)
+        if rules is None:
+            rules = load_clinical_rule_files().get("icd_age_sex_constraints", [])
+            self._icd_age_constraint_rules = rules
+        codes = diagnoses["icd10_code"].astype(str).map(
+            lambda value: str(value).strip().upper().replace(".", "")
+        )
+        for rule in rules:
+            if "max_age_years" not in rule and "min_age_years" not in rule:
+                continue
+            prefixes = tuple(
+                str(prefix).strip().upper().replace(".", "")
+                for prefix in rule.get("icd10_prefixes", []) or []
+            )
+            if not prefixes or not codes.str.startswith(prefixes).any():
+                continue
+            if "max_age_years" in rule and float(age) > float(rule["max_age_years"]):
+                return False
+            if "min_age_years" in rule and float(age) < float(rule["min_age_years"]):
+                return False
+        return True
 
     @staticmethod
     def _sum_points(table: pd.DataFrame, column: str) -> float:
@@ -2544,8 +2636,12 @@ class FraudInjectionEngine:
         if (current_end < new_date).any():
             tables["episodes"].loc[episode_mask, "episode_end_date"] = new_date.strftime("%Y-%m-%d")
 
-    @staticmethod
-    def _set_claim_date_fields(claim: dict[str, object] | pd.Series, claim_date: pd.Timestamp) -> None:
+    def _set_claim_date_fields(
+        self,
+        claim: dict[str, object] | pd.Series,
+        claim_date: pd.Timestamp,
+        tables: dict[str, pd.DataFrame],
+    ) -> None:
         date = pd.Timestamp(claim_date)
         claim["claim_date"] = date.strftime("%Y-%m-%d")
         if "claim_month" in claim:
@@ -2556,6 +2652,55 @@ class FraudInjectionEngine:
             claim["service_month"] = date.strftime("%Y-%m")
         if "submission_month" in claim:
             claim["submission_month"] = (date + pd.DateOffset(months=1)).strftime("%Y-%m")
+        if "patient_age_at_claim" in claim:
+            patient_id = str(claim.get("patient_id", ""))
+            claim["patient_age_at_claim"] = self._patient_age_for_date(
+                patient_id,
+                date,
+                tables,
+            )
+
+    def _patient_age_for_date(
+        self,
+        patient_id: str,
+        date: pd.Timestamp,
+        tables: dict[str, pd.DataFrame],
+    ) -> int:
+        if not hasattr(self, "_patient_birth_year_by_id"):
+            self._initialize_patient_birth_year_index(tables)
+        if str(patient_id) not in self._patient_birth_year_by_id:
+            raise ValueError(
+                "Date-shifted claims require exactly one matching patient birth year."
+            )
+        return int(
+            ClaimGenerator._calendar_year_age_at_claim(
+                pd.Series([pd.Timestamp(date)]),
+                pd.Series([self._patient_birth_year_by_id[str(patient_id)]]),
+            ).iloc[0]
+        )
+
+    def _initialize_patient_birth_year_index(
+        self,
+        tables: dict[str, pd.DataFrame],
+    ) -> None:
+        patients = tables.get("patients", pd.DataFrame())
+        if not {"patient_id", "birth_year"}.issubset(patients.columns):
+            raise ValueError(
+                "Fraud claim-date handling requires patient_id and birth_year."
+            )
+        patient_ids = patients["patient_id"].astype(str)
+        birth_years = pd.to_numeric(patients["birth_year"], errors="coerce")
+        if (
+            patient_ids.duplicated().any()
+            or birth_years.isna().any()
+            or (birth_years % 1 != 0).any()
+        ):
+            raise ValueError(
+                "Fraud claim-date handling requires unique patients with integral birth_year values."
+            )
+        self._patient_birth_year_by_id = dict(
+            zip(patient_ids, birth_years.astype(int), strict=True)
+        )
 
     def _initialize_episode_position_index(self, tables: dict[str, pd.DataFrame]) -> None:
         claims = tables.get("claims", pd.DataFrame())
@@ -2588,7 +2733,7 @@ class FraudInjectionEngine:
         shifted_date = source_date + pd.Timedelta(days=day_shift)
         position_index = getattr(self, "_episode_position_index", None)
         if position_index is not None:
-            state = position_index.setdefault(
+            state = position_index.get(
                 str(episode_id),
                 {"max_claim_date": pd.NaT, "max_sequence": 0},
             )
@@ -2596,8 +2741,6 @@ class FraudInjectionEngine:
             if pd.notna(max_date) and shifted_date <= pd.Timestamp(max_date):
                 shifted_date = pd.Timestamp(max_date) + pd.Timedelta(days=1)
             next_sequence = int(state.get("max_sequence", 0) or 0) + 1
-            state["max_claim_date"] = shifted_date
-            state["max_sequence"] = next_sequence
             return shifted_date, next_sequence
 
         claims = tables.get("claims", pd.DataFrame())
@@ -2620,6 +2763,20 @@ class FraudInjectionEngine:
         ).dropna()
         next_sequence = int(sequence.max()) + 1 if not sequence.empty else 1
         return shifted_date, next_sequence
+
+    def _register_episode_claim_position(
+        self,
+        episode_id: str,
+        claim_date: pd.Timestamp,
+        sequence: int,
+    ) -> None:
+        position_index = getattr(self, "_episode_position_index", None)
+        if position_index is None:
+            return
+        position_index[str(episode_id)] = {
+            "max_claim_date": pd.Timestamp(claim_date),
+            "max_sequence": int(sequence),
+        }
 
     def _next_claim_id(self, tables: dict[str, pd.DataFrame], staged_claims: list[dict[str, object]] | None = None) -> str:
         allocated = getattr(self, "_allocated_claim_ids", None)
@@ -3253,6 +3410,8 @@ class FraudInjectionEngine:
         counterfactual_audit: pd.DataFrame | None = None,
         mechanism_reconciliation: pd.DataFrame | None = None,
     ) -> None:
+        self._validate_claim_age_consistency(fraud_tables)
+        self._validate_all_diagnosis_age_compatibility(fraud_tables)
         if labels.empty:
             if self._configured_mutation_count() == 0 or sum(getattr(self, "_planned_counts", {}).values()) == 0:
                 return
@@ -3352,6 +3511,112 @@ class FraudInjectionEngine:
             missing_or_bad = int((~claim_ids.isin(counts.index)).sum() + (counts != 1).sum())
             if missing_or_bad:
                 raise ValueError("Fraud-injected claims must have exactly one PRIMARY diagnosis.")
+
+    @staticmethod
+    def _validate_claim_age_consistency(tables: dict[str, pd.DataFrame]) -> None:
+        claims = tables.get("claims", pd.DataFrame())
+        if claims.empty:
+            raise ValueError("Claims are required for age-consistency validation.")
+        if "patient_age_at_claim" not in claims.columns:
+            raise ValueError("claims.patient_age_at_claim is required.")
+        patients = tables.get("patients", pd.DataFrame())
+        if not {"patient_id", "birth_year"}.issubset(patients.columns):
+            raise ValueError(
+                "Claims with patient_age_at_claim require patient birth_year for validation."
+            )
+        context = claims[["claim_id", "patient_id", "claim_date", "patient_age_at_claim"]].merge(
+            patients[["patient_id", "birth_year"]],
+            on="patient_id",
+            how="left",
+            validate="many_to_one",
+        )
+        expected_age = ClaimGenerator._calendar_year_age_at_claim(
+            context["claim_date"],
+            context["birth_year"],
+        )
+        observed_age = pd.to_numeric(context["patient_age_at_claim"], errors="coerce")
+        if observed_age.isna().any() or not observed_age.eq(expected_age).all():
+            raise ValueError(
+                "Fraud-injected patient_age_at_claim must equal claim year minus birth year."
+            )
+        episodes = tables.get("episodes", pd.DataFrame())
+        required_episode_columns = {
+            "episode_id",
+            "patient_id",
+            "episode_start_date",
+            "patient_age_at_episode",
+        }
+        if episodes.empty or not required_episode_columns.issubset(episodes.columns):
+            raise ValueError(
+                "Episode age-consistency validation requires episode start and patient age."
+            )
+        episode_context = episodes[
+            ["episode_id", "patient_id", "episode_start_date", "patient_age_at_episode"]
+        ].merge(
+            patients[["patient_id", "birth_year"]],
+            on="patient_id",
+            how="left",
+            validate="many_to_one",
+        )
+        expected_episode_age = ClaimGenerator._calendar_year_age_at_claim(
+            episode_context["episode_start_date"],
+            episode_context["birth_year"],
+        )
+        observed_episode_age = pd.to_numeric(
+            episode_context["patient_age_at_episode"],
+            errors="coerce",
+        )
+        if (
+            observed_episode_age.isna().any()
+            or not observed_episode_age.eq(expected_episode_age).all()
+        ):
+            raise ValueError(
+                "patient_age_at_episode must equal episode start year minus birth year."
+            )
+
+    def _validate_all_diagnosis_age_compatibility(
+        self,
+        tables: dict[str, pd.DataFrame],
+    ) -> None:
+        claims = tables.get("claims", pd.DataFrame())
+        diagnoses = tables.get("claim_diagnoses", pd.DataFrame())
+        if diagnoses.empty or not {"claim_id", "icd10_code"}.issubset(diagnoses.columns):
+            raise ValueError("Diagnosis age validation requires claim_id and icd10_code.")
+        context = diagnoses[["claim_id", "icd10_code"]].merge(
+            claims[["claim_id", "patient_age_at_claim"]],
+            on="claim_id",
+            how="left",
+            validate="many_to_one",
+        )
+        age = pd.to_numeric(context["patient_age_at_claim"], errors="coerce")
+        if age.isna().any() or (age < 0).any():
+            raise ValueError("Every diagnosis requires a valid non-negative claim age.")
+        codes = context["icd10_code"].astype(str).map(
+            lambda value: str(value).strip().upper().replace(".", "")
+        )
+        rules = getattr(self, "_icd_age_constraint_rules", None)
+        if rules is None:
+            rules = load_clinical_rule_files().get("icd_age_sex_constraints", [])
+            self._icd_age_constraint_rules = rules
+        incompatible = np.zeros(len(context), dtype=bool)
+        for rule in rules:
+            if "max_age_years" not in rule and "min_age_years" not in rule:
+                continue
+            prefixes = tuple(
+                str(prefix).strip().upper().replace(".", "")
+                for prefix in rule.get("icd10_prefixes", []) or []
+            )
+            if not prefixes:
+                continue
+            applies = codes.str.startswith(prefixes)
+            if "max_age_years" in rule:
+                incompatible |= applies & (age > float(rule["max_age_years"]))
+            if "min_age_years" in rule:
+                incompatible |= applies & (age < float(rule["min_age_years"]))
+        if incompatible.any():
+            raise ValueError(
+                "Fraud-injected diagnoses violate canonical ICD age constraints."
+            )
 
     def _validate_no_orphan_child_rows(self, fraud_tables: dict[str, pd.DataFrame]) -> None:
         claim_ids = set(fraud_tables["claims"]["claim_id"].astype(str))

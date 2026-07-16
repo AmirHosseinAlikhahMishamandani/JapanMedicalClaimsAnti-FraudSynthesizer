@@ -569,7 +569,13 @@ def test_manuscript_privacy_gate_requires_zero_provider_source_linkage():
 
 def test_clinical_validation_is_strict_and_quantitative_by_default():
     patients = pd.DataFrame({"patient_id": ["P1"], "age": [40], "sex": ["M"]})
-    claims = pd.DataFrame({"claim_id": ["CL1"], "patient_id": ["P1"]})
+    claims = pd.DataFrame(
+        {
+            "claim_id": ["CL1"],
+            "patient_id": ["P1"],
+            "patient_age_at_claim": [40],
+        }
+    )
     diagnoses = pd.DataFrame(
         {
             "claim_id": ["CL1"],

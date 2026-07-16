@@ -6,6 +6,7 @@ from pathlib import Path
 import json
 from functools import lru_cache
 
+import numpy as np
 import pandas as pd
 import yaml
 
@@ -91,8 +92,70 @@ def validate_clinical_plausibility(
     normal_drugs = drugs.copy()
     normal_dpc = dpc.copy()
 
-    patient_context = patients[["patient_id", "age", "sex"]].copy() if {"patient_id", "age", "sex"}.issubset(patients.columns) else pd.DataFrame()
+    patient_columns = [
+        column
+        for column in ["patient_id", "age", "sex", "birth_year"]
+        if column in patients.columns
+    ]
+    patient_context = (
+        patients[patient_columns].copy()
+        if {"patient_id", "age", "sex"}.issubset(patient_columns)
+        else pd.DataFrame()
+    )
     dx = normal_diagnoses.merge(patient_context, on="patient_id", how="left") if not patient_context.empty else normal_diagnoses.copy()
+    if {"claim_id", "patient_age_at_claim"}.issubset(claims.columns):
+        if claims["claim_id"].astype(str).duplicated().any():
+            raise ValueError("Clinical validation requires unique claim_id values.")
+        claim_columns = ["claim_id", "patient_age_at_claim"]
+        if "claim_date" in claims.columns:
+            claim_columns.append("claim_date")
+        claim_age_context = claims[claim_columns].rename(
+            columns={"patient_age_at_claim": "age_at_diagnosis"}
+        )
+        dx = dx.merge(claim_age_context, on="claim_id", how="left")
+        dx["age_at_diagnosis"] = pd.to_numeric(dx["age_at_diagnosis"], errors="coerce")
+    elif not strict_age and "age" in dx.columns:
+        dx["age_at_diagnosis"] = pd.to_numeric(dx["age"], errors="coerce")
+    else:
+        dx["age_at_diagnosis"] = pd.Series(np.nan, index=dx.index, dtype=float)
+    diagnosis_age = pd.to_numeric(dx["age_at_diagnosis"], errors="coerce")
+    age_context_fail = dx[diagnosis_age.isna() | (diagnosis_age < 0)]
+    if not strict_age:
+        age_context_fail = age_context_fail.head(0)
+    add(
+        "diagnosis age context completeness",
+        age_context_fail.empty,
+        len(age_context_fail),
+        denominator=len(dx),
+        failed_rule_id="diagnosis_age_context_required",
+        failed_rule_family="age_diagnosis",
+        examples=age_context_fail,
+        violation_id="age_diagnosis_context_missing",
+    )
+    temporal_age_fail = dx.head(0)
+    if {"claim_date", "birth_year"}.issubset(dx.columns):
+        service_year = pd.to_datetime(dx["claim_date"], errors="coerce").dt.year
+        birth_year = pd.to_numeric(dx["birth_year"], errors="coerce")
+        expected_age = service_year - birth_year
+        invalid_temporal_age = (
+            service_year.isna()
+            | birth_year.isna()
+            | diagnosis_age.isna()
+            | ~diagnosis_age.eq(expected_age)
+        )
+        temporal_age_fail = dx[invalid_temporal_age]
+    if not strict_age:
+        temporal_age_fail = temporal_age_fail.head(0)
+    add(
+        "claim age temporal consistency",
+        temporal_age_fail.empty,
+        len(temporal_age_fail),
+        denominator=len(dx) if {"claim_date", "birth_year"}.issubset(dx.columns) else 0,
+        failed_rule_id="claim_year_minus_birth_year",
+        failed_rule_family="age_context",
+        examples=temporal_age_fail,
+        violation_id="claim_age_temporal_inconsistency",
+    )
     age_fail = _age_rule_failures(dx, rules["icd_age_sex_constraints"])
     if not strict_age:
         age_fail = age_fail.head(0)
@@ -415,16 +478,17 @@ def _age_rule_failures(dx: pd.DataFrame, rules: list[dict[str, object]]) -> pd.D
     if dx.empty:
         return dx.head(0)
     code = dx.get("icd10_code", dx.get("diagnosis_code", pd.Series("", index=dx.index))).astype(str).map(_normalize_icd10)
-    age = pd.to_numeric(dx.get("age", 0), errors="coerce").fillna(0)
+    age = pd.to_numeric(dx.get("age_at_diagnosis", dx.get("age", np.nan)), errors="coerce")
     failed = []
     for rule in rules:
         if "max_age_years" not in rule and "min_age_years" not in rule:
             continue
-        mask = _prefix_mask(code, rule.get("icd10_prefixes", []))
+        applies = _prefix_mask(code, rule.get("icd10_prefixes", []))
+        mask = applies & (age.isna() | (age < 0))
         if "max_age_years" in rule:
-            mask &= age > float(rule["max_age_years"])
+            mask |= applies & (age > float(rule["max_age_years"]))
         if "min_age_years" in rule:
-            mask &= age < float(rule["min_age_years"])
+            mask |= applies & (age < float(rule["min_age_years"]))
         if mask.any():
             part = dx.loc[mask].copy()
             part["failed_rule_id"] = str(rule.get("id", "age_rule"))
@@ -489,7 +553,7 @@ def _joined_rule_ids(failures: pd.DataFrame) -> str:
 def _examples_json(examples: pd.DataFrame | None, n: int = 3) -> str:
     if examples is None or examples.empty:
         return ""
-    keep = [c for c in ["claim_id", "patient_id", "provider_id", "icd10_code", "mdc_code", "procedure_category", "drug_class", "provider_specialty", "failed_rule_id"] if c in examples.columns]
+    keep = [c for c in ["claim_id", "patient_id", "provider_id", "icd10_code", "age_at_diagnosis", "claim_date", "birth_year", "mdc_code", "procedure_category", "drug_class", "provider_specialty", "failed_rule_id"] if c in examples.columns]
     if not keep:
         return ""
     return json.dumps(examples[keep].head(n).astype(str).to_dict(orient="records"), ensure_ascii=False)

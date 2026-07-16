@@ -1,4 +1,5 @@
 import pandas as pd
+import pytest
 
 from japan_claims_anti_fraud.validation.clinical_plausibility import (
     load_clinical_rule_files,
@@ -8,7 +9,13 @@ from japan_claims_anti_fraud.validation.clinical_plausibility import (
 
 def _base_tables():
     patients = pd.DataFrame({"patient_id": ["P1"], "age": [35], "sex": ["M"]})
-    claims = pd.DataFrame({"claim_id": ["CL1"], "patient_id": ["P1"]})
+    claims = pd.DataFrame(
+        {
+            "claim_id": ["CL1"],
+            "patient_id": ["P1"],
+            "patient_age_at_claim": [35],
+        }
+    )
     diagnoses = pd.DataFrame(
         {"claim_id": ["CL1"], "patient_id": ["P1"], "provider_id": ["H1"], "diagnosis_role": ["PRIMARY"], "diagnosis_code": ["D1"], "icd10_code": ["O800"]}
     )
@@ -104,3 +111,111 @@ def test_fraud_policy_does_not_hide_unjustified_clinical_failures():
     row = report[report["check"] == "diagnosis-procedure compatibility"].iloc[0]
     assert row["status"] == "FAIL"
     assert row["unjustified_rows_failed"] == 1
+
+
+@pytest.mark.parametrize("role", ["PRIMARY", "SECONDARY"])
+@pytest.mark.parametrize(
+    ("claim_age", "expected_status", "expected_failed"),
+    [(0, "PASS", 0), (1, "PASS", 0), (2, "FAIL", 1)],
+)
+def test_neonatal_age_rule_uses_claim_age_for_every_diagnosis_role(
+    role,
+    claim_age,
+    expected_status,
+    expected_failed,
+):
+    patients, claims, diagnoses, procedures, drugs, dpc = _base_tables()
+    # Keep the patient snapshot age deliberately different: clinical
+    # compatibility must be evaluated at the claim's service time.
+    patients.loc[0, "age"] = 35
+    claims["patient_age_at_claim"] = claim_age
+    diagnoses.loc[0, "diagnosis_role"] = role
+    diagnoses.loc[0, "icd10_code"] = "P071"
+
+    report = validate_clinical_plausibility(
+        patients,
+        claims,
+        diagnoses,
+        procedures,
+        drugs,
+        dpc,
+    )
+    row = report[report["check"] == "age-diagnosis compatibility"].iloc[0]
+
+    assert row["status"] == expected_status
+    assert int(row["denominator"]) == 1
+    assert int(row["rows_failed"]) == expected_failed
+    assert int(row["numerator"]) == 1 - expected_failed
+    if expected_failed:
+        assert "neonatal_diagnoses_age_limited" in row["failed_rule_id"]
+        assert f'"age_at_diagnosis": "{claim_age}"' in row["example_rows"]
+
+
+def test_missing_claim_age_fails_closed_for_strict_age_validation():
+    patients, claims, diagnoses, procedures, drugs, dpc = _base_tables()
+    claims["patient_age_at_claim"] = None
+    diagnoses.loc[0, "icd10_code"] = "P071"
+
+    report = validate_clinical_plausibility(
+        patients,
+        claims,
+        diagnoses,
+        procedures,
+        drugs,
+        dpc,
+    )
+    context_row = report[
+        report["check"] == "diagnosis age context completeness"
+    ].iloc[0]
+    compatibility_row = report[
+        report["check"] == "age-diagnosis compatibility"
+    ].iloc[0]
+
+    assert context_row["status"] == "FAIL"
+    assert int(context_row["rows_failed"]) == 1
+    assert compatibility_row["status"] == "FAIL"
+    assert "neonatal_diagnoses_age_limited" in compatibility_row["failed_rule_id"]
+
+
+def test_absent_claim_age_column_fails_closed_in_strict_mode():
+    patients, claims, diagnoses, procedures, drugs, dpc = _base_tables()
+    claims = claims.drop(columns=["patient_age_at_claim"])
+    diagnoses.loc[0, "icd10_code"] = "P071"
+
+    report = validate_clinical_plausibility(
+        patients,
+        claims,
+        diagnoses,
+        procedures,
+        drugs,
+        dpc,
+    )
+
+    context_row = report[
+        report["check"] == "diagnosis age context completeness"
+    ].iloc[0]
+    assert context_row["status"] == "FAIL"
+    assert int(context_row["rows_failed"]) == 1
+
+
+def test_claim_age_is_reconciled_to_claim_year_and_birth_year():
+    patients, claims, diagnoses, procedures, drugs, dpc = _base_tables()
+    patients["birth_year"] = 2000
+    claims["claim_date"] = "2026-01-01"
+    claims["patient_age_at_claim"] = 1
+    diagnoses.loc[0, "icd10_code"] = "P071"
+
+    report = validate_clinical_plausibility(
+        patients,
+        claims,
+        diagnoses,
+        procedures,
+        drugs,
+        dpc,
+    )
+    temporal_row = report[
+        report["check"] == "claim age temporal consistency"
+    ].iloc[0]
+
+    assert temporal_row["status"] == "FAIL"
+    assert int(temporal_row["rows_failed"]) == 1

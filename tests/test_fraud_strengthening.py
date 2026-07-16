@@ -68,6 +68,7 @@ def _assert_one_primary(diagnoses: pd.DataFrame, claim_ids) -> None:
 def _assert_claim_temporal_integrity(run_dir) -> None:
     claims = pd.read_csv(run_dir / "fraud_injected" / "claims.csv", dtype={"episode_id": "string"})
     episodes = pd.read_csv(run_dir / "fraud_injected" / "episodes.csv", dtype={"episode_id": "string"})
+    patients = pd.read_csv(run_dir / "fraud_injected" / "patients.csv", dtype={"patient_id": "string"})
     claims["claim_date"] = pd.to_datetime(claims["claim_date"], errors="coerce")
     claims["_sequence"] = pd.to_numeric(claims["claim_sequence_in_episode"], errors="coerce")
     episode_dates = episodes[["episode_id", "episode_start_date", "episode_end_date"]].copy()
@@ -82,6 +83,124 @@ def _assert_claim_temporal_integrity(run_dir) -> None:
         if (group["_sequence"].dropna().diff().dropna() < 0).any():
             bad_episodes.append(str(episode_id))
     assert bad_episodes == []
+
+    if "patient_age_at_claim" in claims.columns:
+        age_context = claims.merge(
+            patients[["patient_id", "birth_year"]],
+            on="patient_id",
+            how="left",
+            validate="many_to_one",
+        )
+        expected_age = age_context["claim_date"].dt.year - pd.to_numeric(age_context["birth_year"])
+        assert pd.to_numeric(age_context["patient_age_at_claim"]).eq(expected_age).all()
+    if "patient_age_at_episode" in episodes.columns:
+        episode_age_context = episodes.merge(
+            patients[["patient_id", "birth_year"]],
+            on="patient_id",
+            how="left",
+            validate="many_to_one",
+        )
+        start_year = pd.to_datetime(
+            episode_age_context["episode_start_date"],
+            errors="coerce",
+        ).dt.year
+        expected_episode_age = start_year - pd.to_numeric(
+            episode_age_context["birth_year"]
+        )
+        assert pd.to_numeric(episode_age_context["patient_age_at_episode"]).eq(
+            expected_episode_age
+        ).all()
+
+
+def test_fraud_date_shift_recomputes_year_grain_claim_age():
+    engine = FraudInjectionEngine.__new__(FraudInjectionEngine)
+    claim = {
+        "claim_id": "CL1",
+        "patient_id": "P1",
+        "claim_date": "2024-12-31",
+        "claim_month": 12,
+        "claim_year": 2024,
+        "patient_age_at_claim": 64,
+        "service_month": "2024-12",
+        "submission_month": "2025-01",
+    }
+    tables = {
+        "patients": pd.DataFrame([{"patient_id": "P1", "birth_year": 1960}]),
+    }
+
+    engine._set_claim_date_fields(claim, pd.Timestamp("2025-01-02"), tables)
+
+    assert claim["claim_date"] == "2025-01-02"
+    assert claim["claim_month"] == 1
+    assert claim["claim_year"] == 2025
+    assert claim["patient_age_at_claim"] == 65
+    assert claim["service_month"] == "2025-01"
+    assert claim["submission_month"] == "2025-02"
+
+
+def test_fraud_date_shift_fails_without_unique_patient_birth_year():
+    engine = FraudInjectionEngine.__new__(FraudInjectionEngine)
+    claim = {
+        "patient_id": "P1",
+        "claim_date": "2024-12-31",
+        "patient_age_at_claim": 64,
+    }
+    tables = {"patients": pd.DataFrame([{"patient_id": "P2", "birth_year": 1960}])}
+
+    with pytest.raises(ValueError, match="exactly one matching patient birth year"):
+        engine._set_claim_date_fields(claim, pd.Timestamp("2025-01-02"), tables)
+
+
+def test_shifted_insert_rejects_neonatal_diagnosis_after_age_boundary():
+    engine = FraudInjectionEngine.__new__(FraudInjectionEngine)
+    diagnoses = pd.DataFrame(
+        [
+            {
+                "claim_id": "CL1",
+                "diagnosis_role": "PRIMARY",
+                "icd10_code": "P071",
+            }
+        ]
+    )
+
+    assert engine._diagnoses_age_compatible(
+        {"patient_age_at_claim": 1},
+        diagnoses,
+    )
+    assert not engine._diagnoses_age_compatible(
+        {"patient_age_at_claim": 2},
+        diagnoses,
+    )
+    assert not engine._diagnoses_age_compatible({}, diagnoses)
+
+
+def test_episode_position_changes_only_after_insert_is_accepted():
+    engine = FraudInjectionEngine.__new__(FraudInjectionEngine)
+    engine._episode_position_index = {
+        "E1": {
+            "max_claim_date": pd.Timestamp("2024-12-31"),
+            "max_sequence": 1,
+        }
+    }
+    tables = {"claims": pd.DataFrame()}
+
+    new_date, new_sequence = engine._next_episode_claim_position(
+        tables,
+        [],
+        "E1",
+        pd.Timestamp("2024-12-31"),
+        1,
+    )
+
+    assert engine._episode_position_index["E1"]["max_sequence"] == 1
+    assert engine._episode_position_index["E1"]["max_claim_date"] == pd.Timestamp(
+        "2024-12-31"
+    )
+    engine._register_episode_claim_position("E1", new_date, new_sequence)
+    assert engine._episode_position_index["E1"]["max_sequence"] == 2
+    assert engine._episode_position_index["E1"]["max_claim_date"] == pd.Timestamp(
+        "2025-01-01"
+    )
 
 
 def test_fraud_injection_plan_created(synthetic_dir):
@@ -395,6 +514,12 @@ def test_provider_collusion_uses_only_claims_with_billable_children():
     engine._audit_rows = []
     engine._claim_mutation_counts = {}
     tables = {
+        "patients": pd.DataFrame(
+            [
+                {"patient_id": "P1", "birth_year": 1990},
+                {"patient_id": "P2", "birth_year": 1990},
+            ]
+        ),
         "providers": pd.DataFrame(
             [
                 {"provider_id": "H1", "prefecture": "Tokyo"},
@@ -404,14 +529,14 @@ def test_provider_collusion_uses_only_claims_with_billable_children():
         ),
         "episodes": pd.DataFrame(
             [
-                {"episode_id": "E1", "patient_id": "P1", "provider_id": "H1", "episode_start_date": "2026-01-01", "episode_end_date": "2026-01-01"},
-                {"episode_id": "E2", "patient_id": "P2", "provider_id": "H2", "episode_start_date": "2026-01-02", "episode_end_date": "2026-01-02"},
+                {"episode_id": "E1", "patient_id": "P1", "provider_id": "H1", "episode_start_date": "2026-01-01", "episode_end_date": "2026-01-01", "patient_age_at_episode": 36},
+                {"episode_id": "E2", "patient_id": "P2", "provider_id": "H2", "episode_start_date": "2026-01-02", "episode_end_date": "2026-01-02", "patient_age_at_episode": 36},
             ]
         ),
         "claims": pd.DataFrame(
             [
-                {"claim_id": "CL1", "episode_id": "E1", "patient_id": "P1", "provider_id": "H1", "claim_date": "2026-01-01", "claim_type": "followup", "claim_sequence_in_episode": 1, "total_points": 10.0},
-                {"claim_id": "CL2", "episode_id": "E2", "patient_id": "P2", "provider_id": "H2", "claim_date": "2026-01-02", "claim_type": "followup", "claim_sequence_in_episode": 1, "total_points": 25.0},
+                {"claim_id": "CL1", "episode_id": "E1", "patient_id": "P1", "provider_id": "H1", "claim_date": "2026-01-01", "patient_age_at_claim": 36, "claim_type": "followup", "claim_sequence_in_episode": 1, "total_points": 10.0},
+                {"claim_id": "CL2", "episode_id": "E2", "patient_id": "P2", "provider_id": "H2", "claim_date": "2026-01-02", "patient_age_at_claim": 36, "claim_type": "followup", "claim_sequence_in_episode": 1, "total_points": 25.0},
             ]
         ),
         "claim_diagnoses": pd.DataFrame(

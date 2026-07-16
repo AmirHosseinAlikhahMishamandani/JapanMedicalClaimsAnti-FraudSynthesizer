@@ -42,7 +42,7 @@ def _write_minimal_clean_run(destination):
         episode_id = f"E{index}"
         claim_id = f"CL{index:010d}"
         claim_date = f"2026-01-{index:02d}"
-        patient_rows.append({"patient_id": patient_id})
+        patient_rows.append({"patient_id": patient_id, "birth_year": 1990})
         episode_rows.append(
             {
                 "episode_id": episode_id,
@@ -50,6 +50,7 @@ def _write_minimal_clean_run(destination):
                 "provider_id": "H1",
                 "episode_start_date": claim_date,
                 "episode_end_date": claim_date,
+                "patient_age_at_episode": 36,
             }
         )
         claim_rows.append(
@@ -59,6 +60,7 @@ def _write_minimal_clean_run(destination):
                 "patient_id": patient_id,
                 "provider_id": "H1",
                 "claim_date": claim_date,
+                "patient_age_at_claim": 36,
                 "claim_type": "followup",
                 "care_setting": "outpatient",
                 "claim_sequence_in_episode": 1,
@@ -555,6 +557,64 @@ def test_near_duplicate_never_copies_a_previously_mutated_source(tmp_path, monke
         near["observed_claim_total_multiplier"]
         <= near["configured_amount_multiplier_upper_bound"]
     ).all()
+
+
+def test_near_duplicate_skips_copied_diagnosis_crossing_age_boundary(
+    tmp_path,
+    monkeypatch,
+):
+    _write_minimal_clean_run(tmp_path)
+    patients = pd.read_csv(tmp_path / "patients.csv")
+    patients.loc[patients["patient_id"] == "P1", "birth_year"] = 2023
+    patients.to_csv(tmp_path / "patients.csv", index=False)
+
+    episodes = pd.read_csv(tmp_path / "episodes.csv")
+    episode_mask = episodes["episode_id"] == "E1"
+    episodes.loc[episode_mask, ["episode_start_date", "episode_end_date"]] = "2024-12-31"
+    episodes.loc[episode_mask, "patient_age_at_episode"] = 1
+    episodes.to_csv(tmp_path / "episodes.csv", index=False)
+
+    claims = pd.read_csv(tmp_path / "claims.csv")
+    claim_mask = claims["claim_id"] == "CL0000000001"
+    claims.loc[claim_mask, "claim_date"] = "2024-12-31"
+    claims.loc[claim_mask, "patient_age_at_claim"] = 1
+    claims.loc[claim_mask, "primary_diagnosis_code"] = "P071"
+    claims.to_csv(tmp_path / "claims.csv", index=False)
+
+    diagnoses = pd.read_csv(tmp_path / "claim_diagnoses.csv")
+    diagnosis_mask = diagnoses["claim_id"] == "CL0000000001"
+    diagnoses.loc[diagnosis_mask, "diagnosis_code"] = "P071"
+    diagnoses.loc[diagnosis_mask, "icd10_code"] = "P071"
+    diagnoses.to_csv(tmp_path / "claim_diagnoses.csv", index=False)
+
+    procedures = pd.read_csv(tmp_path / "claim_procedures.csv")
+    procedures.loc[
+        procedures["claim_id"] == "CL0000000001",
+        "service_date",
+    ] = "2024-12-31"
+    procedures.to_csv(tmp_path / "claim_procedures.csv", index=False)
+
+    monkeypatch.setattr(
+        FraudInjectionEngine,
+        "_sample",
+        lambda self, frame, n: frame.head(min(int(n), len(frame))).copy(),
+    )
+    FraudInjectionEngine(
+        tmp_path,
+        config=_only_mechanism(
+            duplicate_near_claim_count=1,
+            duplicate_day_window=1,
+        ),
+    ).generate()
+
+    candidate_audit = pd.read_csv(tmp_path / "fraud_candidate_audit.csv")
+    skipped = candidate_audit[
+        candidate_audit["skip_reason"] == "copied_diagnosis_age_incompatible"
+    ]
+    assert set(skipped["claim_id"].astype(str)) == {"CL0000000001"}
+    fraud_episodes = pd.read_csv(tmp_path / "fraud_injected" / "episodes.csv")
+    source_episode = fraud_episodes[fraud_episodes["episode_id"] == "E1"].iloc[0]
+    assert source_episode["episode_end_date"] == "2024-12-31"
 
 
 def test_duplicate_therapeutic_class_enforces_full_claim_bound(tmp_path, monkeypatch):
