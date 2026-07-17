@@ -23,7 +23,12 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from japan_claims_anti_fraud.config import FraudConfig, GenerationConfig, MLConfig, ValidationConfig
+from japan_claims_anti_fraud.config import (
+    FraudConfig,
+    GenerationConfig,
+    MLConfig,
+    ValidationConfig,
+)
 from japan_claims_anti_fraud.comparators import build_marginal_generator_baseline
 from japan_claims_anti_fraud.experiments.aggregate_revision import (
     aggregate_primary_seed_results,
@@ -38,7 +43,9 @@ from japan_claims_anti_fraud.experiments.revision_orchestrator import (
     sensitivity_scenarios,
 )
 from japan_claims_anti_fraud.features.feature_mart_builder import FeatureMartBuilder
-from japan_claims_anti_fraud.generators.fraud_injection_engine import FraudInjectionEngine
+from japan_claims_anti_fraud.generators.fraud_injection_engine import (
+    FraudInjectionEngine,
+)
 from japan_claims_anti_fraud.generators.validation_engine import ValidationEngine
 from japan_claims_anti_fraud.ml.experiment_runner import run_experiment
 from japan_claims_anti_fraud.pipeline import (
@@ -55,7 +62,9 @@ from japan_claims_anti_fraud.pipeline import (
     run_pipeline_from_generation_config,
 )
 from japan_claims_anti_fraud.reporting.plots import write_experiment_report_pngs
-from japan_claims_anti_fraud.validation.reference_fidelity_runner import build_reference_fidelity_report
+from japan_claims_anti_fraud.validation.reference_fidelity_runner import (
+    build_reference_fidelity_report,
+)
 from japan_claims_anti_fraud.validation.readiness import build_readiness_report
 from japan_claims_anti_fraud.validation.validation_report import build_validation_report
 
@@ -92,7 +101,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--output-root", required=True)
     parser.add_argument("--project-root", default=str(ROOT))
-    parser.add_argument("--scenario", action="append", default=[], help="Run only explicitly named scenario(s).")
+    parser.add_argument(
+        "--scenario",
+        action="append",
+        default=[],
+        help="Run only explicitly named scenario(s).",
+    )
     parser.add_argument("--no-resume", action="store_true")
     args = parser.parse_args(argv)
 
@@ -103,10 +117,14 @@ def main(argv: list[str] | None = None) -> int:
     scenarios = list(all_scenarios)
     selected_names = set(args.scenario)
     if selected_names:
-        unknown = sorted(selected_names - {scenario.scenario_id for scenario in all_scenarios})
+        unknown = sorted(
+            selected_names - {scenario.scenario_id for scenario in all_scenarios}
+        )
         if unknown:
             parser.error(f"Unknown scenario(s): {unknown}")
-        scenarios = [scenario for scenario in scenarios if scenario.scenario_id in selected_names]
+        scenarios = [
+            scenario for scenario in scenarios if scenario.scenario_id in selected_names
+        ]
     output_root.mkdir(parents=True, exist_ok=True)
     _write_or_verify_execution_identity(output_root, execution_identity)
     plan = {
@@ -164,10 +182,16 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _stage_specs(project_root: Path) -> list[StageSpec]:
-    generation_base = GenerationConfig.from_yaml(project_root / "configs" / "manuscript_generation_v12.yaml")
+    generation_base = GenerationConfig.from_yaml(
+        project_root / "configs" / "manuscript_generation_v12.yaml"
+    )
     ml_base = MLConfig.from_yaml(project_root / "configs" / "ml_manuscript_v12.yaml")
-    validation_base = ValidationConfig.from_yaml(project_root / "configs" / "validation_config_v12.yaml")
-    execution_fingerprint = str(_revision_execution_identity(project_root)["fingerprint_sha256"])
+    validation_base = ValidationConfig.from_yaml(
+        project_root / "configs" / "validation_config_v12.yaml"
+    )
+    execution_fingerprint = str(
+        _revision_execution_identity(project_root)["fingerprint_sha256"]
+    )
 
     def generate(context):
         generation = replace(
@@ -200,7 +224,9 @@ def _stage_specs(project_root: Path) -> list[StageSpec]:
             "fraud_config": fraud.to_dict(),
             "ml_config": resolved_ml.to_dict(),
             "validation_config": validation_base.to_dict(),
-            "performance_report": _read_json_if_exists(context.staging_dir / "performance_report.json"),
+            "performance_report": _read_json_if_exists(
+                context.staging_dir / "performance_report.json"
+            ),
             "output_size_bytes": _directory_size(context.staging_dir),
         }
 
@@ -215,22 +241,32 @@ def _stage_specs(project_root: Path) -> list[StageSpec]:
         }
 
     def model(context):
-        feature_mart = context.completed_stage_dirs["features"] / "feature_mart_claim_level.csv"
+        feature_mart = (
+            context.completed_stage_dirs["features"] / "feature_mart_claim_level.csv"
+        )
         config = replace(ml_base, random_seed=context.scenario.seed)
         config.to_yaml(context.staging_dir / "resolved_ml_config.yaml")
         manifest = run_experiment(
             feature_mart,
             context.staging_dir,
             config,
-            final_test_ledger_path=context.scenario_dir / "checkpoints" / "final_test_access.json",
+            final_test_ledger_path=context.scenario_dir
+            / "checkpoints"
+            / "final_test_access.json",
         )
-        return {"experiment_manifest": manifest, "output_size_bytes": _directory_size(context.staging_dir)}
+        return {
+            "experiment_manifest": manifest,
+            "output_size_bytes": _directory_size(context.staging_dir),
+        }
 
     def report(context):
         model_dir = context.completed_stage_dirs["model"]
         _copy_report_sources(model_dir, context.staging_dir)
         written = write_experiment_report_pngs(context.staging_dir)
-        return {"figure_count": len(written), "figures": [path.name for path in written]}
+        return {
+            "figure_count": len(written),
+            "figures": [path.name for path in written],
+        }
 
     def readiness(context):
         _copy_readiness_sources(
@@ -245,12 +281,27 @@ def _stage_specs(project_root: Path) -> list[StageSpec]:
             source_evidence_root=context.completed_stage_dirs["generate"],
         )
         if result.get("readiness_status") != "PASS":
-            raise RuntimeError("Manuscript readiness gate failed; see staged readiness artifacts.")
+            raise RuntimeError(
+                "Manuscript readiness gate failed; see staged readiness artifacts."
+            )
         return result
 
     return [
-        StageSpec("generate", generate, minimum_free_gb=25, command_description="run_pipeline_from_generation_config", input_fingerprint=execution_fingerprint, seed_offsets=PRIMARY_GENERATION_SEED_OFFSETS),
-        StageSpec("features", features, minimum_free_gb=10, command_description="FeatureMartBuilder.build", input_fingerprint=execution_fingerprint),
+        StageSpec(
+            "generate",
+            generate,
+            minimum_free_gb=25,
+            command_description="run_pipeline_from_generation_config",
+            input_fingerprint=execution_fingerprint,
+            seed_offsets=PRIMARY_GENERATION_SEED_OFFSETS,
+        ),
+        StageSpec(
+            "features",
+            features,
+            minimum_free_gb=10,
+            command_description="FeatureMartBuilder.build",
+            input_fingerprint=execution_fingerprint,
+        ),
         StageSpec(
             "model",
             model,
@@ -260,8 +311,20 @@ def _stage_specs(project_root: Path) -> list[StageSpec]:
             seed_offsets=MODEL_SEED_OFFSETS,
             external_artifact_paths=("checkpoints/final_test_access.json",),
         ),
-        StageSpec("report", report, minimum_free_gb=1, command_description="write_experiment_report_pngs", input_fingerprint=execution_fingerprint),
-        StageSpec("readiness", readiness, minimum_free_gb=1, command_description="build_readiness_report(mode=manuscript)", input_fingerprint=execution_fingerprint),
+        StageSpec(
+            "report",
+            report,
+            minimum_free_gb=1,
+            command_description="write_experiment_report_pngs",
+            input_fingerprint=execution_fingerprint,
+        ),
+        StageSpec(
+            "readiness",
+            readiness,
+            minimum_free_gb=1,
+            command_description="build_readiness_report(mode=manuscript)",
+            input_fingerprint=execution_fingerprint,
+        ),
     ]
 
 
@@ -269,7 +332,9 @@ def _comparator_stage_specs(project_root: Path, output_root: Path) -> list[Stage
     """Run the controlled marginal baseline through the identical fraud/ML protocol."""
 
     ml_base = MLConfig.from_yaml(project_root / "configs" / "ml_manuscript_v12.yaml")
-    validation_base = ValidationConfig.from_yaml(project_root / "configs" / "validation_config_v12.yaml")
+    validation_base = ValidationConfig.from_yaml(
+        project_root / "configs" / "validation_config_v12.yaml"
+    )
     primary_binding = _validated_primary_source_binding(output_root)
     execution_fingerprint = _bound_fingerprint(
         str(_revision_execution_identity(project_root)["fingerprint_sha256"]),
@@ -279,7 +344,9 @@ def _comparator_stage_specs(project_root: Path, output_root: Path) -> list[Stage
 
     def generate(context):
         if _validated_primary_source_binding(output_root) != primary_binding:
-            raise RuntimeError("The bound primary comparator source changed after stage planning.")
+            raise RuntimeError(
+                "The bound primary comparator source changed after stage planning."
+            )
         started = time.perf_counter()
         stage_times: dict[str, float] = {}
         temporary_clean = context.staging_dir / ".marginal-clean-source"
@@ -294,12 +361,16 @@ def _comparator_stage_specs(project_root: Path, output_root: Path) -> list[Stage
             if path.is_file():
                 shutil.copy2(path, context.staging_dir / path.name)
         shutil.rmtree(temporary_clean)
-        stage_times["marginal_relational_permutation"] = time.perf_counter() - stage_started
+        stage_times["marginal_relational_permutation"] = (
+            time.perf_counter() - stage_started
+        )
 
         stage_started = time.perf_counter()
         n_claims = _csv_row_count(context.staging_dir / "claims.csv")
         fraud = replace(
-            FraudConfig.from_yaml(project_root / "configs" / "manuscript_fraud_v12.yaml"),
+            FraudConfig.from_yaml(
+                project_root / "configs" / "manuscript_fraud_v12.yaml"
+            ),
             seed=context.scenario.seed + 8,
             target_fraud_rate=context.scenario.requested_mutation_event_rate,
             target_requested_mutation_event_rate=context.scenario.requested_mutation_event_rate,
@@ -339,7 +410,9 @@ def _comparator_stage_specs(project_root: Path, output_root: Path) -> list[Stage
             fast_mode=False,
             validation_config=validation_base,
         )
-        build_validation_report(clean_target, validation_clean / "validation_report_v2.json")
+        build_validation_report(
+            clean_target, validation_clean / "validation_report_v2.json"
+        )
 
         validation_injected = context.staging_dir / "validation_injected"
         _, _, injected_validation_manifest = ValidationEngine(
@@ -360,14 +433,20 @@ def _comparator_stage_specs(project_root: Path, output_root: Path) -> list[Stage
             fast_mode=False,
             validation_config=validation_base,
         )
-        build_validation_report(target, validation_injected / "validation_report_v2.json")
-        _copy_validation_compatibility_artifacts(validation_injected, context.staging_dir)
+        build_validation_report(
+            target, validation_injected / "validation_report_v2.json"
+        )
+        _copy_validation_compatibility_artifacts(
+            validation_injected, context.staging_dir
+        )
         if (context.staging_dir / "reference_fidelity_report.csv").exists():
             shutil.copy2(
                 context.staging_dir / "reference_fidelity_report.csv",
                 context.staging_dir / "fidelity_report.csv",
             )
-        stage_times["validation_and_reference_fidelity"] = time.perf_counter() - stage_started
+        stage_times["validation_and_reference_fidelity"] = (
+            time.perf_counter() - stage_started
+        )
         resolved_ml = replace(ml_base, random_seed=context.scenario.seed)
         upstream_fraud_gate = _write_upstream_fraud_gate(
             output_dir=context.staging_dir,
@@ -408,7 +487,9 @@ def _comparator_stage_specs(project_root: Path, output_root: Path) -> list[Stage
             json.dumps(performance, ensure_ascii=False, indent=2), encoding="utf-8"
         )
         generation_config = replace(
-            GenerationConfig.from_yaml(project_root / "configs" / "manuscript_generation_v12.yaml"),
+            GenerationConfig.from_yaml(
+                project_root / "configs" / "manuscript_generation_v12.yaml"
+            ),
             n_patients=context.scenario.n_patients,
             n_episodes=context.scenario.n_episodes,
             seed=context.scenario.seed,
@@ -446,22 +527,32 @@ def _comparator_stage_specs(project_root: Path, output_root: Path) -> list[Stage
         }
 
     def model(context):
-        feature_mart = context.completed_stage_dirs["features"] / "feature_mart_claim_level.csv"
+        feature_mart = (
+            context.completed_stage_dirs["features"] / "feature_mart_claim_level.csv"
+        )
         config = replace(ml_base, random_seed=context.scenario.seed)
         config.to_yaml(context.staging_dir / "resolved_ml_config.yaml")
         manifest = run_experiment(
             feature_mart,
             context.staging_dir,
             config,
-            final_test_ledger_path=context.scenario_dir / "checkpoints" / "final_test_access.json",
+            final_test_ledger_path=context.scenario_dir
+            / "checkpoints"
+            / "final_test_access.json",
         )
-        return {"experiment_manifest": manifest, "output_size_bytes": _directory_size(context.staging_dir)}
+        return {
+            "experiment_manifest": manifest,
+            "output_size_bytes": _directory_size(context.staging_dir),
+        }
 
     def report(context):
         model_dir = context.completed_stage_dirs["model"]
         _copy_report_sources(model_dir, context.staging_dir)
         written = write_experiment_report_pngs(context.staging_dir)
-        return {"figure_count": len(written), "figures": [path.name for path in written]}
+        return {
+            "figure_count": len(written),
+            "figures": [path.name for path in written],
+        }
 
     def readiness(context):
         _copy_readiness_sources(
@@ -476,12 +567,27 @@ def _comparator_stage_specs(project_root: Path, output_root: Path) -> list[Stage
             source_evidence_root=context.completed_stage_dirs["generate"],
         )
         if result.get("readiness_status") != "PASS":
-            raise RuntimeError("Comparator manuscript readiness gate failed; see staged artifacts.")
+            raise RuntimeError(
+                "Comparator manuscript readiness gate failed; see staged artifacts."
+            )
         return result
 
     return [
-        StageSpec("generate", generate, minimum_free_gb=25, command_description="clinically stratified marginal comparator plus identical fraud protocol", input_fingerprint=execution_fingerprint, seed_offsets=COMPARATOR_GENERATION_SEED_OFFSETS),
-        StageSpec("features", features, minimum_free_gb=10, command_description="FeatureMartBuilder.build", input_fingerprint=execution_fingerprint),
+        StageSpec(
+            "generate",
+            generate,
+            minimum_free_gb=25,
+            command_description="clinically stratified marginal comparator plus identical fraud protocol",
+            input_fingerprint=execution_fingerprint,
+            seed_offsets=COMPARATOR_GENERATION_SEED_OFFSETS,
+        ),
+        StageSpec(
+            "features",
+            features,
+            minimum_free_gb=10,
+            command_description="FeatureMartBuilder.build",
+            input_fingerprint=execution_fingerprint,
+        ),
         StageSpec(
             "model",
             model,
@@ -491,8 +597,20 @@ def _comparator_stage_specs(project_root: Path, output_root: Path) -> list[Stage
             seed_offsets=MODEL_SEED_OFFSETS,
             external_artifact_paths=("checkpoints/final_test_access.json",),
         ),
-        StageSpec("report", report, minimum_free_gb=1, command_description="write_experiment_report_pngs", input_fingerprint=execution_fingerprint),
-        StageSpec("readiness", readiness, minimum_free_gb=1, command_description="build_readiness_report(mode=manuscript)", input_fingerprint=execution_fingerprint),
+        StageSpec(
+            "report",
+            report,
+            minimum_free_gb=1,
+            command_description="write_experiment_report_pngs",
+            input_fingerprint=execution_fingerprint,
+        ),
+        StageSpec(
+            "readiness",
+            readiness,
+            minimum_free_gb=1,
+            command_description="build_readiness_report(mode=manuscript)",
+            input_fingerprint=execution_fingerprint,
+        ),
     ]
 
 
@@ -517,7 +635,10 @@ def _legacy_scenario() -> ScenarioSpec:
         requested_mutation_event_rate=0.03,
         composition_id="equal_allocation",
         generator_mode="legacy",
-        metadata={"required_for_legacy_reproducibility": True, "primary_evidence": False},
+        metadata={
+            "required_for_legacy_reproducibility": True,
+            "primary_evidence": False,
+        },
     )
 
 
@@ -548,11 +669,14 @@ def _all_scenarios() -> list[ScenarioSpec]:
 
 
 def _aggregate_primary_if_complete(output_root: Path) -> dict[str, object]:
-    primary_dirs = [output_root / scenario.scenario_id for scenario in primary_seed_scenarios()]
+    primary_dirs = [
+        output_root / scenario.scenario_id for scenario in primary_seed_scenarios()
+    ]
     incomplete = [
         directory.name
         for directory in primary_dirs
-        if _read_json_if_exists(directory / "scenario_completion.json").get("status") != "COMPLETE"
+        if _read_json_if_exists(directory / "scenario_completion.json").get("status")
+        != "COMPLETE"
     ]
     status_path = output_root / "primary_seed_aggregation_status.json"
     if incomplete:
@@ -582,7 +706,9 @@ def _copy_report_sources(source: Path, destination: Path) -> None:
         shutil.copy2(path, destination / path.name)
 
 
-def _copy_readiness_sources(generation: Path, features: Path, model: Path, destination: Path) -> None:
+def _copy_readiness_sources(
+    generation: Path, features: Path, model: Path, destination: Path
+) -> None:
     destination.mkdir(parents=True, exist_ok=True)
     for scope in ["validation_clean", "validation_injected"]:
         source_scope = generation / scope
@@ -642,8 +768,43 @@ def _revision_execution_identity(project_root: Path) -> dict[str, object]:
     """Hash every code, configuration, and public-reference input used by v12."""
 
     project_root = Path(project_root).resolve()
+    clean_scope = [
+        "src",
+        "configs",
+        "data",
+        "scripts",
+        "tests",
+        "pyproject.toml",
+        "requirements.txt",
+        "requirements-dev.txt",
+    ]
+    status = subprocess.run(
+        [
+            "git",
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+            "--",
+            *clean_scope,
+        ],
+        cwd=project_root,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if status.returncode != 0 or status.stdout.strip():
+        raise RuntimeError(
+            "Revision execution requires a clean, committed src/configs/data/scripts/tests/dependency scope: "
+            f"{status.stdout.strip() or status.stderr.strip()}"
+        )
     paths: set[Path] = set()
-    for directory in [project_root / "src", project_root / "configs", project_root / "data"]:
+    for directory in [
+        project_root / "src",
+        project_root / "configs",
+        project_root / "data",
+        project_root / "scripts",
+        project_root / "tests",
+    ]:
         if directory.exists():
             paths.update(
                 path
@@ -654,7 +815,6 @@ def _revision_execution_identity(project_root: Path) -> dict[str, object]:
                 and path.name != ".DS_Store"
             )
     for relative in [
-        "scripts/run_revision_experiments.py",
         "pyproject.toml",
         "requirements.txt",
         "requirements-dev.txt",
@@ -664,8 +824,7 @@ def _revision_execution_identity(project_root: Path) -> dict[str, object]:
             paths.add(path)
 
     file_hashes = {
-        str(path.relative_to(project_root)): _sha256(path)
-        for path in sorted(paths)
+        str(path.relative_to(project_root)): _sha256(path) for path in sorted(paths)
     }
     packages = [
         "numpy",
@@ -681,6 +840,7 @@ def _revision_execution_identity(project_root: Path) -> dict[str, object]:
         "catboost",
         "joblib",
         "psutil",
+        "pypdf",
     ]
     dependency_versions: dict[str, str] = {}
     for package in packages:
@@ -693,7 +853,9 @@ def _revision_execution_identity(project_root: Path) -> dict[str, object]:
         for distribution in importlib.metadata.distributions()
         if str(distribution.metadata.get("Name", "")).strip()
     }
-    installed_distribution_versions = dict(sorted(installed_distribution_versions.items()))
+    installed_distribution_versions = dict(
+        sorted(installed_distribution_versions.items())
+    )
     identity: dict[str, object] = {
         "schema_version": "revision-execution-identity-v2",
         "git_commit": _git_revision(project_root, "HEAD"),
@@ -704,8 +866,12 @@ def _revision_execution_identity(project_root: Path) -> dict[str, object]:
         "installed_distribution_versions": installed_distribution_versions,
         "input_file_sha256": file_hashes,
     }
-    canonical = json.dumps(identity, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    identity["fingerprint_sha256"] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    canonical = json.dumps(
+        identity, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    )
+    identity["fingerprint_sha256"] = hashlib.sha256(
+        canonical.encode("utf-8")
+    ).hexdigest()
     return identity
 
 
@@ -721,7 +887,9 @@ def _git_revision(project_root: Path, revision: str) -> str:
     return value if result.returncode == 0 and value else "UNAVAILABLE"
 
 
-def _write_or_verify_execution_identity(output_root: Path, identity: dict[str, object]) -> None:
+def _write_or_verify_execution_identity(
+    output_root: Path, identity: dict[str, object]
+) -> None:
     path = output_root / "execution_identity.json"
     if path.exists():
         existing = json.loads(path.read_text(encoding="utf-8"))
@@ -736,7 +904,9 @@ def _write_or_verify_execution_identity(output_root: Path, identity: dict[str, o
 
 def _write_json_atomic(path: Path, payload: dict[str, object]) -> None:
     temporary = path.with_name(f".{path.name}.tmp")
-    temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
     temporary.replace(path)
 
 
@@ -760,12 +930,16 @@ def _validated_primary_source_binding(output_root: Path) -> dict[str, object]:
     actual_tree = _tree_hashes(generation_dir)
     declared_tree = checkpoint.get("output_hashes", {})
     if actual_tree != declared_tree:
-        raise RuntimeError("The primary generation tree no longer matches its checkpoint hashes.")
+        raise RuntimeError(
+            "The primary generation tree no longer matches its checkpoint hashes."
+        )
     completion_checkpoint_hashes = completion.get("stage_checkpoint_sha256", {})
     if not isinstance(completion_checkpoint_hashes, dict) or str(
         completion_checkpoint_hashes.get("generate", "")
     ) != _sha256(checkpoint_path):
-        raise RuntimeError("The primary completion does not bind the current generation checkpoint.")
+        raise RuntimeError(
+            "The primary completion does not bind the current generation checkpoint."
+        )
     required_clean_tables = [
         "patients.csv",
         "providers.csv",
@@ -788,7 +962,9 @@ def _validated_primary_source_binding(output_root: Path) -> dict[str, object]:
         "scenario_id": "primary_seed_202604",
         "scenario_completion_sha256": _sha256(completion_path),
         "generate_checkpoint_sha256": _sha256(checkpoint_path),
-        "generate_tree_sha256": hashlib.sha256(tree_canonical.encode("utf-8")).hexdigest(),
+        "generate_tree_sha256": hashlib.sha256(
+            tree_canonical.encode("utf-8")
+        ).hexdigest(),
         "clean_source_table_sha256": table_hashes,
     }
 

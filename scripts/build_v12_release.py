@@ -14,7 +14,9 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from japan_claims_anti_fraud.release_builder import build_manuscript_revision_release
+from japan_claims_anti_fraud.release_builder import (
+    build_manuscript_revision_release_twice,
+)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -27,7 +29,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--revision-id", required=True)
     args = parser.parse_args(argv)
 
-    result = build_manuscript_revision_release(
+    result = build_manuscript_revision_release_twice(
         args.project_root,
         args.output_root,
         args.artifact_registry,

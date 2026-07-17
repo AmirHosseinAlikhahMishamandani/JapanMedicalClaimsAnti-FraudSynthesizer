@@ -4,23 +4,40 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from pathlib import Path
 
 import pandas as pd
 
-from japan_claims_anti_fraud.validation.billing_consistency import validate_billing_consistency
-from japan_claims_anti_fraud.validation.clinical_plausibility import validate_clinical_plausibility
+from japan_claims_anti_fraud.validation.billing_consistency import (
+    validate_billing_consistency,
+)
+from japan_claims_anti_fraud.validation.clinical_plausibility import (
+    validate_clinical_plausibility,
+)
 from japan_claims_anti_fraud.validation.fraud_validation import validate_fraud
 from japan_claims_anti_fraud.validation.graph_validation import validate_graph_edges
 from japan_claims_anti_fraud.validation.privacy_validation import privacy_report
 from japan_claims_anti_fraud.validation.structural_validation import validate_structure
-from japan_claims_anti_fraud.validation.temporal_validation import validate_temporal_consistency
+from japan_claims_anti_fraud.validation.temporal_validation import (
+    validate_temporal_consistency,
+)
 
 
-def build_validation_report(run_dir: str | Path, output_json: str | Path | None = None) -> dict[str, object]:
+def build_validation_report(
+    run_dir: str | Path, output_json: str | Path | None = None
+) -> dict[str, object]:
     run_dir = Path(run_dir)
-    tables = {path.stem: pd.read_csv(path) for path in run_dir.glob("*.csv") if path.name not in {"validation_report.csv", "distribution_summary.csv"}}
-    dataset_kind = "fraud_injected" if "fraud_labels" in tables and not tables["fraud_labels"].empty else "clean"
+    tables = {
+        path.stem: pd.read_csv(path)
+        for path in run_dir.glob("*.csv")
+        if path.name not in {"validation_report.csv", "distribution_summary.csv"}
+    }
+    dataset_kind = (
+        "fraud_injected"
+        if "fraud_labels" in tables and not tables["fraud_labels"].empty
+        else "clean"
+    )
     provider_linkage = _resolve_provider_linkage_evidence(run_dir, tables)
     reports = [
         validate_structure(tables),
@@ -32,17 +49,30 @@ def build_validation_report(run_dir: str | Path, output_json: str | Path | None 
             fraud_labels=tables.get("fraud_labels"),
         ),
         validate_clinical_plausibility(
-            tables["patients"], tables["claims"], tables["claim_diagnoses"],
-            tables["claim_procedures"], tables["claim_drugs"], tables["claim_dpc"],
+            tables["patients"],
+            tables["claims"],
+            tables["claim_diagnoses"],
+            tables["claim_procedures"],
+            tables["claim_drugs"],
+            tables["claim_dpc"],
             strict_age=True,
             fraud_labels=tables.get("fraud_labels"),
         ),
         validate_temporal_consistency(tables["claims"], tables["episodes"]),
     ]
     if "provider_patient_edges" in tables:
-        reports.append(validate_graph_edges(tables["provider_patient_edges"], tables["claims"]))
+        reports.append(
+            validate_graph_edges(tables["provider_patient_edges"], tables["claims"])
+        )
     if "fraud_labels" in tables and "fraud_mutation_audit" in tables:
-        reports.append(validate_fraud(tables["fraud_labels"], tables["fraud_mutation_audit"], tables["claims"], plan=tables.get("fraud_injection_plan")))
+        reports.append(
+            validate_fraud(
+                tables["fraud_labels"],
+                tables["fraud_mutation_audit"],
+                tables["claims"],
+                plan=tables.get("fraud_injection_plan"),
+            )
+        )
     privacy = (
         privacy_report(
             tables["patients"],
@@ -54,7 +84,9 @@ def build_validation_report(run_dir: str | Path, output_json: str | Path | None 
         if "patients" in tables
         else pd.DataFrame()
     )
-    report_df = pd.concat([*reports, privacy.assign(family="privacy")], ignore_index=True, sort=False)
+    report_df = pd.concat(
+        [*reports, privacy.assign(family="privacy")], ignore_index=True, sort=False
+    )
     report_df = _apply_evidence_hierarchy(report_df)
     report_df["dataset_scope"] = dataset_kind
     if not privacy.empty:
@@ -68,17 +100,57 @@ def build_validation_report(run_dir: str | Path, output_json: str | Path | None 
         "checks": report_df.to_dict(orient="records"),
         "privacy": privacy.to_dict(orient="records"),
     }
+    result = _strict_json_value(result)
     if output_json is not None:
         output_json = Path(output_json)
         output_json.parent.mkdir(parents=True, exist_ok=True)
-        output_json.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
-        report_df.to_csv(output_json.with_suffix(".csv"), index=False, encoding="utf-8-sig")
-        _write_human_validation_report(report_df, result, output_json.with_suffix(".md"))
+        output_json.write_text(
+            json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False),
+            encoding="utf-8",
+        )
+        report_df.to_csv(
+            output_json.with_suffix(".csv"), index=False, encoding="utf-8-sig"
+        )
+        _write_human_validation_report(
+            report_df, result, output_json.with_suffix(".md")
+        )
         _write_domain_reports(report_df, output_json.parent, run_dir)
         if not privacy.empty:
-            privacy.to_csv(output_json.parent / "privacy_report.csv", index=False, encoding="utf-8-sig")
-            privacy.to_csv(output_json.parent / "privacy_validation_report.csv", index=False, encoding="utf-8-sig")
+            privacy.to_csv(
+                output_json.parent / "privacy_report.csv",
+                index=False,
+                encoding="utf-8-sig",
+            )
+            privacy.to_csv(
+                output_json.parent / "privacy_validation_report.csv",
+                index=False,
+                encoding="utf-8-sig",
+            )
     return result
+
+
+def _strict_json_value(value: object) -> object:
+    """Convert dataframe-derived scalars into standards-compliant JSON values."""
+
+    if isinstance(value, dict):
+        return {str(key): _strict_json_value(nested) for key, nested in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_strict_json_value(nested) for nested in value]
+    if value is None:
+        return None
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if hasattr(value, "item"):
+        try:
+            return _strict_json_value(value.item())
+        except (TypeError, ValueError):
+            pass
+    try:
+        if bool(pd.isna(value)):
+            return None
+    except (TypeError, ValueError):
+        pass
+    return value
 
 
 def _resolve_provider_linkage_evidence(
@@ -130,7 +202,10 @@ def _validated_provider_linkage_evidence(
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
-    if not isinstance(manifest, dict) or manifest.get("reference_scope") != "full_public_source":
+    if (
+        not isinstance(manifest, dict)
+        or manifest.get("reference_scope") != "full_public_source"
+    ):
         return None
 
     descriptors = {
@@ -157,11 +232,18 @@ def _validated_provider_linkage_evidence(
 
     try:
         evidence = pd.read_csv(diagnostics_path)
-        providers = pd.read_csv(provider_dir / "providers.csv", dtype={"provider_id": "string"})
+        providers = pd.read_csv(
+            provider_dir / "providers.csv", dtype={"provider_id": "string"}
+        )
         specialties = pd.read_csv(
             provider_dir / "provider_specialties.csv", dtype={"provider_id": "string"}
         )
-    except (OSError, UnicodeDecodeError, pd.errors.ParserError, pd.errors.EmptyDataError):
+    except (
+        OSError,
+        UnicodeDecodeError,
+        pd.errors.ParserError,
+        pd.errors.EmptyDataError,
+    ):
         return None
     if evidence.empty or providers.empty or specialties.empty:
         return None
@@ -218,10 +300,9 @@ def _csv_descriptor_matches(
     declared_name = descriptor.get("file")
     if declared_name is not None and declared_name != expected_name:
         return False
-    return (
-        _sha256_file(path) == str(descriptor["sha256"]).lower()
-        and _csv_row_count(path) == _descriptor_rows(descriptor)
-    )
+    return _sha256_file(path) == str(descriptor["sha256"]).lower() and _csv_row_count(
+        path
+    ) == _descriptor_rows(descriptor)
 
 
 def _available_source_reference_matches(source: object, manifest_dir: Path) -> bool:
@@ -231,17 +312,20 @@ def _available_source_reference_matches(source: object, manifest_dir: Path) -> b
     declared_name = source.get("file")
     if declared_name is None:
         return True
-    if not isinstance(declared_name, str) or not declared_name or Path(declared_name).name != declared_name:
+    if (
+        not isinstance(declared_name, str)
+        or not declared_name
+        or Path(declared_name).name != declared_name
+    ):
         return False
     project_root = Path(__file__).resolve().parents[3]
     candidates = [manifest_dir / declared_name, project_root / "data" / declared_name]
     existing = next((path for path in candidates if path.is_file()), None)
     if existing is None:
         return True
-    return (
-        _sha256_file(existing) == str(source["sha256"]).lower()
-        and _csv_row_count(existing) == _descriptor_rows(source)
-    )
+    return _sha256_file(existing) == str(source["sha256"]).lower() and _csv_row_count(
+        existing
+    ) == _descriptor_rows(source)
 
 
 def _provider_tables_are_consistent(
@@ -280,21 +364,34 @@ def _diagnostic_semantics_match_manifest(
     assert isinstance(source, dict)
     source_hash = str(source["sha256"]).lower()
     source_rows = _descriptor_rows(source)
-    scope_matches = evidence["reference_scope"].fillna("").astype(str).eq(
-        "full_public_source"
-    ).all()
-    hash_matches = evidence["source_reference_sha256"].fillna("").astype(str).str.lower().eq(
-        source_hash
-    ).all()
+    scope_matches = (
+        evidence["reference_scope"]
+        .fillna("")
+        .astype(str)
+        .eq("full_public_source")
+        .all()
+    )
+    hash_matches = (
+        evidence["source_reference_sha256"]
+        .fillna("")
+        .astype(str)
+        .str.lower()
+        .eq(source_hash)
+        .all()
+    )
     declared_rows = pd.to_numeric(evidence["source_reference_rows"], errors="coerce")
-    row_binding_matches = declared_rows.notna().all() and declared_rows.eq(source_rows).all()
+    row_binding_matches = (
+        declared_rows.notna().all() and declared_rows.eq(source_rows).all()
+    )
     expected_provider_rows = _descriptor_rows(manifest["synthetic_providers"])
     exact_rows = evidence[evidence["metric"].astype(str).isin(required_metrics)]
     denominators = pd.to_numeric(exact_rows["denominator"], errors="coerce")
-    denominator_matches = denominators.notna().all() and denominators.eq(
-        expected_provider_rows
-    ).all()
-    return bool(scope_matches and hash_matches and row_binding_matches and denominator_matches)
+    denominator_matches = (
+        denominators.notna().all() and denominators.eq(expected_provider_rows).all()
+    )
+    return bool(
+        scope_matches and hash_matches and row_binding_matches and denominator_matches
+    )
 
 
 def _csv_row_count(path: Path) -> int:
@@ -329,7 +426,9 @@ def _apply_evidence_hierarchy(report: pd.DataFrame) -> pd.DataFrame:
         "fraud": "fraud_plan_mutation_reconciliation",
         "privacy": "privacy_release_governance",
     }
-    default_class = family.map(lambda value: class_by_family.get(value, "internal_integrity"))
+    default_class = family.map(
+        lambda value: class_by_family.get(value, "internal_integrity")
+    )
     out["evidence_class"] = out["evidence_class"].fillna("").astype(str)
     out.loc[out["evidence_class"].eq(""), "evidence_class"] = default_class
     if "numerator" not in out.columns:
@@ -346,7 +445,9 @@ def _apply_evidence_hierarchy(report: pd.DataFrame) -> pd.DataFrame:
         errors="coerce",
     )
     inferred_denominator = denominator.where(denominator.notna(), checked)
-    inferred_denominator = inferred_denominator.where(inferred_denominator.notna(), failed)
+    inferred_denominator = inferred_denominator.where(
+        inferred_denominator.notna(), failed
+    )
     out["denominator"] = inferred_denominator.fillna(0).astype(int)
     inferred_numerator = (out["denominator"] - failed).clip(lower=0)
     out["numerator"] = pd.to_numeric(out["numerator"], errors="coerce").where(
@@ -356,15 +457,23 @@ def _apply_evidence_hierarchy(report: pd.DataFrame) -> pd.DataFrame:
     if "threshold" not in out.columns:
         out["threshold"] = ""
     out["threshold"] = out["threshold"].fillna("")
-    internal_threshold = out["threshold"].astype(str).eq("") & out["evidence_class"].str.startswith(
-        ("internal_", "fraud_plan_")
-    )
+    internal_threshold = out["threshold"].astype(str).eq("") & out[
+        "evidence_class"
+    ].str.startswith(("internal_", "fraud_plan_"))
     out.loc[internal_threshold, "threshold"] = 1.0
     if "value" not in out.columns:
         out["value"] = pd.NA
-    quantitative_value = pd.to_numeric(out.get("metric_value"), errors="coerce") if "metric_value" in out.columns else pd.Series(pd.NA, index=out.index)
-    fallback_value = out["numerator"].div(out["denominator"].where(out["denominator"].ne(0)))
-    quantitative_value = quantitative_value.where(quantitative_value.notna(), fallback_value)
+    quantitative_value = (
+        pd.to_numeric(out.get("metric_value"), errors="coerce")
+        if "metric_value" in out.columns
+        else pd.Series(pd.NA, index=out.index)
+    )
+    fallback_value = out["numerator"].div(
+        out["denominator"].where(out["denominator"].ne(0))
+    )
+    quantitative_value = quantitative_value.where(
+        quantitative_value.notna(), fallback_value
+    )
     missing_value = out["value"].isna()
     out.loc[missing_value, "value"] = quantitative_value.loc[missing_value]
     if "reference_source" not in out.columns:
@@ -381,16 +490,22 @@ def _apply_evidence_hierarchy(report: pd.DataFrame) -> pd.DataFrame:
         out["interpretation"] = ""
     out["interpretation"] = out["interpretation"].fillna("")
     empty = out["interpretation"].astype(str).eq("")
-    check = out.get("check", out.get("metric", pd.Series("validation check", index=out.index))).fillna("validation check")
+    check = out.get(
+        "check", out.get("metric", pd.Series("validation check", index=out.index))
+    ).fillna("validation check")
     out.loc[empty, "interpretation"] = check.loc[empty].map(
-        lambda value: f"Software-validation result for {value}; this does not by itself establish external realism."
+        lambda value: (
+            f"Software-validation result for {value}; this does not by itself establish external realism."
+        )
     )
     if "directly_targeted" not in out.columns:
         out["directly_targeted"] = False
     else:
-        out["directly_targeted"] = out["directly_targeted"].map(
-            lambda value: bool(value) if pd.notna(value) else False
-        ).astype(bool)
+        out["directly_targeted"] = (
+            out["directly_targeted"]
+            .map(lambda value: bool(value) if pd.notna(value) else False)
+            .astype(bool)
+        )
     return out
 
 
@@ -398,11 +513,19 @@ def _summary_counts(report_df: pd.DataFrame) -> dict[str, dict[str, int]]:
     summary: dict[str, dict[str, int]] = {}
     for column in ["status", "severity"]:
         if column in report_df.columns:
-            summary[column] = {str(k): int(v) for k, v in report_df[column].value_counts(dropna=False).sort_index().items()}
+            summary[column] = {
+                str(k): int(v)
+                for k, v in report_df[column]
+                .value_counts(dropna=False)
+                .sort_index()
+                .items()
+            }
     return summary
 
 
-def _write_human_validation_report(report_df: pd.DataFrame, result: dict[str, object], output_md: Path) -> None:
+def _write_human_validation_report(
+    report_df: pd.DataFrame, result: dict[str, object], output_md: Path
+) -> None:
     lines = [
         "# Validation Report",
         "",
@@ -417,14 +540,22 @@ def _write_human_validation_report(report_df: pd.DataFrame, result: dict[str, ob
     for row in report_df.to_dict(orient="records"):
         name = row.get("check") or row.get("check_name")
         severity = row.get("severity", "")
-        lines.append(f"- [{row.get('status')}] {row.get('family', row.get('category', 'validation'))}: {name} ({severity})")
+        lines.append(
+            f"- [{row.get('status')}] {row.get('family', row.get('category', 'validation'))}: {name} ({severity})"
+        )
     output_md.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def _write_domain_reports(report_df: pd.DataFrame, output_dir: Path, run_dir: Path) -> None:
+def _write_domain_reports(
+    report_df: pd.DataFrame, output_dir: Path, run_dir: Path
+) -> None:
     for family, family_df in report_df.groupby("family", dropna=False):
         name = str(family).replace(" ", "_").lower()
-        family_df.to_csv(output_dir / f"{name}_validation_report.csv", index=False, encoding="utf-8-sig")
+        family_df.to_csv(
+            output_dir / f"{name}_validation_report.csv",
+            index=False,
+            encoding="utf-8-sig",
+        )
     reference_fidelity = run_dir / "reference_fidelity_report.csv"
     if not reference_fidelity.exists():
         reference_fidelity = output_dir / "reference_fidelity_report.csv"
@@ -442,4 +573,8 @@ def _write_domain_reports(report_df: pd.DataFrame, output_dir: Path, run_dir: Pa
                 }
             ]
         )
-    statistical.to_csv(output_dir / "statistical_validation_report.csv", index=False, encoding="utf-8-sig")
+    statistical.to_csv(
+        output_dir / "statistical_validation_report.csv",
+        index=False,
+        encoding="utf-8-sig",
+    )
