@@ -19,7 +19,10 @@ from japan_claims_anti_fraud.ml.frozen_protocol import (
 )
 from japan_claims_anti_fraud.ml.topk_optimizer import top_k_indices
 from japan_claims_anti_fraud.ml.models import get_model, make_tabular_pipeline
-from japan_claims_anti_fraud.validation.readiness import _ml_artifact_checks
+from japan_claims_anti_fraud.validation.readiness import (
+    _exact_frozen_ablation_failures,
+    _ml_artifact_checks,
+)
 
 
 def _dated_feature_mart(days: int = 72, rows_per_day: int = 4) -> pd.DataFrame:
@@ -430,6 +433,88 @@ def test_frozen_experiment_selects_before_single_final_access(tmp_path):
         row for row in readiness_checks if row["check"].startswith("ml_eligibility_gate_scope_and_provenance:")
     )
     assert eligibility_check["status"] == "PASS"
+    exact_ablation_check = next(
+        row
+        for row in readiness_checks
+        if row["check"].startswith("ml_ablation_exact_frozen_schema:")
+    )
+    category_support_check = next(
+        row
+        for row in readiness_checks
+        if row["check"].startswith("ml_final_category_support_reconciles:")
+    )
+    assert exact_ablation_check["status"] == "PASS"
+    assert category_support_check["status"] == "PASS"
+
+    ablation_path = output / "ablation_metrics.csv"
+    original_ablation = ablation_path.read_bytes()
+    tampered_ablation = pd.read_csv(ablation_path)
+    all_features_mask = tampered_ablation["ablation_group"].eq("all_features")
+    tampered_ablation.loc[all_features_mask, "feature_count"] = frozen_features[
+        "feature_count"
+    ] + 1
+    tampered_ablation.loc[all_features_mask, "selected_features"] = json.dumps(
+        [*frozen_features["features"], "_source_index"]
+    )
+    tampered_ablation.to_csv(ablation_path, index=False)
+    tampered_freeze = json.loads(json.dumps(freeze))
+    tampered_freeze["declared_ablation_plan"]["metrics_sha256"] = _sha256(
+        ablation_path
+    )
+    semantic_failures = _exact_frozen_ablation_failures(
+        output,
+        tampered_freeze,
+        manifest,
+    )
+    assert any("schema_mismatch" in failure for failure in semantic_failures)
+    tampered_checks = []
+    _ml_artifact_checks(output, tampered_checks, "manuscript")
+    assert next(
+        row
+        for row in tampered_checks
+        if row["check"].startswith("ml_ablation_exact_frozen_schema:")
+    )["status"] == "FAIL"
+
+    legacy_ablation = tampered_ablation.drop(
+        columns=[
+            "frozen_feature_count",
+            "selected_features",
+            "exact_frozen_feature_schema",
+        ]
+    )
+    legacy_ablation.to_csv(ablation_path, index=False)
+    tampered_freeze["declared_ablation_plan"]["metrics_sha256"] = _sha256(
+        ablation_path
+    )
+    legacy_failures = _exact_frozen_ablation_failures(
+        output,
+        tampered_freeze,
+        manifest,
+    )
+    assert any("missing_columns" in failure for failure in legacy_failures)
+    ablation_path.write_bytes(original_ablation)
+
+    per_mechanism_path = output / "per_mechanism_metrics.csv"
+    tampered_categories = pd.read_csv(per_mechanism_path)
+    subtype_mask = tampered_categories["label_level"].eq("subtype")
+    tampered_categories.loc[subtype_mask, "status"] = "NO_FINAL_SUPPORT"
+    tampered_categories.loc[subtype_mask, "positive_claims"] = 0
+    tampered_categories.loc[subtype_mask, "label_source_column"] = ""
+    tampered_categories.loc[subtype_mask, "skip_reason"] = (
+        "no_subtype_label_column_available_in_final_feature_mart"
+    )
+    tampered_categories.to_csv(per_mechanism_path, index=False)
+    manifest_path = output / "experiment_manifest.json"
+    tampered_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    tampered_manifest["per_mechanism_metrics_sha256"] = _sha256(per_mechanism_path)
+    manifest_path.write_text(json.dumps(tampered_manifest), encoding="utf-8")
+    tampered_checks = []
+    _ml_artifact_checks(output, tampered_checks, "manuscript")
+    assert next(
+        row
+        for row in tampered_checks
+        if row["check"].startswith("ml_final_category_support_reconciles:")
+    )["status"] == "FAIL"
 
 
 def test_frozen_experiment_fails_before_training_when_subtype_metadata_is_missing(tmp_path):

@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from pathlib import Path
 
 import pandas as pd
 from japan_claims_anti_fraud.config import FraudConfig, MLConfig, ValidationConfig
 from japan_claims_anti_fraud.features.leakage_scanner import feature_columns, scan_feature_columns
+from japan_claims_anti_fraud.ml.frozen_protocol import (
+    CANONICAL_FRAUD_MECHANISMS,
+    CANONICAL_FRAUD_SUBTYPES_BY_MECHANISM,
+)
 
 
 MANUSCRIPT_KEY_FIDELITY_DIMENSIONS = {
@@ -1169,6 +1174,365 @@ def _manuscript_privacy_violations(privacy: pd.DataFrame) -> list[str]:
     return violations
 
 
+def _csv_boolean(value: object) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    normalized = str(value).strip().lower()
+    if normalized == "true":
+        return True
+    if normalized == "false":
+        return False
+    return None
+
+
+def _strict_integer(value: object) -> int | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(numeric) or not numeric.is_integer():
+        return None
+    return int(numeric)
+
+
+def _exact_frozen_ablation_failures(
+    ml_dir: Path,
+    freeze: dict[str, object],
+    manifest: dict[str, object],
+) -> list[str]:
+    failures: list[str] = []
+    frozen = _read_json_mapping(ml_dir / "frozen_feature_list.json")
+    raw_features = frozen.get("features")
+    features = raw_features if isinstance(raw_features, list) else []
+    if not features or any(not isinstance(value, str) or not value for value in features):
+        failures.append("frozen_feature_list:missing_or_invalid")
+        return failures
+    if len(features) != len(set(features)):
+        failures.append("frozen_feature_list:duplicates")
+    declared_count = _strict_integer(frozen.get("feature_count"))
+    manifest_count = _strict_integer(manifest.get("feature_count"))
+    if declared_count != len(features):
+        failures.append("frozen_feature_list:count")
+    if manifest_count != len(features):
+        failures.append("experiment_manifest:feature_count")
+    synthetic = pd.DataFrame({column: pd.Series([0.0]) for column in features})
+    leakage = scan_feature_columns(synthetic)
+    internal_metadata = sorted(column for column in features if column.startswith("_"))
+    forbidden_metadata = sorted(
+        set(features)
+        & {
+            "is_fraud",
+            "fraud_amount_yen",
+            "fraud_amount_points",
+            "fraud_type",
+            "fraud_type_label",
+            "fraud_subtype",
+            "fraud_subtype_label",
+            "claim_id",
+            "patient_id",
+            "provider_id",
+            "episode_id",
+        }
+    )
+    if not leakage.passed or internal_metadata or forbidden_metadata:
+        failures.append(
+            "frozen_feature_list:leakage_or_metadata="
+            + ",".join(
+                sorted(
+                    set(leakage.blocked_columns)
+                    | set(internal_metadata)
+                    | set(forbidden_metadata)
+                )
+            )
+        )
+
+    ablation_path = ml_dir / "ablation_metrics.csv"
+    try:
+        ablation = pd.read_csv(ablation_path)
+    except (OSError, pd.errors.EmptyDataError, pd.errors.ParserError):
+        failures.append("ablation_metrics:unreadable")
+        return failures
+    required_columns = {
+        "ablation_group",
+        "outer_fold",
+        "feature_count",
+        "frozen_feature_count",
+        "selected_features",
+        "exact_frozen_feature_schema",
+        "evaluation_scope",
+    }
+    missing_columns = sorted(required_columns - set(ablation.columns))
+    if missing_columns:
+        failures.append("ablation_metrics:missing_columns=" + ",".join(missing_columns))
+        return failures
+    plan = freeze.get("declared_ablation_plan")
+    if not isinstance(plan, dict) or not all(
+        [
+            plan.get("enabled") is True,
+            plan.get("declared_before_final_test_access") is True,
+            plan.get("executed_before_final_test_access") is True,
+            plan.get("evaluation_scope") == "development_temporal_outer_folds",
+            plan.get("metrics_sha256")
+            == (_sha256(ablation_path) if ablation_path.is_file() else None),
+        ]
+    ):
+        failures.append("declared_ablation_plan:not_enabled")
+        return failures
+    raw_expected_folds = plan.get("outer_fold_ids")
+    if not isinstance(raw_expected_folds, list) or not raw_expected_folds:
+        failures.append("declared_ablation_plan:missing_outer_folds")
+        return failures
+    parsed_expected_folds = [_strict_integer(value) for value in raw_expected_folds]
+    expected_fold_count = _strict_integer(plan.get("outer_fold_count"))
+    if any(value is None for value in parsed_expected_folds):
+        failures.append("declared_ablation_plan:invalid_outer_folds")
+        return failures
+    expected_folds = [int(value) for value in parsed_expected_folds if value is not None]
+    if expected_fold_count != len(expected_folds) or len(expected_folds) != len(
+        set(expected_folds)
+    ):
+        failures.append("declared_ablation_plan:outer_fold_count")
+    all_features = ablation.loc[
+        ablation["ablation_group"].astype(str).eq("all_features")
+    ]
+    parsed_observed_folds = [
+        _strict_integer(value) for value in all_features["outer_fold"]
+    ]
+    if any(value is None for value in parsed_observed_folds):
+        observed_folds: list[int] = []
+        failures.append("all_features:invalid_outer_fold")
+    else:
+        observed_folds = [
+            int(value) for value in parsed_observed_folds if value is not None
+        ]
+    if (
+        len(observed_folds) != len(set(observed_folds))
+        or sorted(observed_folds) != sorted(expected_folds)
+        or len(observed_folds) != len(expected_folds)
+    ):
+        failures.append("all_features:fold_coverage")
+    for row in all_features.itertuples(index=False):
+        fold = getattr(row, "outer_fold", "unknown")
+        try:
+            selected = json.loads(str(getattr(row, "selected_features")))
+        except (TypeError, json.JSONDecodeError):
+            selected = None
+        feature_count = _strict_integer(getattr(row, "feature_count"))
+        frozen_count = _strict_integer(getattr(row, "frozen_feature_count"))
+        exact_flag = _csv_boolean(getattr(row, "exact_frozen_feature_schema"))
+        scope = str(getattr(row, "evaluation_scope", ""))
+        if not all(
+            [
+                selected == features,
+                feature_count == len(features),
+                frozen_count == len(features),
+                exact_flag is True,
+                scope == "development_temporal_outer_fold",
+            ]
+        ):
+            failures.append(f"all_features:fold_{fold}:schema_mismatch")
+    return failures
+
+
+def _final_category_support_failures(
+    ml_dir: Path,
+    manifest: dict[str, object],
+    final_evidence: dict[str, object],
+) -> list[str]:
+    failures: list[str] = []
+    evidence_path = ml_dir / "final_test_partition_evidence.json"
+    metrics_path = ml_dir / "per_mechanism_metrics.csv"
+    if manifest.get("final_test_partition_evidence_sha256") != (
+        _sha256(evidence_path) if evidence_path.is_file() else None
+    ):
+        failures.append("manifest:final_partition_evidence_hash")
+    if manifest.get("per_mechanism_metrics_sha256") != (
+        _sha256(metrics_path) if metrics_path.is_file() else None
+    ):
+        failures.append("manifest:per_mechanism_metrics_hash")
+    try:
+        metrics = pd.read_csv(metrics_path)
+    except (OSError, pd.errors.EmptyDataError, pd.errors.ParserError):
+        failures.append("per_mechanism_metrics:unreadable")
+        return failures
+    required_columns = {
+        "label_level",
+        "label_source_column",
+        "label_value",
+        "canonical_taxonomy_member",
+        "configured_parent_mechanism",
+        "positive_claims",
+        "evaluation_scope",
+        "used_for_model_selection",
+        "status",
+        "skip_reason",
+        "pr_auc",
+        "roc_auc",
+        "precision_at_1pct",
+        "amount_recovered_at_1pct",
+    }
+    missing_columns = sorted(required_columns - set(metrics.columns))
+    if missing_columns:
+        failures.append("per_mechanism_metrics:missing_columns=" + ",".join(missing_columns))
+        return failures
+    partition = final_evidence.get("partition")
+    category_evidence = (
+        partition.get("evaluation_category_evidence", {})
+        if isinstance(partition, dict)
+        else {}
+    )
+    total_positives = (
+        _strict_integer(partition.get("positives")) if isinstance(partition, dict) else None
+    )
+    canonical = {
+        "mechanism": set(CANONICAL_FRAUD_MECHANISMS),
+        "subtype": {
+            subtype
+            for mechanism in CANONICAL_FRAUD_MECHANISMS
+            for subtype in CANONICAL_FRAUD_SUBTYPES_BY_MECHANISM[mechanism]
+        },
+    }
+    parents = {
+        subtype: mechanism
+        for mechanism, subtypes in CANONICAL_FRAUD_SUBTYPES_BY_MECHANISM.items()
+        for subtype in subtypes
+    }
+    preferred_sources = {
+        "mechanism": "fraud_type_label",
+        "subtype": "fraud_subtype_label",
+    }
+    for level in ["mechanism", "subtype"]:
+        raw_level_evidence = (
+            category_evidence.get(level, {})
+            if isinstance(category_evidence, dict)
+            else {}
+        )
+        if not isinstance(raw_level_evidence, dict):
+            failures.append(f"final_evidence:{level}:missing")
+            continue
+        sources = raw_level_evidence.get("source_columns")
+        counts = raw_level_evidence.get("category_positive_claim_counts")
+        if (
+            not isinstance(sources, list)
+            or preferred_sources[level] not in sources
+            or not isinstance(counts, dict)
+        ):
+            failures.append(f"final_evidence:{level}:source_or_counts")
+            continue
+        evidence_total = _strict_integer(raw_level_evidence.get("total_positive_claims"))
+        evidence_covered = _strict_integer(
+            raw_level_evidence.get("positive_claims_with_nonblank_label")
+        )
+        evidence_missing = _strict_integer(
+            raw_level_evidence.get("positive_claims_without_label")
+        )
+        nonfraud_labeled = _strict_integer(
+            raw_level_evidence.get("nonfraud_claims_with_nonblank_label")
+        )
+        parsed_counts = {
+            str(key): _strict_integer(value) for key, value in counts.items()
+        }
+        if any(
+            value is None
+            for value in [
+                evidence_total,
+                evidence_covered,
+                evidence_missing,
+                nonfraud_labeled,
+                *parsed_counts.values(),
+            ]
+        ):
+            failures.append(f"final_evidence:{level}:invalid_counts")
+            continue
+        normalized_counts = {
+            key: int(value) for key, value in parsed_counts.items() if value is not None
+        }
+        if (
+            evidence_total != total_positives
+            or evidence_covered != total_positives
+            or evidence_missing != 0
+            or nonfraud_labeled != 0
+            or any(value < 0 for value in normalized_counts.values())
+        ):
+            failures.append(f"final_evidence:{level}:coverage")
+        level_rows = metrics.loc[metrics["label_level"].astype(str).eq(level)].copy()
+        label_values = level_rows["label_value"].fillna("").astype(str).str.strip()
+        if label_values.duplicated().any() or (label_values == "").any():
+            failures.append(f"per_mechanism_metrics:{level}:duplicates_or_blank")
+            continue
+        expected_values = canonical[level] | set(normalized_counts)
+        if set(label_values) != expected_values:
+            failures.append(f"per_mechanism_metrics:{level}:category_universe")
+        for row in level_rows.itertuples(index=False):
+            value = str(getattr(row, "label_value")).strip()
+            expected_count = normalized_counts.get(value, 0)
+            observed_count = _strict_integer(getattr(row, "positive_claims"))
+            source_value = str(getattr(row, "label_source_column", "")).strip()
+            row_sources = {token for token in source_value.split("|") if token}
+            canonical_flag = _csv_boolean(getattr(row, "canonical_taxonomy_member"))
+            used_for_selection = _csv_boolean(getattr(row, "used_for_model_selection"))
+            scope = str(getattr(row, "evaluation_scope", ""))
+            status = str(getattr(row, "status", ""))
+            raw_reason = getattr(row, "skip_reason", "")
+            reason = "" if pd.isna(raw_reason) else str(raw_reason).strip()
+            parent = str(getattr(row, "configured_parent_mechanism", ""))
+            row_ok = all(
+                [
+                    observed_count == expected_count,
+                    bool(row_sources),
+                    row_sources.issubset(set(str(source) for source in sources)),
+                    preferred_sources[level] in row_sources,
+                    canonical_flag is (value in canonical[level]),
+                    used_for_selection is False,
+                    scope == "untouched_final_temporal_interval",
+                    level != "subtype" or parent == parents.get(value, ""),
+                ]
+            )
+            if expected_count > 0:
+                metric_values = pd.to_numeric(
+                    pd.Series(
+                        [
+                            getattr(row, "pr_auc"),
+                            getattr(row, "roc_auc"),
+                            getattr(row, "precision_at_1pct"),
+                            getattr(row, "amount_recovered_at_1pct"),
+                        ]
+                    ),
+                    errors="coerce",
+                )
+                metric_numbers = [float(metric) for metric in metric_values]
+                row_ok = (
+                    row_ok
+                    and status == "RUN"
+                    and reason == ""
+                    and all(math.isfinite(metric) for metric in metric_numbers)
+                    and all(0.0 <= metric <= 1.0 for metric in metric_numbers[:3])
+                    and metric_numbers[3] >= 0.0
+                )
+            else:
+                empty_metrics = all(
+                    pd.isna(getattr(row, column))
+                    for column in [
+                        "pr_auc",
+                        "roc_auc",
+                        "precision_at_1pct",
+                        "amount_recovered_at_1pct",
+                    ]
+                )
+                row_ok = (
+                    row_ok
+                    and status == "NO_FINAL_SUPPORT"
+                    and reason
+                    == "zero_positive_claims_for_category_in_opened_final_interval"
+                    and empty_metrics
+                )
+            if not row_ok:
+                failures.append(f"per_mechanism_metrics:{level}:{value}:reconciliation")
+    return failures
+
+
 def _ml_artifact_checks(
     ml_dir: Path,
     checks: list[dict[str, object]],
@@ -1290,6 +1654,20 @@ def _ml_artifact_checks(
                 details=";".join(frozen_hash_failures),
             )
         )
+        exact_ablation_failures = _exact_frozen_ablation_failures(
+            ml_dir,
+            freeze,
+            manifest,
+        )
+        checks.append(
+            _check(
+                f"ml_ablation_exact_frozen_schema:{ml_dir.name}",
+                not exact_ablation_failures,
+                len(exact_ablation_failures),
+                "critical",
+                details=";".join(exact_ablation_failures),
+            )
+        )
 
         input_fingerprints = freeze.get("input_fingerprints", {})
         input_hash_ok = (
@@ -1367,13 +1745,54 @@ def _ml_artifact_checks(
         )
 
         final_evidence = _read_json_mapping(ml_dir / "final_test_partition_evidence.json")
+        final_partition = final_evidence.get("partition", {})
+        sealed_final_partition = (
+            split.get("partitions", {}).get("final_test", {})
+            if isinstance(split.get("partitions"), dict)
+            else {}
+        )
+        final_rows = _strict_integer(final_partition.get("rows"))
+        final_positives = _strict_integer(final_partition.get("positives"))
+        frozen_final_rows = _strict_integer(freeze.get("final_test_rows"))
+        try:
+            final_prevalence = float(final_partition.get("prevalence", float("nan")))
+        except (TypeError, ValueError):
+            final_prevalence = float("nan")
+        partition_identity_ok = all(
+            final_partition.get(key) == sealed_final_partition.get(key)
+            for key in ["rows", "date_min", "date_max", "id_sha256"]
+        )
+        prevalence_ok = all(
+            [
+                final_rows is not None and final_rows > 0,
+                final_positives is not None,
+                final_rows is not None
+                and final_positives is not None
+                and 0 <= final_positives <= final_rows,
+                math.isfinite(final_prevalence),
+                math.isclose(
+                    final_prevalence,
+                    final_positives / final_rows
+                    if final_rows is not None
+                    and final_positives is not None
+                    and final_rows > 0
+                    else float("nan"),
+                    rel_tol=0.0,
+                    abs_tol=1e-12,
+                ),
+            ]
+        )
         final_partition_ok = all(
             [
                 final_evidence.get("protocol_version") == "v12_frozen_temporal",
                 final_evidence.get("opened_after_frozen_policy") is True,
-                isinstance(final_evidence.get("partition"), dict),
-                int((final_evidence.get("partition") or {}).get("rows", -1))
-                == int(freeze.get("final_test_rows", -2)),
+                isinstance(final_partition, dict),
+                final_rows is not None and final_rows == frozen_final_rows,
+                final_partition.get("label_status") == "AVAILABLE",
+                sealed_final_partition.get("label_status")
+                == "SEALED_UNTIL_FINAL_TEST_ACCESS",
+                partition_identity_ok,
+                prevalence_ok,
             ]
         )
         checks.append(
@@ -1382,6 +1801,20 @@ def _ml_artifact_checks(
                 final_partition_ok,
                 0 if final_partition_ok else 1,
                 "critical",
+            )
+        )
+        category_support_failures = _final_category_support_failures(
+            ml_dir,
+            manifest,
+            final_evidence,
+        )
+        checks.append(
+            _check(
+                f"ml_final_category_support_reconciles:{ml_dir.name}",
+                not category_support_failures,
+                len(category_support_failures),
+                "critical",
+                details=";".join(category_support_failures),
             )
         )
 

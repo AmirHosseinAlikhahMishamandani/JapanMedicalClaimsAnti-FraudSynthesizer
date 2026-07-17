@@ -883,6 +883,7 @@ def run_frozen_temporal_experiment(
         final_ids,
         k_values,
     ).to_csv(output_dir / "amount_matched_metrics.csv", index=False)
+    per_mechanism_path = output_dir / "per_mechanism_metrics.csv"
     _per_mechanism_metrics(
         df.loc[final_idx],
         y_final,
@@ -890,7 +891,7 @@ def run_frozen_temporal_experiment(
         final_amounts,
         final_ids,
         k_values,
-    ).to_csv(output_dir / "per_mechanism_metrics.csv", index=False)
+    ).to_csv(per_mechanism_path, index=False)
 
     calibrated_score_frame = pd.DataFrame(
         {
@@ -987,6 +988,10 @@ def run_frozen_temporal_experiment(
         "selected_preprocessing_plan": final_model.preprocessing_plan_,
         "final_test_access_count": 1,
         "final_test_evaluation_scope": "untouched_final_temporal_interval",
+        "final_test_partition_evidence_sha256": _sha256(
+            output_dir / "final_test_partition_evidence.json"
+        ),
+        "per_mechanism_metrics_sha256": _sha256(per_mechanism_path),
     }
     completed_access = vault.mark_complete(freeze_path)
     access_mirror_path = output_dir / "final_test_access.json"
@@ -1771,9 +1776,59 @@ def _partition_summary(
                 "positives": int(labels.sum()),
                 "prevalence": float(labels.mean()),
                 "fraud_type_counts": fraud_type_counts,
+                "evaluation_category_evidence": _evaluation_category_evidence(
+                    df.loc[indices],
+                    labels,
+                ),
             }
         )
     return result
+
+
+def _evaluation_category_evidence(
+    frame: pd.DataFrame,
+    labels: pd.Series | np.ndarray,
+) -> dict[str, object]:
+    """Record post-open category support without exposing row identifiers.
+
+    This evidence is deliberately aggregate-only.  It gives readiness an
+    independent source against which to reconcile the per-category result
+    table, closing the failure mode where an available subtype label column
+    was accidentally omitted during evaluation.
+    """
+
+    label_array = np.asarray(labels, dtype=int)
+    positive_mask = label_array == 1
+    evidence: dict[str, object] = {}
+    for level, candidates in EVALUATION_LABEL_COLUMNS.items():
+        columns = [column for column in candidates if column in frame.columns]
+        category_masks: dict[str, np.ndarray] = {}
+        covered = np.zeros(len(frame), dtype=bool)
+        for column in columns:
+            series = frame[column].fillna("").astype(str).reset_index(drop=True)
+            token_lists = series.str.split("|").apply(
+                lambda values: {str(value).strip() for value in values if str(value).strip()}
+            )
+            column_covered = token_lists.map(bool).to_numpy()
+            covered |= column_covered
+            for value in sorted({token for values in token_lists for token in values}):
+                value_mask = token_lists.map(lambda values: value in values).to_numpy()
+                category_masks[value] = category_masks.get(
+                    value,
+                    np.zeros(len(frame), dtype=bool),
+                ) | value_mask
+        evidence[level] = {
+            "source_columns": columns,
+            "total_positive_claims": int(positive_mask.sum()),
+            "positive_claims_with_nonblank_label": int((positive_mask & covered).sum()),
+            "positive_claims_without_label": int((positive_mask & ~covered).sum()),
+            "nonfraud_claims_with_nonblank_label": int((~positive_mask & covered).sum()),
+            "category_positive_claim_counts": {
+                value: int((positive_mask & mask).sum())
+                for value, mask in sorted(category_masks.items())
+            },
+        }
+    return evidence
 
 
 def _write_final_partition_evidence(
