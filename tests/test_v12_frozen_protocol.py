@@ -37,6 +37,11 @@ def _dated_feature_mart(days: int = 72, rows_per_day: int = 4) -> pd.DataFrame:
                     "claim_date": date.strftime("%Y-%m-%d"),
                     "is_fraud": is_fraud,
                     "fraud_type_label": ("type_a" if day % 2 == 0 else "type_b") if is_fraud else "",
+                    "fraud_subtype_label": (
+                        "exact_duplicate" if day % 2 == 0 else "higher_cost_same_family"
+                    )
+                    if is_fraud
+                    else "",
                     "fraud_amount_yen": 12_000.0 if is_fraud else 0.0,
                     "amount_feature": float(100 + day + 80 * is_fraud),
                     "history_feature": float(day % 9),
@@ -348,6 +353,7 @@ def test_frozen_experiment_selects_before_single_final_access(tmp_path):
     assert "future_only_feature" not in frozen_features["features"]
     assert "provider_id" not in frozen_features["features"]
     assert "patient_id" not in frozen_features["features"]
+    assert "fraud_subtype_label" not in frozen_features["features"]
     identity_guard = frozen_features["entity_identity_guard"]
     assert identity_guard["guard_applied"] is True
     assert identity_guard["identity_columns_retained_after_guard"] == []
@@ -395,9 +401,27 @@ def test_frozen_experiment_selects_before_single_final_access(tmp_path):
         for subtype in subtypes
     }
     assert set(canonical_subtypes["label_value"]) == expected_subtypes
-    assert set(canonical_subtypes["status"]) == {"NO_FINAL_SUPPORT"}
-    assert canonical_subtypes["skip_reason"].eq(
-        "no_subtype_label_column_available_in_final_feature_mart"
+    supported_subtypes = canonical_subtypes[
+        canonical_subtypes["label_value"].isin({"exact_duplicate", "higher_cost_same_family"})
+    ]
+    assert set(supported_subtypes["status"]) == {"RUN"}
+    assert supported_subtypes["positive_claims"].gt(0).all()
+    assert supported_subtypes["label_source_column"].eq("fraud_subtype_label").all()
+    unsupported_subtypes = canonical_subtypes[
+        ~canonical_subtypes["label_value"].isin({"exact_duplicate", "higher_cost_same_family"})
+    ]
+    assert set(unsupported_subtypes["status"]) == {"NO_FINAL_SUPPORT"}
+    assert unsupported_subtypes["skip_reason"].eq(
+        "zero_positive_claims_for_category_in_opened_final_interval"
+    ).all()
+    all_features_ablation = pd.read_csv(output / "ablation_metrics.csv").query(
+        "ablation_group == 'all_features'"
+    )
+    assert all_features_ablation["feature_count"].eq(frozen_features["feature_count"]).all()
+    assert all_features_ablation["frozen_feature_count"].eq(frozen_features["feature_count"]).all()
+    assert all_features_ablation["exact_frozen_feature_schema"].all()
+    assert all_features_ablation["selected_features"].map(
+        lambda value: json.loads(value) == frozen_features["features"]
     ).all()
     assert (output / "amount_blind_metrics.csv").is_file()
     readiness_checks = []
@@ -406,3 +430,68 @@ def test_frozen_experiment_selects_before_single_final_access(tmp_path):
         row for row in readiness_checks if row["check"].startswith("ml_eligibility_gate_scope_and_provenance:")
     )
     assert eligibility_check["status"] == "PASS"
+
+
+def test_frozen_experiment_fails_before_training_when_subtype_metadata_is_missing(tmp_path):
+    mart = tmp_path / "feature_mart_claim_level.csv"
+    _dated_feature_mart().drop(columns=["fraud_subtype_label"]).to_csv(mart, index=False)
+    output = tmp_path / "experiment"
+    external_ledger = tmp_path / "scenario-state" / "final_test_access_ledger.json"
+
+    with pytest.raises(FrozenProtocolError, match="missing columns: .*fraud_subtype_label"):
+        run_experiment(
+            mart,
+            output,
+            _config(),
+            final_test_ledger_path=external_ledger,
+        )
+
+    assert not external_ledger.exists()
+    assert not (output / "fold_metrics.csv").exists()
+
+
+def test_frozen_experiment_fails_before_training_when_positive_subtype_metadata_is_blank(tmp_path):
+    mart = tmp_path / "feature_mart_claim_level.csv"
+    frame = _dated_feature_mart()
+    frame.loc[frame["is_fraud"].eq(1), "fraud_subtype_label"] = ""
+    frame.to_csv(mart, index=False)
+    output = tmp_path / "experiment"
+    external_ledger = tmp_path / "scenario-state" / "final_test_access_ledger.json"
+
+    with pytest.raises(FrozenProtocolError, match="fraud-positive rows without non-blank subtype metadata"):
+        run_experiment(
+            mart,
+            output,
+            _config(),
+            final_test_ledger_path=external_ledger,
+        )
+
+    assert not external_ledger.exists()
+    assert not (output / "fold_metrics.csv").exists()
+
+
+def test_frozen_experiment_fails_immediately_after_vault_open_for_final_only_blank_subtype(tmp_path):
+    mart = tmp_path / "feature_mart_claim_level.csv"
+    frame = _dated_feature_mart()
+    split = temporal_protocol_split(frame, _config())
+    final_positive = frame.index.isin(split.final_test_idx) & frame["is_fraud"].eq(1)
+    frame.loc[final_positive, "fraud_subtype_label"] = ""
+    frame.to_csv(mart, index=False)
+    output = tmp_path / "experiment"
+    external_ledger = tmp_path / "scenario-state" / "final_test_access_ledger.json"
+
+    with pytest.raises(FrozenProtocolError, match="opened final temporal interval.*non-blank subtype metadata"):
+        run_experiment(
+            mart,
+            output,
+            _config(),
+            final_test_ledger_path=external_ledger,
+        )
+
+    assert (output / "frozen_policy.json").is_file()
+    reserved = json.loads(external_ledger.read_text(encoding="utf-8"))
+    assert reserved["status"] == "FINAL_TEST_ACCESS_RESERVED"
+    assert reserved["access_count"] == 1
+    assert reserved["evaluation_completed_at"] == ""
+    assert not (output / "final_test_partition_evidence.json").exists()
+    assert not (output / "metrics_summary.csv").exists()

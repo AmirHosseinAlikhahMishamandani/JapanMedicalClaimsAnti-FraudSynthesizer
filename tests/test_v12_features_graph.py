@@ -337,6 +337,8 @@ def test_temporal_ablation_passes_claim_ids_to_stable_tie_breaker(monkeypatch):
             "is_fraud": [0, 1, 0, 1, 0, 1],
             "fraud_amount_yen": [0.0, 100.0, 0.0, 100.0, 0.0, 100.0],
             "patient_age": [30, 40, 50, 60, 70, 80],
+            "_source_index": [100, 200, 300, 400, 500, 600],
+            "fraud_subtype_label": ["", "exact_duplicate", "", "exact_duplicate", "", "exact_duplicate"],
         }
     )
     captured: list[list[str]] = []
@@ -348,13 +350,47 @@ def test_temporal_ablation_passes_claim_ids_to_stable_tie_breaker(monkeypatch):
 
     monkeypatch.setattr(ablation_module, "evaluate_scores", recording_evaluate)
     monkeypatch.setattr(ablation_module, "ABLATION_EXPERIMENTS", ["all_features"])
-    run_temporal_feature_ablation(
+    result = run_temporal_feature_ablation(
         frame,
+        frozen_feature_columns=["patient_age"],
         model_name="DummyClassifier",
         folds=[{"fold_id": 1, "train_idx": [0, 1, 2, 3], "test_idx": [4, 5]}],
     )
 
     assert captured == [["C5", "C3"]]
+    assert result["feature_count"].tolist() == [1]
+    assert result["frozen_feature_count"].tolist() == [1]
+    assert result["selected_features"].tolist() == ['["patient_age"]']
+    assert result["exact_frozen_feature_schema"].tolist() == [True]
+    assert "fraud_subtype_label" not in ablation_module.assign_feature_groups(frame)
+    assert "_source_index" not in ablation_module.assign_feature_groups(frame)
+
+    with pytest.raises(ValueError, match="violates the leakage policy"):
+        run_temporal_feature_ablation(
+            frame,
+            frozen_feature_columns=["fraud_subtype_label"],
+            model_name="DummyClassifier",
+            folds=[{"fold_id": 1, "train_idx": [0, 1, 2, 3], "test_idx": [4, 5]}],
+        )
+
+    custom_metadata = frame.rename(
+        columns={
+            "claim_id": "record_key",
+            "is_fraud": "outcome",
+            "fraud_amount_yen": "loss",
+        }
+    )
+    for forbidden_feature in ["outcome", "loss", "record_key", "_source_index"]:
+        with pytest.raises(ValueError, match="violates the leakage policy"):
+            run_temporal_feature_ablation(
+                custom_metadata,
+                frozen_feature_columns=[forbidden_feature],
+                model_name="DummyClassifier",
+                folds=[{"fold_id": 1, "train_idx": [0, 1, 2, 3], "test_idx": [4, 5]}],
+                target_col="outcome",
+                amount_col="loss",
+                stable_id_col="record_key",
+            )
 
 
 def test_named_graph_algorithms_match_hand_computed_path_and_triangle():

@@ -7,7 +7,8 @@ import json
 import numpy as np
 import pandas as pd
 
-from japan_claims_anti_fraud.ml.datasets import prepare_xy
+from japan_claims_anti_fraud.features.leakage_scanner import scan_feature_columns
+from japan_claims_anti_fraud.ml.datasets import prepare_features, prepare_xy
 from japan_claims_anti_fraud.ml.evaluate import evaluate_scores
 from japan_claims_anti_fraud.ml.models import get_model, make_tabular_pipeline
 from japan_claims_anti_fraud.ml.splitters import train_test_split_indices
@@ -76,6 +77,7 @@ def run_feature_ablation(df: pd.DataFrame, model_names: list[str] | None = None,
 def run_temporal_feature_ablation(
     df: pd.DataFrame,
     *,
+    frozen_feature_columns: list[str],
     model_name: str,
     folds: list[dict[str, object]],
     selected_params: dict[str, object] | None = None,
@@ -93,7 +95,31 @@ def run_temporal_feature_ablation(
     work = df.reset_index(drop=True).copy()
     if stable_id_col not in work.columns:
         raise ValueError(f"Temporal ablation requires stable tie-breaker column {stable_id_col!r}.")
-    X, y, _ = prepare_xy(work, target_col=target_col)
+    if not frozen_feature_columns:
+        raise ValueError("Temporal ablation requires a non-empty frozen feature list.")
+    if len(frozen_feature_columns) != len(set(frozen_feature_columns)):
+        raise ValueError("Temporal ablation frozen feature list contains duplicate columns.")
+    missing_frozen = [column for column in frozen_feature_columns if column not in work.columns]
+    if missing_frozen:
+        raise ValueError(f"Temporal ablation is missing frozen feature columns: {missing_frozen}")
+    X = prepare_features(work, frozen_feature_columns)
+    leakage_scan = scan_feature_columns(X)
+    internal_metadata = sorted(
+        column for column in frozen_feature_columns if str(column).startswith("_")
+    )
+    semantic_metadata = {target_col, amount_col, stable_id_col}
+    forbidden_metadata = sorted(
+        column for column in frozen_feature_columns if column in semantic_metadata
+    )
+    if not leakage_scan.passed or internal_metadata or forbidden_metadata:
+        raise ValueError(
+            "Temporal ablation frozen feature list violates the leakage policy: "
+            f"blocked={leakage_scan.blocked_columns}; "
+            f"textual={leakage_scan.textual_leakage_columns}; "
+            f"internal_metadata={internal_metadata}; "
+            f"forbidden_metadata={forbidden_metadata}"
+        )
+    y = pd.to_numeric(work[target_col], errors="coerce").fillna(0).astype(int)
     feature_map = assign_feature_groups(X)
     amounts = (
         pd.to_numeric(work[amount_col], errors="coerce").fillna(0.0)
@@ -103,9 +129,12 @@ def run_temporal_feature_ablation(
     params = {key: value for key, value in (selected_params or {}).items() if value is not None}
     rows: list[dict[str, object]] = []
     for experiment in ABLATION_EXPERIMENTS:
-        selected = [column for column in _features_for_ablation(experiment, feature_map) if column in X.columns]
+        eligible = set(_features_for_ablation(experiment, feature_map))
+        selected = [column for column in frozen_feature_columns if column in eligible]
         if not selected:
             continue
+        if experiment == "all_features" and selected != frozen_feature_columns:
+            raise RuntimeError("All-features ablation does not exactly match the frozen feature schema.")
         for fold in folds:
             fold_id = int(fold["fold_id"])
             train_idx = np.asarray(fold["train_idx"], dtype=int)
@@ -128,6 +157,9 @@ def run_temporal_feature_ablation(
                 "outer_fold": fold_id,
                 "model": model_name,
                 "feature_count": int(len(selected)),
+                "frozen_feature_count": int(len(frozen_feature_columns)),
+                "selected_features": json.dumps(selected, ensure_ascii=False),
+                "exact_frozen_feature_schema": bool(selected == frozen_feature_columns),
                 "selected_hyperparameters": json.dumps(params, ensure_ascii=False, sort_keys=True),
                 "evaluation_scope": "development_temporal_outer_fold",
                 **metrics,
@@ -139,7 +171,19 @@ def run_temporal_feature_ablation(
 
 
 def assign_feature_groups(df: pd.DataFrame) -> dict[str, str]:
-    blocked = {"claim_id", "patient_id", "provider_id", "episode_id", "is_fraud", "fraud_amount_yen", "fraud_type_label"}
+    blocked = {
+        "claim_id",
+        "patient_id",
+        "provider_id",
+        "episode_id",
+        "is_fraud",
+        "fraud_amount_yen",
+        "fraud_type",
+        "fraud_type_label",
+        "fraud_subtype",
+        "fraud_subtype_label",
+        "_source_index",
+    }
     assignments: dict[str, str] = {}
     for column in df.columns:
         if column in blocked:

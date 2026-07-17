@@ -3,9 +3,14 @@ import shutil
 from pathlib import Path
 
 import pandas as pd
+import pytest
 
 from japan_claims_anti_fraud.config import FraudConfig, MLConfig
-from japan_claims_anti_fraud.features.feature_mart_builder import FeatureMartBuilder, get_model_feature_columns
+from japan_claims_anti_fraud.features.feature_mart_builder import (
+    FeatureMartBuilder,
+    _attach_labels,
+    get_model_feature_columns,
+)
 from japan_claims_anti_fraud.features.leakage_scanner import scan_feature_columns
 from japan_claims_anti_fraud.fraud import FraudInjectionEngine
 from japan_claims_anti_fraud.ml.experiment_runner import run_experiment
@@ -106,15 +111,23 @@ def test_feature_mart_is_claim_level_and_leakage_safe(synthetic_dir, tmp_path):
     marts = FeatureMartBuilder(synthetic_dir, output_dir=tmp_path).build()
     claim_mart = marts["claim"]
     fraud_claims = pd.read_csv(synthetic_dir / "fraud_injected" / "claims.csv")
+    fraud_labels = pd.read_csv(synthetic_dir / "fraud_labels.csv", dtype={"claim_id": "string"})
 
     assert len(claim_mart) == len(fraud_claims)
     assert claim_mart["claim_id"].is_unique
     assert {"claims_last_30d", "provider_graph_degree", "dpc_points_ratio", "is_fraud"}.issubset(claim_mart.columns)
     assert "fraud_type_label" in claim_mart.columns
+    assert "fraud_subtype_label" in claim_mart.columns
+    expected_subtypes = fraud_labels.groupby(fraud_labels["claim_id"].astype(str))["fraud_subtype"].agg(
+        lambda values: "|".join(sorted({str(value).strip() for value in values if str(value).strip()}))
+    )
+    observed_subtypes = claim_mart.set_index(claim_mart["claim_id"].astype(str))["fraud_subtype_label"]
+    assert observed_subtypes.reindex(expected_subtypes.index).equals(expected_subtypes)
     feature_cols = get_model_feature_columns(claim_mart)
     assert "is_fraud" not in feature_cols
     assert "claim_id" not in feature_cols
     assert "fraud_type_label" not in feature_cols
+    assert "fraud_subtype_label" not in feature_cols
     scan = scan_feature_columns(claim_mart[feature_cols])
     assert scan.passed
     assert "provider_fraud_claims" not in marts["provider"].columns
@@ -127,7 +140,14 @@ def test_feature_mart_is_claim_level_and_leakage_safe(synthetic_dir, tmp_path):
     assert not included_lineage["uses_future_data"].astype(bool).any()
     assert not included_lineage["uses_label_data"].astype(bool).any()
     excluded_labels = lineage[lineage["excluded_reason"].astype(str) == "label_column"]
-    assert {"is_fraud", "fraud_amount_yen", "fraud_type_label"}.issubset(set(excluded_labels["feature_name"]))
+    assert {"is_fraud", "fraud_amount_yen", "fraud_type_label", "fraud_subtype_label"}.issubset(
+        set(excluded_labels["feature_name"])
+    )
+    subtype_lineage = lineage.set_index("feature_name").loc["fraud_subtype_label"]
+    assert bool(subtype_lineage["label_data_flag"])
+    assert not bool(subtype_lineage["included_in_model"])
+    assert subtype_lineage["excluded_reason"] == "label_column"
+    assert subtype_lineage["source_tables"] == "fraud_labels,claims"
     assert "claim_date" not in feature_cols
     assert "episode_start_date" not in feature_cols
 
@@ -142,6 +162,32 @@ def test_prepare_xy_matrix_has_no_leakage_columns_or_text_values(synthetic_dir, 
     assert scan.passed
     text = " ".join(X.select_dtypes(include=["object"]).astype(str).agg(" ".join, axis=1).head(200).tolist())
     assert not any(token in text.lower() for token in ["fraud", "label", "mutation", "injected", "upcoded"])
+
+
+@pytest.mark.parametrize(
+    ("subtype_values", "expected_error"),
+    [
+        (None, "missing required evaluation metadata"),
+        ([""], "non-blank fraud_subtype"),
+    ],
+)
+def test_claim_label_attachment_fails_closed_without_subtype_metadata(
+    subtype_values,
+    expected_error,
+):
+    claims = pd.DataFrame({"claim_id": ["C1"]})
+    labels = pd.DataFrame(
+        {
+            "claim_id": ["C1"],
+            "fraud_amount_yen": [100.0],
+            "fraud_type": ["duplicate_billing"],
+        }
+    )
+    if subtype_values is not None:
+        labels["fraud_subtype"] = subtype_values
+
+    with pytest.raises(ValueError, match=expected_error):
+        _attach_labels(claims, labels)
 
 
 def test_graph_features_are_prior_only_on_first_claim(synthetic_dir, tmp_path):

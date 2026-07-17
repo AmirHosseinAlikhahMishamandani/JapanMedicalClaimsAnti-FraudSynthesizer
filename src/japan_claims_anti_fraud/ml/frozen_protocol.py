@@ -87,6 +87,10 @@ CANONICAL_FRAUD_SUBTYPES_BY_MECHANISM = {
     "provider_collusion": ("shared_patient_cluster",),
 }
 CANONICAL_FRAUD_MECHANISMS = tuple(CANONICAL_FRAUD_SUBTYPES_BY_MECHANISM)
+EVALUATION_LABEL_COLUMNS = {
+    "mechanism": ("fraud_mechanism_label", "fraud_type_label", "fraud_type"),
+    "subtype": ("fraud_subtype_label", "fraud_subtype"),
+}
 
 
 class FrozenProtocolError(ValueError):
@@ -356,6 +360,13 @@ def run_frozen_temporal_experiment(
 
     if config.protocol_version != PROTOCOL_VERSION:
         raise FrozenProtocolError(f"Expected protocol_version={PROTOCOL_VERSION!r}.")
+    required_evaluation_labels = {"fraud_type_label", "fraud_subtype_label"}
+    missing_evaluation_labels = sorted(required_evaluation_labels - set(df.columns))
+    if missing_evaluation_labels:
+        raise FrozenProtocolError(
+            "Frozen temporal evaluation requires non-predictive mechanism and subtype metadata; "
+            f"missing columns: {missing_evaluation_labels}"
+        )
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     durable_ledger_path = (
@@ -371,6 +382,11 @@ def run_frozen_temporal_experiment(
     k_values = _k_values_with_one_percent(config.top_k_values)
     split = temporal_protocol_split(df, config)
     train_source = df.loc[split.train_idx].reset_index(drop=True)
+    _require_positive_evaluation_label_coverage(
+        train_source,
+        pd.to_numeric(train_source[config.target_col], errors="coerce").fillna(0).astype(int),
+        scope="development partition",
+    )
     eligibility_gates = _enforce_development_minimums(df, train_source, config)
     _write_split_artifacts(
         output_dir,
@@ -616,6 +632,7 @@ def run_frozen_temporal_experiment(
         ablation_folds = outer_folds[-min(config.ablation_outer_folds, len(outer_folds)) :]
         ablation = run_temporal_feature_ablation(
             train_frame,
+            frozen_feature_columns=feature_cols,
             model_name=best_name,
             folds=ablation_folds,
             selected_params=selected_params,
@@ -759,6 +776,11 @@ def run_frozen_temporal_experiment(
     final_idx = vault.open(freeze_path)
     X_final = prepare_features(df.loc[final_idx], feature_cols)
     y_final = pd.to_numeric(df.loc[final_idx, config.target_col], errors="coerce").fillna(0).astype(int)
+    _require_positive_evaluation_label_coverage(
+        df.loc[final_idx],
+        y_final,
+        scope="opened final temporal interval",
+    )
     if y_final.nunique() < 2:
         raise FrozenProtocolError("Final-test evaluation requires both target classes.")
     _write_final_partition_evidence(output_dir, df, final_idx, config)
@@ -1425,17 +1447,14 @@ def _per_mechanism_metrics(
     stable_ids: pd.Series,
     k_values: list[float],
 ) -> pd.DataFrame:
+    _require_positive_evaluation_label_coverage(
+        final_frame,
+        y,
+        scope="opened final temporal interval",
+    )
     source_columns = {
-        "mechanism": [
-            column
-            for column in ["fraud_mechanism_label", "fraud_type_label", "fraud_type"]
-            if column in final_frame.columns
-        ],
-        "subtype": [
-            column
-            for column in ["fraud_subtype_label", "fraud_subtype"]
-            if column in final_frame.columns
-        ],
+        level: [column for column in candidates if column in final_frame.columns]
+        for level, candidates in EVALUATION_LABEL_COLUMNS.items()
     }
     canonical_values = {
         "mechanism": list(CANONICAL_FRAUD_MECHANISMS),
@@ -1533,6 +1552,42 @@ def _per_mechanism_metrics(
                 }
             )
     return pd.DataFrame(rows)
+
+
+def _require_positive_evaluation_label_coverage(
+    frame: pd.DataFrame,
+    labels: pd.Series | np.ndarray,
+    *,
+    scope: str,
+) -> None:
+    label_array = np.asarray(labels, dtype=int)
+    if len(label_array) != len(frame):
+        raise FrozenProtocolError(
+            f"Evaluation-label coverage length mismatch for {scope}: "
+            f"labels={len(label_array)}; rows={len(frame)}"
+        )
+    positive_mask = label_array == 1
+    for level, candidates in EVALUATION_LABEL_COLUMNS.items():
+        columns = [column for column in candidates if column in frame.columns]
+        if not columns:
+            raise FrozenProtocolError(f"No {level} evaluation-label column is available for {scope}.")
+        covered = np.zeros(len(frame), dtype=bool)
+        for column in columns:
+            covered |= (
+                frame[column]
+                .fillna("")
+                .astype(str)
+                .str.strip()
+                .str.strip("|")
+                .str.strip()
+                .ne("")
+                .to_numpy()
+            )
+        missing_count = int((positive_mask & ~covered).sum())
+        if missing_count:
+            raise FrozenProtocolError(
+                f"{scope} has {missing_count} fraud-positive rows without non-blank {level} metadata."
+            )
 
 
 def _is_financial_feature(feature: str) -> bool:

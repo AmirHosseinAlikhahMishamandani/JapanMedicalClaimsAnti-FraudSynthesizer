@@ -179,7 +179,16 @@ def build_feature_lineage(claim_mart: pd.DataFrame, target_col: str = "is_fraud"
 
     rows: list[dict[str, object]] = []
     included = set(get_model_feature_columns(claim_mart, target_col=target_col))
-    label_columns = {target_col, "is_fraud", "fraud_amount_yen", "fraud_amount_points", "fraud_type", "fraud_type_label"}
+    label_columns = {
+        target_col,
+        "is_fraud",
+        "fraud_amount_yen",
+        "fraud_amount_points",
+        "fraud_type",
+        "fraud_type_label",
+        "fraud_subtype",
+        "fraud_subtype_label",
+    }
     for column in claim_mart.columns:
         spec = _lineage_spec(column)
         is_label = column in label_columns or any(token in column.lower() for token in ["fraud", "label", "mutation", "before_value", "after_value"])
@@ -685,16 +694,45 @@ def _attach_labels(df: pd.DataFrame, labels: pd.DataFrame) -> pd.DataFrame:
     out["is_fraud"] = 0
     out["fraud_amount_yen"] = 0.0
     out["fraud_type_label"] = ""
+    out["fraud_subtype_label"] = ""
     if labels.empty:
         return out
-    agg = labels.groupby(labels["claim_id"].astype(str)).agg(
-        is_fraud=("claim_id", "size"),
-        fraud_amount_yen=("fraud_amount_yen", "sum"),
-        fraud_type_label=("fraud_type", lambda values: "|".join(sorted(set(map(str, values))))),
-    )
+    required_label_columns = {"claim_id", "fraud_amount_yen", "fraud_type", "fraud_subtype"}
+    missing_label_columns = sorted(required_label_columns - set(labels.columns))
+    if missing_label_columns:
+        raise ValueError(f"Fraud labels are missing required evaluation metadata: {missing_label_columns}")
+    normalized_subtypes = labels["fraud_subtype"].fillna("").astype(str).str.strip()
+    blank_subtypes = int(normalized_subtypes.eq("").sum())
+    if blank_subtypes:
+        raise ValueError(
+            "Fraud labels require a non-blank fraud_subtype for every label row; "
+            f"blank rows: {blank_subtypes}"
+        )
+
+    def _joined_distinct(values: pd.Series) -> str:
+        return "|".join(
+            sorted(
+                {
+                    text
+                    for value in values
+                    if pd.notna(value) and (text := str(value).strip())
+                }
+            )
+        )
+
+    aggregations: dict[str, tuple[str, object]] = {
+        "is_fraud": ("claim_id", "size"),
+        "fraud_amount_yen": ("fraud_amount_yen", "sum"),
+        "fraud_type_label": ("fraud_type", _joined_distinct),
+    }
+    aggregations["fraud_subtype_label"] = ("fraud_subtype", _joined_distinct)
+    agg = labels.groupby(labels["claim_id"].astype(str)).agg(**aggregations)
     out["is_fraud"] = out["claim_id"].astype(str).map(agg["is_fraud"]).fillna(0).clip(0, 1).astype(int)
     out["fraud_amount_yen"] = out["claim_id"].astype(str).map(agg["fraud_amount_yen"]).fillna(0.0)
     out["fraud_type_label"] = out["claim_id"].astype(str).map(agg["fraud_type_label"]).fillna("")
+    out["fraud_subtype_label"] = (
+        out["claim_id"].astype(str).map(agg["fraud_subtype_label"]).fillna("")
+    )
     return out
 
 
@@ -1192,6 +1230,10 @@ def _current_feature_spec(feature_name: str) -> dict[str, object]:
         ),
         "fraud_type_label": (
             "Sorted distinct fraud_labels.fraud_type values for claim_id joined with `|`; excluded from X.",
+            "fraud_labels,claims", "claim_id", "Empty string when no label row exists.",
+        ),
+        "fraud_subtype_label": (
+            "Sorted distinct fraud_labels.fraud_subtype values for claim_id joined with `|`; excluded from X.",
             "fraud_labels,claims", "claim_id", "Empty string when no label row exists.",
         ),
     }
