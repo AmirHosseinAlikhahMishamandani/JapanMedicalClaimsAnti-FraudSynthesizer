@@ -1,0 +1,16 @@
+feature,importance
+days_since_same_procedure,4.562
+dpc_points_peer_zscore,2.534
+seasonality_month,2.324
+month_end_flag,2.194
+drug_count,1.929
+chronic_risk_score,1.489
+procedure_signature,1.389
+dpc_comorbidity_flag,1.042
+dpc_surgery_flag,0.968
+has_dpc,0.93
+provider_graph_degree,0.887
+patient_total_points_90d,0.871
+provider_type,0.853
+dpc_los_peer_zscore,0.765
+claim_type,0.648

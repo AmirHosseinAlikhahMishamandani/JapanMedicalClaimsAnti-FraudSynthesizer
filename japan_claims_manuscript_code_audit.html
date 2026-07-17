@@ -1,0 +1,326 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Technical Audit — Japan Medical Claims Anti-Fraud Synthesizer</title>
+<style>
+:root {
+  --bg:#f6f7f9; --paper:#ffffff; --ink:#17202a; --muted:#5b6573; --line:#d9dee6;
+  --accent:#1f4f7a; --accent-soft:#e8f0f7; --critical:#8d1d2c; --critical-soft:#f8e8eb;
+  --high:#9a4f00; --high-soft:#fff1df; --medium:#6a5a00; --medium-soft:#f7f1d6;
+  --good:#205b42; --good-soft:#e7f3ed; --code:#eef1f5; --shadow:0 8px 28px rgba(20,33,48,.08);
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg:#0f141a; --paper:#171d24; --ink:#ecf1f5; --muted:#aeb8c4; --line:#333c47;
+  --accent:#8cc2f0; --accent-soft:#182b3a; --critical:#ff9aab; --critical-soft:#3b1b22;
+  --high:#ffc176; --high-soft:#3b2a18; --medium:#eadc83; --medium-soft:#35301c;
+  --good:#8fd0ad; --good-soft:#183126; --code:#222a33; --shadow:none; }
+}
+* { box-sizing:border-box; }
+html { scroll-behavior:smooth; overflow-x:hidden; }
+body { margin:0; overflow-x:hidden; background:var(--bg); color:var(--ink); font:16px/1.58 Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+a { color:var(--accent); }
+header { background:linear-gradient(135deg,#173d60,#285e87); color:#fff; padding:54px 24px 48px; }
+.header-inner, main, footer { width:min(1180px, calc(100% - 40px)); margin:auto; }
+.kicker { font-size:.78rem; letter-spacing:.13em; text-transform:uppercase; opacity:.82; font-weight:700; }
+h1 { font-size:clamp(2rem,5vw,3.55rem); line-height:1.06; margin:.55rem 0 .8rem; letter-spacing:-.035em; max-width:1050px; }
+.subtitle { max-width:900px; font-size:1.08rem; opacity:.9; }
+.meta { display:flex; flex-wrap:wrap; gap:10px; margin-top:22px; }
+.meta span { border:1px solid rgba(255,255,255,.28); border-radius:999px; padding:7px 11px; font-size:.82rem; background:rgba(255,255,255,.08); max-width:100%; overflow-wrap:anywhere; }
+main { padding:34px 0 64px; }
+section { background:var(--paper); border:1px solid var(--line); border-radius:16px; box-shadow:var(--shadow); margin:0 0 22px; padding:28px; }
+h2 { font-size:1.55rem; letter-spacing:-.02em; margin:0 0 14px; }
+h3 { font-size:1.13rem; margin:24px 0 8px; }
+p { margin:.55rem 0 1rem; }
+.lede { font-size:1.1rem; max-width:980px; }
+.status-banner { border-left:6px solid var(--critical); background:var(--critical-soft); padding:18px 20px; border-radius:10px; margin:18px 0; }
+.status-banner strong { color:var(--critical); }
+.grid { display:grid; grid-template-columns:repeat(12,minmax(0,1fr)); gap:14px; }
+.card { grid-column:span 3; border:1px solid var(--line); border-radius:12px; padding:16px; background:color-mix(in srgb, var(--paper) 94%, var(--accent-soft)); }
+.card.wide { grid-column:span 6; }
+.card .label { font-size:.77rem; text-transform:uppercase; letter-spacing:.09em; color:var(--muted); font-weight:700; }
+.card .value { font-size:1.75rem; font-weight:800; line-height:1.1; margin:6px 0; }
+.card .note { color:var(--muted); font-size:.88rem; }
+.toc { columns:2; column-gap:32px; }
+.toc a { display:block; padding:4px 0; text-decoration:none; break-inside:avoid; }
+.table-wrap { overflow-x:auto; border:1px solid var(--line); border-radius:12px; margin:14px 0 20px; }
+table { width:100%; border-collapse:collapse; min-width:720px; }
+th,td { padding:11px 13px; text-align:left; vertical-align:top; border-bottom:1px solid var(--line); }
+th { font-size:.78rem; text-transform:uppercase; letter-spacing:.06em; color:var(--muted); background:color-mix(in srgb, var(--paper) 88%, var(--accent-soft)); position:sticky; top:0; }
+tr:last-child td { border-bottom:0; }
+td.num { text-align:right; font-variant-numeric:tabular-nums; }
+.badge { display:inline-block; border-radius:999px; padding:4px 8px; font-size:.73rem; font-weight:800; text-transform:uppercase; letter-spacing:.045em; white-space:nowrap; }
+.badge.critical { color:var(--critical); background:var(--critical-soft); }
+.badge.high { color:var(--high); background:var(--high-soft); }
+.badge.medium { color:var(--medium); background:var(--medium-soft); }
+.badge.strength { color:var(--good); background:var(--good-soft); }
+.callout { background:var(--accent-soft); border:1px solid color-mix(in srgb, var(--accent) 28%, var(--line)); border-radius:12px; padding:16px 18px; margin:16px 0; }
+.callout.warning { background:var(--high-soft); border-color:color-mix(in srgb, var(--high) 28%, var(--line)); }
+code, .source-ref { font-family:"SFMono-Regular",Consolas,"Liberation Mono",monospace; font-size:.86em; background:var(--code); padding:.15em .38em; border-radius:5px; overflow-wrap:anywhere; }
+pre { background:var(--code); border:1px solid var(--line); padding:15px; border-radius:10px; overflow:auto; font-size:.85rem; line-height:1.48; }
+.flow { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:10px; margin:18px 0; }
+.flow .step { border:1px solid var(--line); border-radius:11px; padding:13px; background:color-mix(in srgb,var(--paper) 90%,var(--accent-soft)); min-height:124px; }
+.flow .n { width:26px;height:26px;border-radius:50%;display:grid;place-items:center;background:var(--accent);color:var(--paper);font-weight:800;font-size:.78rem;margin-bottom:8px; }
+.flow strong { display:block; margin-bottom:4px; }
+.flow small { color:var(--muted); }
+ul,ol { padding-left:1.25rem; }
+li { margin:.35rem 0; }
+.two-col { display:grid; grid-template-columns:1fr 1fr; gap:18px; }
+.source-note { color:var(--muted); font-size:.85rem; }
+hr { border:0; border-top:1px solid var(--line); margin:24px 0; }
+footer { color:var(--muted); font-size:.84rem; padding:0 0 48px; }
+@media (max-width:900px) { .card,.card.wide { grid-column:span 6; } .flow { grid-template-columns:repeat(2,minmax(0,1fr)); } .two-col { grid-template-columns:1fr; } .toc { columns:1; } }
+@media (max-width:600px) { .header-inner,main,footer { width:min(100% - 24px,1180px); } header { padding:40px 6px 34px; } section { padding:20px; border-radius:12px; } .card,.card.wide { grid-column:span 12; } .flow { grid-template-columns:1fr; } h1 { font-size:2.1rem; } }
+@media print { body { background:#fff;color:#111;font-size:10.5pt; } header { background:#fff;color:#111;padding:20px 0;border-bottom:2px solid #333; } .header-inner,main,footer { width:100%; } section { box-shadow:none;border:0;border-radius:0;padding:12px 0;break-inside:avoid; } .table-wrap { overflow:visible; } table { min-width:0; } th { position:static; } .toc { display:none; } }
+</style>
+</head>
+<body>
+<header>
+<div class="header-inner">
+<div class="kicker">Independent source-level technical audit</div>
+<h1>Japan Medical Claims Anti-Fraud Synthesizer</h1>
+<div class="subtitle">Manuscript-package analysis and frozen-code review of the generation, fraud-injection, validation, feature-engineering, and machine-learning logic.</div>
+<div class="meta">
+<span>Repository: AmirHosseinAlikhahMishamandani/JapanMedicalClaimsAnti-FraudSynthesizer</span>
+<span>Frozen commit: 2f084dc214aa</span>
+<span>Manuscript bundle: jdsa_manuscript_v11_final.zip</span>
+<span>Audit date: 16 July 2026</span>
+</div>
+</div>
+</header>
+<main>
+<section id="summary">
+<h2>Technical summary</h2>
+<p class="lede"><strong>The project is a well-structured deterministic simulation and benchmarking framework, but the current manuscript is not scientifically ready in its present quantitative form.</strong> The architecture is coherent and the source is readable; however, confirmed code-path defects invalidate the published ablation interpretation, compromise model-selection independence, break feature-attribution semantics, and contradict several validation and fraud-mechanism statements.</p>
+<div class="status-banner"><strong>Audit disposition: major revision and complete rerun required.</strong> Preserve the engineering framework, but do not rely on Figure 8, current feature-importance explanations, final-test-selected model claims, or the stated clinical-readiness evidence until the source fixes below are applied and all outputs are regenerated.</div>
+<div class="grid">
+  <div class="card"><div class="label">Clean claims reported</div><div class="value">250,823</div><div class="note">The manuscript’s dataset-scale denominator.</div></div>
+  <div class="card"><div class="label">Fraud-label rows</div><div class="value">10,742</div><div class="note">4.28% of the clean claim count—not 3%.</div></div>
+  <div class="card"><div class="label">Configured plan budget</div><div class="value">7,525</div><div class="note">3% converted to planned mechanism units.</div></div>
+  <div class="card"><div class="label">Test claims</div><div class="value">51,149</div><div class="note">Reconstructed from the calibration-bin counts.</div></div>
+  <div class="card wide"><div class="label">Strongest genuine contribution</div><div class="value" style="font-size:1.35rem">Auditable multi-table simulation scaffold</div><div class="note">Clean generation, diagnosis-anchored details, explicit mutation stages, lineage intent, and operational top-k evaluation.</div></div>
+  <div class="card wide"><div class="label">Most consequential failure</div><div class="value" style="font-size:1.35rem">Reported analyses do not always measure what their labels claim</div><div class="note">The ablation figure is the clearest confirmed example; feature and graph names create additional semantic mismatches.</div></div>
+</div>
+<p class="source-note"><strong>Review boundary.</strong> This is a source-level audit of the manuscript bundle and all core execution paths supporting manuscript claims. The full 50,000-patient run and the stated 144-test suite were not re-executed because the uploaded bundle does not contain the repository, reference corpus, full generated outputs, or a locked environment.</p>
+</section>
+
+<section id="contents">
+<h2>Report contents</h2>
+<div class="toc">
+<a href="#scope">1. Scope and evidence</a>
+<a href="#architecture">2. What the system actually is</a>
+<a href="#findings">3. Severity-ranked findings</a>
+<a href="#fraud">4. Fraud logic and count reconciliation</a>
+<a href="#features">5. Feature and graph semantics</a>
+<a href="#ml">6. ML protocol and results</a>
+<a href="#validation">7. Validation, fidelity, and privacy</a>
+<a href="#package">8. Reproducibility package</a>
+<a href="#trust">9. What remains trustworthy</a>
+<a href="#remediation">10. Required remediation and rerun plan</a>
+<a href="#manuscript">11. Manuscript corrections</a>
+<a href="#sources">12. Source map and limitations</a>
+</div>
+</section>
+
+<section id="scope">
+<h2>Scope and evidence reviewed</h2>
+<div class="two-col">
+<div>
+<h3>Manuscript package</h3>
+<p>The uploaded archive contains 34 top-level files: manuscript source, journal style files, eight figures in both PDF and PNG, and twelve summary CSVs. It contains no compiled manuscript PDF, row-level benchmark data, source code, configuration files, manifests, full validation reports, test logs, or environment lock.</p>
+<ul>
+<li><strong>Archive SHA-256:</strong> <code>4f35abfeb9fef4f297bf402814761b42bb138a47c26a2160b7f77eecfddabe01</code></li>
+<li><strong>Primary text:</strong> <code>manuscript.tex</code></li>
+<li><strong>Quantitative evidence:</strong> dataset counts, model comparison, top-k, calibration, thresholds, bootstrap intervals, feature importance, permutation importance, ablation, provenance.</li>
+<li><strong>Hygiene issue:</strong> the bundle includes <code>.DS_Store</code>, and the ZIP includes macOS metadata although the repository’s own release guidance excludes it.</li>
+</ul>
+</div>
+<div>
+<h3>Frozen repository source</h3>
+<p>The repository was inspected at commit <code>2f084dc214aa2e68887d715e75e8a788def88e8b</code>, whose commit message is “code freeze for the submission.” The review covered the CLI and pipeline, manuscript configurations, patient/provider/graph/episode/claim/diagnosis/procedure/drug/DPC generators, fraud engine, validation and readiness modules, feature mart and graph features, leakage scanner, splitters, model training/evaluation, nested CV, calibration, top-k optimization, ablation, explainability, reporting, and dependency metadata.</p>
+<p><strong>Not independently executed:</strong> the full manuscript-scale generator, boosting backends, all 144 tests, or the complete archived release claimed in the manuscript.</p>
+</div>
+</div>
+<div class="callout"><strong>Interpretive frame.</strong> This is not a GAN, diffusion model, language model, or model learned from Japanese claim microdata. It is a rule-driven, reference-constrained simulator with deterministic pseudorandom sampling, followed by deterministic fraud mutations and conventional ML benchmarks.</div>
+</section>
+
+<section id="architecture">
+<h2>What the system actually does</h2>
+<p>The end-to-end logic is coherent and order-sensitive. Each stage writes relational tables that become inputs to the next stage; diagnoses are deliberately generated before procedures, drugs, and DPC rows.</p>
+<div class="flow">
+<div class="step"><div class="n">1</div><strong>Reference assets</strong><small>Population, NDB aggregates, facility masters, ICD, fee/drug/action masters, DPC tables</small></div><div class="step"><div class="n">2</div><strong>Dimensions</strong><small>Synthetic patients; pseudonymized/reference-shaped providers and provider specialties</small></div><div class="step"><div class="n">3</div><strong>Relationship prior</strong><small>Candidate patient-provider edges with locality, continuity, shopping, and anomaly heuristics</small></div><div class="step"><div class="n">4</div><strong>Care trajectories</strong><small>Episodes with care setting, specialty, dates, utilization weights, and expected claim counts</small></div><div class="step"><div class="n">5</div><strong>Clean claims</strong><small>Claim headers, one primary diagnosis, procedures, drugs, DPC rows, reconciled points/yen</small></div><div class="step"><div class="n">6</div><strong>Observed graph</strong><small>Final patient-provider edges rebuilt from generated claims</small></div><div class="step"><div class="n">7</div><strong>Fraud mutation</strong><small>Nine configured paths; plan, candidate skips, mutation audit, claim/provider labels</small></div><div class="step"><div class="n">8</div><strong>Quality gates</strong><small>Structure, billing, clinical, temporal, graph, fraud, fidelity, privacy</small></div><div class="step"><div class="n">9</div><strong>Feature marts</strong><small>Claim, provider, patient, temporal, DPC, and graph-derived predictors</small></div><div class="step"><div class="n">10</div><strong>ML and release</strong><small>Temporal split, model suite, top-k metrics, diagnostics, readiness and manuscript summaries</small></div>
+</div>
+<h3>Core modeling assumptions</h3>
+<div class="table-wrap"><table class=""><thead><tr><th>Layer</th><th>External constraint</th><th>Simulation assumption / limitation</th></tr></thead><tbody><tr><td>Patients</td><td>NDB sex-age and prefecture aggregates; municipal population weights</td><td>Chronicity, comorbidity, and risk bands are explicit age-based assumptions rather than estimated prevalence.</td></tr><tr><td>Providers</td><td>Public facility rows and specialty/bed/DPC attributes</td><td>Provider identities are replaced, but attribute combinations remain close to source facilities.</td></tr><tr><td>Episodes</td><td>Monthly utilization weights, capability constraints, geography</td><td>Care-setting, specialty, utilization intensity, duration, and expected claim-count probabilities are hand-configured.</td></tr><tr><td>Procedures and drugs</td><td>Official masters and selected public aggregates</td><td>Assignment is template/rule driven and uses a constrained subset of the full vocabularies.</td></tr><tr><td>DPC</td><td>ICD-to-MDC mappings, conversion and point tables</td><td>LOS billing uses a simplified single-period multiplication rather than piecewise accumulation.</td></tr><tr><td>Fraud</td><td>Nine configured mutation paths</td><td>Mechanism strength, subtype mix, prevalence budget, and monetary deltas are benchmark design choices.</td></tr><tr><td>ML</td><td>Standard supervised and anomaly models</td><td>Performance measures separability of these synthetic rules, not real-world Japanese fraud.</td></tr></tbody></table></div>
+</section>
+
+<section id="findings">
+<h2>Severity-ranked findings</h2>
+<p>The table separates engineering quality from scientific validity. “Critical” means the current manuscript result or interpretation is invalid without rerunning; “High” means a central claim, feature, or release decision is materially affected.</p>
+<div class="table-wrap"><table><thead><tr><th>Severity</th><th>Finding</th><th>Why it matters</th><th>Required action</th></tr></thead><tbody>
+<tr><td><span class="badge critical">Critical</span></td><td><strong>Figure 8 reports the wrong metric under the wrong split</strong></td><td>Ablations always use a random-stratified split. The configured objective name does not match the evaluator key, so the code silently falls back to PR-AUC. The values around 0.91 are therefore random-split PR-AUC, not normalized injected amount recovered at top 1%.</td><td>Withdraw or relabel Figure 8; fix the metric key; rerun every ablation on the locked temporal protocol.</td></tr><tr><td><span class="badge critical">Critical</span></td><td><strong>Model selection and threshold tuning consume the final test set</strong></td><td>Primary models are fit on the full pre-test training index, including rows separately declared as validation. The best model is then selected by test-set performance, and thresholds are optimized on the same test scores.</td><td>Create disjoint train/validation/test sets; select model, hyperparameters, calibration, and thresholds without test labels; evaluate the frozen pipeline once.</td></tr><tr><td><span class="badge critical">Critical</span></td><td><strong>Feature-attribution outputs are not mapped to actual transformed features</strong></td><td>One-hot-expanded coefficients/importances are resized onto the raw feature-name list. The file named shap_summary.csv is a proxy, and local “contributions” are absolute deviations from the median rather than model effects.</td><td>Use the preprocessing pipeline’s transformed feature names, aggregate encoded levels explicitly, and either calculate real SHAP values or rename/remove the outputs.</td></tr><tr><td><span class="badge high">High</span></td><td><strong>Several feature names do not match their computations</strong></td><td>days_since_same_procedure is copied from days since any prior patient claim; days_since_same_provider is time since any claim at the provider; diagnosis and specialty z-scores are grouped by episode type and provider type; several peer features are constants.</td><td>Correct definitions, add unit tests with hand-built histories, rebuild the feature mart, and rerun all models.</td></tr><tr><td><span class="badge high">High</span></td><td><strong>Graph “PageRank,” “betweenness,” and “community” fields are heuristics, not those graph algorithms</strong></td><td>The claim-level graph builder uses degree-normalized and logarithmic proxies; provider_community_id is projected degree. Full graph routines exist elsewhere but are not used by the feature path.</td><td>Rename proxy features or compute the stated graph measures on prior-only graph snapshots.</td></tr><tr><td><span class="badge high">High</span></td><td><strong>The manuscript’s fraud-mechanism narrative is inconsistent with frozen code and counts</strong></td><td>Near-duplicate claims are created and labeled as duplicate_billing / near_duplicate_claim. The reported 1,673 duplicate labels are exactly 837 ordinary duplicate allocations plus 836 near-duplicate allocations.</td><td>Correct Methods line 143 and report plan units, unique labeled claims, fraud-label rows, and clean/post-injection denominators separately.</td></tr><tr><td><span class="badge high">High</span></td><td><strong>The 3% parameter is not the realized claim-label prevalence</strong></td><td>The code converts 3% of 250,823 clean claims into 7,525 planned mechanism units, evenly allocated across nine paths. Realized labels total 10,742 (4.283% of the clean denominator), because campaign mechanisms can label multiple claims and insertion mechanisms change the denominator.</td><td>Rename the parameter to planned_mutation_budget_rate or change the allocator to enforce a final unique-claim prevalence target.</td></tr><tr><td><span class="badge high">High</span></td><td><strong>Fraud-amount reconciliation is not independent evidence</strong></td><td>The label amount and mutation-audit delta are written from the same function argument, and the validator checks their equality. Inserted-claim “before/after totals” may contain identifiers rather than independently recomputed monetary counterfactuals.</td><td>Build a true table-diff ledger and independently recompute clean versus injected claim totals before validating fraud amount.</td></tr><tr><td><span class="badge high">High</span></td><td><strong>Reported clinical validation does not enforce the age gate</strong></td><td>The publication report explicitly calls clinical plausibility validation with strict_age=False. The main pipeline also validates the fraud target directory rather than producing separate clean and post-injection clinical verdicts.</td><td>Enable strict age validation; run and publish separate clean and fraud-intended exception reports.</td></tr><tr><td><span class="badge high">High</span></td><td><strong>Provider rows may be linkable to real public facilities</strong></td><td>Provider IDs and names are changed, but public facility geography, bed count, capabilities, and specialty structure are preserved at near row-level granularity. Coarse k-anonymity summaries do not test source-to-synthetic record linkage.</td><td>Generate provider archetypes rather than one-to-one copies, perturb/bucket attributes, and run an explicit linkage attack before row-level release.</td></tr><tr><td><span class="badge high">High</span></td><td><strong>The manuscript ZIP is not the complete source package it describes</strong></td><td>The uploaded package contains LaTeX, figure files, and summary CSVs, but not the code, configs, inventories, policy files, manifests, full validation evidence, or tests claimed in the data-availability wording.</td><td>Publish one complete, checksummed archive or revise the manuscript to distinguish the manuscript bundle from the archival reproducibility release.</td></tr><tr><td><span class="badge medium">Medium</span></td><td><strong>Fidelity PASS is narrower than the prose implies</strong></td><td>Hard thresholds are configured for a small set of demographic/geographic/monthly dimensions. Many clinical, procedure, drug, DPC, and graph diagnostics are informational or use masters/rules rather than observed utilization distributions.</td><td>Publish a dimension-by-dimension evidence-strength matrix and require thresholds for every dimension used in scientific claims.</td></tr><tr><td><span class="badge medium">Medium</span></td><td><strong>Calibration is materially overconfident below the top bin</strong></td><td>In each of the first nine bins, mean predicted probability exceeds observed fraud rate—often by an order of magnitude. Calling those bins “conservative” reverses the direction of the error.</td><td>Correct the wording and calibrate on validation or out-of-fold predictions, not on the final test.</td></tr><tr><td><span class="badge medium">Medium</span></td><td><strong>DPC arithmetic is simplified</strong></td><td>The generator selects one DPC period from length of stay and multiplies that period’s daily points by the entire stay. It does not accumulate tier-specific daily rates across periods.</td><td>Describe this as a benchmark approximation or implement piecewise DPC period accumulation.</td></tr><tr><td><span class="badge medium">Medium</span></td><td><strong>The declared environment is not sufficient for every documented command</strong></td><td>The reporting module imports Matplotlib, but core and development dependency declarations omit it. Dependencies are lower-bounded rather than locked, and optional boosting libraries can materially change behavior across versions.</td><td>Add the missing reporting dependency and publish a lockfile/container digest with exact versions.</td></tr><tr><td><span class="badge medium">Medium</span></td><td><strong>Reference snapshots post-date part of the simulated claims period</strong></td><td>The provenance summary includes late-2025 and 2026 facility/fee references while the benchmark simulates April 2024 through March 2025.</td><td>Align reference vintages to the observation period or clearly frame the benchmark as a cross-vintage structural simulation.</td></tr>
+</tbody></table></div>
+</section>
+
+<section id="fraud">
+<h2>The fraud counts are explainable—but not as a 3% final prevalence</h2>
+<p>The reported 10,742 fraud-label rows are not an unexplained discrepancy. They reconcile exactly with the allocator and mechanism behavior. The crucial distinction is that <code>target_fraud_rate: 0.03</code> creates a <em>plan-unit budget</em>, not a final unique-claim-label rate.</p>
+<div class="grid">
+<div class="card"><div class="label">Configured budget</div><div class="value">3.00%</div><div class="note">Applied to clean claim count before injection.</div></div>
+<div class="card"><div class="label">Plan units</div><div class="value">7,525</div><div class="note">round(250,823 × 0.03).</div></div>
+<div class="card"><div class="label">Allocation</div><div class="value">837 + 8×836</div><div class="note">Uniformly divided across nine configured paths.</div></div>
+<div class="card"><div class="label">Realized label rows</div><div class="value">10,742</div><div class="note">Campaign paths can produce multiple labels.</div></div>
+</div>
+<div class="table-wrap"><table class=""><thead><tr><th>Component</th><th>Count</th><th>Code interpretation</th></tr></thead><tbody><tr><td>Ordinary duplicate allocation</td><td>837</td><td>Rows duplicated within an existing claim; high-level label duplicate_billing.</td></tr><tr><td>Near-duplicate allocation</td><td>836</td><td>New claims are inserted and labeled duplicate_billing / near_duplicate_claim.</td></tr><tr><td>Reported duplicate_billing total</td><td>1,673</td><td>837 + 836, exactly matching the manuscript summary.</td></tr><tr><td>Excessive-testing labels</td><td>4,053</td><td>Provider/campaign logic can label several claims per planned mechanism unit.</td></tr><tr><td>Six other mechanisms</td><td>5,016</td><td>6 × 836: DPC upcoding, upcoding, drug overprescribing, phantom billing, unbundling, collusion.</td></tr><tr><td>All reported fraud-label rows</td><td>10,742</td><td>1,673 + 4,053 + 5,016.</td></tr></tbody></table></div>
+<div class="callout warning"><strong>Near-duplicate contradiction.</strong> The manuscript says the near-duplicate path “did not contribute realized labels.” The frozen engine inserts a new claim and appends <code>fraud_type="duplicate_billing"</code>, <code>fraud_subtype="near_duplicate_claim"</code>. The combined duplicate count of 1,673 confirms that the path did contribute.</div>
+<h3>Denominator problem</h3>
+<p>Using the clean denominator, the fraud-label-row rate is <strong>4.283%</strong>. Several mechanisms insert claims, so the post-injection denominator is larger than 250,823; the manuscript does not report it. Based on the deterministic reported allocations, the code implies approximately <strong>253,498</strong> post-injection claims and a label-row rate of <strong>4.238%</strong>, but this is a source-derived inference rather than a verified output because the full run directory was absent.</p>
+<h3>Audit-ledger semantics</h3>
+<p>The ledger is useful for traceability, but its validation is not independent. <code>fraud_amount_points</code> and <code>delta_points</code> are both populated from the same argument to the label-appending function; the validator then checks that they match. For inserted claims, fields labeled as counterfactual before/after totals may contain source and new claim identifiers. Provider-collusion labels use a heuristic 25% amount even though the code copies a full claim to another provider.</p>
+<p><strong>Correct benchmark contract:</strong> distinguish planned mechanism units, mutation rows, label rows, unique labeled claims, inserted claims, and total monetary delta. Independently recompute monetary deltas from clean and injected tables.</p>
+</section>
+
+<section id="features">
+<h2>Feature names overstate or misstate several computations</h2>
+<p>The feature mart intends to be prior-only and leakage-aware, which is the correct design. However, key implementation details undermine the manuscript’s semantic interpretation.</p>
+<div class="table-wrap"><table class=""><thead><tr><th>Feature name</th><th>Frozen computation</th><th>Correct interpretation / fix</th></tr></thead><tbody><tr><td>days_since_same_provider</td><td>Time since the provider’s previous claim from any patient</td><td>Should be time since this patient’s previous claim with the same provider, or renamed provider_interarrival_days.</td></tr><tr><td>days_since_same_procedure</td><td>Direct copy of days_since_previous_claim</td><td>Compute prior occurrence of the same patient + procedure signature.</td></tr><tr><td>claim_amount_zscore_by_specialty</td><td>Grouped by provider_type</td><td>Use actual provider specialty or rename to provider-type z-score.</td></tr><tr><td>claim_amount_zscore_by_diagnosis</td><td>Grouped by episode_type</td><td>Use primary diagnosis code/chapter or rename to episode-type z-score.</td></tr><tr><td>dpc_los_peer_zscore</td><td>Constant 0.0</td><td>Compute a prior peer z-score or remove.</td></tr><tr><td>dpc_points_peer_zscore</td><td>Constant 0.0</td><td>Compute a prior peer z-score or remove.</td></tr><tr><td>provider_community_id</td><td>Projected provider degree</td><td>Not a community identifier; rename or compute temporal components/communities.</td></tr><tr><td>provider_pagerank_prior</td><td>Degree-based normalization</td><td>A centrality proxy, not PageRank.</td></tr><tr><td>provider_betweenness_prior</td><td>Logarithmic shared-neighbor proxy</td><td>A bridge heuristic, not shortest-path betweenness.</td></tr></tbody></table></div>
+<div class="status-banner"><strong>Internal contradiction:</strong> <code>dpc_points_peer_zscore</code> and <code>dpc_los_peer_zscore</code> are hard-coded to zero, yet the manuscript’s internal-importance table assigns them large importance values. This cannot be a real model attribution and confirms that the feature-importance mapping is broken.</div>
+<h3>Leakage control is lexical, not causal</h3>
+<p>The scanner catches obvious column names and text containing fraud-related tokens, raw identifiers, and raw dates. It does not test whether an apparently legitimate feature deterministically encodes an injection rule. Synthetic mechanisms can therefore produce target-proxy leakage through exact duplicate signatures, inserted-claim timing, point jumps, or graph structures without a forbidden name.</p>
+<h3>Recommended leakage tests</h3>
+<ul>
+<li>Train simple one-feature and rule-based probes for every feature; flag near-perfect mechanism separation.</li>
+<li>Compare clean versus injected feature distributions by mechanism and subtype.</li>
+<li>Run counterfactual tests in which label metadata are removed but mutation artifacts remain.</li>
+<li>Evaluate on redesigned “hard” mechanisms whose feature distributions overlap clean claims.</li>
+</ul>
+</section>
+
+<section id="ml">
+<h2>The headline scores are descriptive outputs, not untouched final-test estimates</h2>
+<p>The manuscript profile requests a temporal split and nested temporal blocked CV with provider grouping and a 30-day embargo. The primary runner nevertheless trains each candidate model on the full pre-test index, including rows separately written as validation, evaluates all candidates on the test set, and selects the best model using that test-set objective. Threshold strategies are also derived from the same test labels and scores.</p>
+<div class="callout warning"><strong>Protocol consequence.</strong> The values below can describe this particular synthetic test block, but the selected model’s ¥108.4 million top-1% result, its confidence interval, and its optimized thresholds are optimistic as confirmatory estimates because the test set participated in selection.</div>
+<h3>Reported model outputs</h3>
+<div class="table-wrap"><table class=""><thead><tr><th>Model</th><th>PR AUC</th><th>ROC AUC</th><th>Precision</th><th>Recall</th><th>F1</th><th>Amount @ 1%</th></tr></thead><tbody><tr><td>HistGradientBoosting</td><td>0.947</td><td>0.993</td><td>0.994</td><td>0.847</td><td>0.915</td><td>¥102,867,360</td></tr><tr><td>LightGBM</td><td>0.942</td><td>0.993</td><td>0.717</td><td>0.919</td><td>0.806</td><td>¥104,831,844</td></tr><tr><td>XGBoost</td><td>0.899</td><td>0.980</td><td>0.996</td><td>0.749</td><td>0.855</td><td>¥82,105,189</td></tr><tr><td>CatBoost</td><td>0.883</td><td>0.968</td><td>0.999</td><td>0.776</td><td>0.873</td><td>¥43,857,095</td></tr><tr><td>LogisticRegression</td><td>0.878</td><td>0.973</td><td>0.548</td><td>0.861</td><td>0.670</td><td>¥108,389,973</td></tr><tr><td>RandomForest</td><td>0.808</td><td>0.956</td><td>0.625</td><td>0.803</td><td>0.703</td><td>¥12,478,031</td></tr><tr><td>ExtraTrees</td><td>0.715</td><td>0.911</td><td>0.464</td><td>0.730</td><td>0.567</td><td>¥1,471,391</td></tr><tr><td>IsolationForest</td><td>0.113</td><td>0.760</td><td>0.169</td><td>0.346</td><td>0.227</td><td>¥2,437,306</td></tr><tr><td>DummyClassifier</td><td>0.034</td><td>0.500</td><td>0.000</td><td>0.000</td><td>0.000</td><td>¥1,860,467</td></tr></tbody></table></div>
+<p>The ranking result itself contains a useful operational insight: HistGradientBoosting leads PR AUC and F1, LightGBM leads recall, and logistic regression leads injected amount at 1% review. At 10% review, LightGBM and HistGradientBoosting slightly exceed logistic regression in recovered amount, so the preferred model depends on review capacity.</p>
+<h3>Why top-1% precision is identical across many models</h3>
+<p>The calibration table contains 51,149 test rows, so 1% review selects 512 rows. The manuscript reports 1,565 test positives. Therefore, any model that ranks 512 positives first necessarily has precision 1.000 and recall 0.327. The repeated 1.000 / 0.327 values mainly show that the generated positives are easy to place in the first 512 positions; amount ordering is the meaningful differentiator at that budget.</p>
+<h3>Calibration is overconfident, not conservative</h3>
+<div class="table-wrap"><table class=""><thead><tr><th>Bin</th><th>Mean predicted</th><th>Observed rate</th><th>Rows</th><th>Predicted ÷ observed</th></tr></thead><tbody><tr><td>1</td><td>0.0274</td><td>0.0018</td><td>40,000</td><td>15.2×</td></tr><tr><td>2</td><td>0.1406</td><td>0.0140</td><td>4,920</td><td>10.0×</td></tr><tr><td>3</td><td>0.2436</td><td>0.0191</td><td>1,993</td><td>12.8×</td></tr><tr><td>4</td><td>0.3452</td><td>0.0178</td><td>1,124</td><td>19.4×</td></tr><tr><td>5</td><td>0.4467</td><td>0.0275</td><td>654</td><td>16.2×</td></tr><tr><td>6</td><td>0.5460</td><td>0.0485</td><td>454</td><td>11.3×</td></tr><tr><td>7</td><td>0.6437</td><td>0.0588</td><td>306</td><td>10.9×</td></tr><tr><td>8</td><td>0.7447</td><td>0.0546</td><td>183</td><td>13.6×</td></tr><tr><td>9</td><td>0.8469</td><td>0.0753</td><td>146</td><td>11.2×</td></tr><tr><td>10</td><td>0.9937</td><td>0.9401</td><td>1,369</td><td>1.1×</td></tr></tbody></table></div>
+<p>Every lower bin overpredicts the observed rate, often by a large factor. The highest bin also overpredicts modestly. The model is useful for ranking inside the benchmark, but its scores are not calibrated probabilities—even before considering synthetic prevalence.</p>
+<h3>Figure 8 is a confirmed metric-label bug</h3>
+<div class="table-wrap"><table class=""><thead><tr><th>Ablation group</th><th>Published value</th><th>Published delta</th><th>Frozen-code meaning</th></tr></thead><tbody><tr><td>all_features</td><td>0.9090</td><td>+0.0000</td><td>Actually random-split PR-AUC in frozen code</td></tr><tr><td>minus_graph</td><td>0.9086</td><td>-0.0005</td><td>Actually random-split PR-AUC in frozen code</td></tr><tr><td>minus_temporal</td><td>0.9064</td><td>-0.0026</td><td>Actually random-split PR-AUC in frozen code</td></tr><tr><td>minus_clinical</td><td>0.9002</td><td>-0.0088</td><td>Actually random-split PR-AUC in frozen code</td></tr><tr><td>minus_amount</td><td>0.9086</td><td>-0.0004</td><td>Actually random-split PR-AUC in frozen code</td></tr><tr><td>only_graph</td><td>0.2355</td><td>-0.6735</td><td>Actually random-split PR-AUC in frozen code</td></tr><tr><td>only_temporal</td><td>0.2165</td><td>-0.6926</td><td>Actually random-split PR-AUC in frozen code</td></tr><tr><td>only_japan_reference_calibrated</td><td>0.4564</td><td>-0.4526</td><td>Actually random-split PR-AUC in frozen code</td></tr></tbody></table></div>
+<p>The ablation function calls a fresh random-stratified split. The experiment runner requests <code>fraud_amount_recovered_at_1pct</code>, while the evaluator produces <code>amount_recovered_at_1pct</code>. Because the requested key is absent, the code falls back to <code>pr_auc</code>. The published values must not be interpreted as economic recovery.</p>
+<h3>Explainability is not currently valid</h3>
+<ul>
+<li>Model coefficients/importances after one-hot encoding have more entries than raw input columns; <code>np.resize</code> repeats/truncates them onto unrelated raw names.</li>
+<li><code>shap_summary.csv</code> is not produced from SHAP values.</li>
+<li>Local explanations are feature distance from a median, independent of the fitted model.</li>
+<li>Permutation importance uses one shuffle per feature and no uncertainty interval.</li>
+</ul>
+</section>
+
+<section id="validation">
+<h2>Readiness PASS does not establish the breadth claimed in the manuscript</h2>
+<p>The project has multiple validators, and many checks are useful. The problem is the gap between what the gates actually enforce and what the paper says they establish.</p>
+<div class="table-wrap"><table class=""><thead><tr><th>Claimed evidence</th><th>Frozen behavior</th><th>Interpretation</th></tr></thead><tbody><tr><td>Clean and fraud-injected validation</td><td>The main pipeline points validation at the target fraud directory; it does not produce independent clean and fraud verdicts for the publication report.</td><td>A PASS cannot be described as two separately executed validation regimes.</td></tr><tr><td>Age-diagnosis gate passed</td><td>Publication clinical validation sets strict_age=False.</td><td>Age compatibility is not a hard reported gate.</td></tr><tr><td>Comprehensive structural integrity</td><td>Structural validator focuses on primary keys, child-to-claim foreign keys, and one primary diagnosis.</td><td>It does not establish claim patient/provider consistency with its episode, which matters after collusion inserts copied claims with changed providers.</td></tr><tr><td>Reference fidelity</td><td>Hard JS thresholds are concentrated in age, sex, prefecture, and monthly distribution; many other dimensions are informational.</td><td>Separate externally validated dimensions from rule-consistency and internal diagnostics.</td></tr><tr><td>Fraud amount reconciliation</td><td>Label amount is compared with an audit delta populated from the same argument.</td><td>This is bookkeeping consistency, not an independent counterfactual amount check.</td></tr><tr><td>Privacy readiness</td><td>Publication QIs are generalized and provider checks are coarse.</td><td>Passing aggregate cells does not establish unlinkability of provider microdata.</td></tr><tr><td>Leakage readiness</td><td>Column/text token scan and blocked-field list.</td><td>Direct leakage is screened; mechanism-induced proxy leakage is not.</td></tr></tbody></table></div>
+<h3>Provider release risk</h3>
+<p>Patients are fully synthesized from aggregate distributions. Providers are different: the generator starts from public facility rows and retains detailed facility attributes while replacing IDs/names. A record with a distinctive prefecture, city, bed count, DPC capability, specialty combination, and hours/capacity profile can be linked back to its source even when the name is changed. Because fraud labels and model scores are then assigned to these “synthetic” providers, row-level release requires stronger de-linking than current k-anonymity summaries provide.</p>
+<h3>Reference-vintage caveat</h3>
+<div class="table-wrap"><table class=""><thead><tr><th>Asset family</th><th>Source</th><th>Role</th></tr></thead><tbody><tr><td>population_geography</td><td>e-Stat municipal population reference</td><td>city/prefecture patient calibration</td></tr><tr><td>hospital_facility</td><td>MHLW hospital facility information</td><td>provider type/bed/DPC capability calibration</td></tr><tr><td>hospital_specialty</td><td>MHLW hospital specialty and consultation hours</td><td>provider specialty calibration</td></tr><tr><td>diagnosis_coding</td><td>WHO ICD-10 2019 metadata</td><td>ICD normalization and parent mapping</td></tr><tr><td>diagnosis_coding_japan</td><td>e-Stat Japanese disease classification</td><td>Japanese diagnosis classification reference</td></tr><tr><td>medical_fee</td><td>SSK basic medical-fee master</td><td>procedure and fee-point constraints</td></tr><tr><td>medical_fee_mhlw</td><td>MHLW medical fee information</td><td>billing rule context</td></tr><tr><td>medical_fee_pdf</td><td>SSK 2026-05-01 master PDF</td><td>medical fee master snapshot</td></tr><tr><td>claims_aggregate</td><td>MHLW NDB Open Data</td><td>aggregate patient/procedure/prescription calibration</td></tr></tbody></table></div>
+<p>The claims window is April 2024–March 2025, while several source labels refer to December 2025 or 2026 fee snapshots. That can be acceptable for a structural benchmark, but the manuscript should not imply a contemporaneously calibrated FY2024 reimbursement environment without qualification.</p>
+</section>
+
+<section id="package">
+<h2>The uploaded manuscript ZIP is not the archival release described in the paper</h2>
+<p>The paper says the manuscript source package contains source code, configurations, inventories, policies, metadata, and evidence archives. The uploaded ZIP contains only the paper bundle summarized below.</p>
+<div class="table-wrap"><table class=""><thead><tr><th>Category</th><th>Files present</th><th>What is missing</th></tr></thead><tbody><tr><td>LaTeX and bibliography</td><td>5</td><td>No compiled PDF; no revision log.</td></tr><tr><td>Figures</td><td>16</td><td>No figure-generation scripts or underlying full experiment outputs.</td></tr><tr><td>Summary CSVs</td><td>12</td><td>No row-level tables, feature mart, fold assignments, predictions, manifests, or complete validation evidence.</td></tr><tr><td>Code and configuration</td><td>0</td><td>Repository source, exact run configs inside the archive, environment lock, and execution scripts.</td></tr><tr><td>Governance and reproducibility</td><td>0</td><td>Dataset card, data dictionary, privacy report, intended/prohibited-use policy, checksums, test report.</td></tr><tr><td>Unwanted metadata</td><td>.DS_Store</td><td>ZIP also contains macOS metadata.</td></tr></tbody></table></div>
+<p>The public repository source helps close part of this gap, but the manuscript and archive should use precise terms: <em>manuscript bundle</em>, <em>code repository</em>, <em>reference-data archive</em>, and <em>generated-output archive</em> are distinct artifacts.</p>
+<h3>Environment reproducibility</h3>
+<p>The declared package dependencies include NumPy, pandas, PyArrow, PyYAML, and scikit-learn, with optional XGBoost, LightGBM, and CatBoost. The reporting code imports Matplotlib, but neither core nor development dependencies include it. Minimum-version ranges are insufficient for an exact benchmark freeze. Publish a lockfile or container image digest and record the actual dependency versions used for every manuscript table.</p>
+</section>
+
+<section id="trust">
+<h2>What remains trustworthy and useful</h2>
+<div class="table-wrap"><table><thead><tr><th>Status</th><th>Asset or conclusion</th><th>Assessment</th></tr></thead><tbody>
+<tr><td><span class="badge strength">Strength</span></td><td><strong>Modular, auditable staging</strong></td><td>The pipeline separates patient/provider generation, episodes, claims, clinical details, fraud injection, validation, feature construction, ML, and readiness outputs.</td></tr><tr><td><span class="badge strength">Strength</span></td><td><strong>Diagnosis-first dependency order</strong></td><td>Diagnoses anchor procedures, drugs, and DPC mappings, reducing impossible downstream combinations and making generation order explicit.</td></tr><tr><td><span class="badge strength">Strength</span></td><td><strong>Clean baseline plus mutation layer</strong></td><td>Fraud is applied after clean generation, with separate output tables and plan/candidate/mutation/label artifacts.</td></tr><tr><td><span class="badge strength">Strength</span></td><td><strong>Deterministic reproducibility intent</strong></td><td>Stage-specific seeds, frozen configurations, manifests, file hashes, and a public code state make controlled reruns feasible once packaging gaps are repaired.</td></tr><tr><td><span class="badge strength">Strength</span></td><td><strong>Operational ranking metrics</strong></td><td>Top-k precision, recall, and recovered injected amount expose review-budget trade-offs that global AUC metrics do not.</td></tr><tr><td><span class="badge strength">Strength</span></td><td><strong>Explicit scope caveat</strong></td><td>The manuscript correctly states that synthetic model performance is not evidence of real Japanese fraud prevalence or deployment readiness.</td></tr>
+</tbody></table></div>
+<h3>Quantitative statements that can still be used—with qualification</h3>
+<ul>
+<li>The clean table row counts and reported summary CSV values appear internally copied consistently into the manuscript.</li>
+<li>The 10,742 fraud labels are exactly explainable from the frozen allocation and mechanism logic.</li>
+<li>The synthetic dataset is highly separable under the current mechanisms; the reported AUC/PR-AUC/top-k tables describe that benchmark instance.</li>
+<li>Top-k amount curves demonstrate that different models optimize different review budgets.</li>
+<li>The low fraud-type macro-F1 is a useful negative result: mechanism-family discrimination is much weaker than binary detection.</li>
+</ul>
+<p><strong>Do not infer:</strong> real Japanese fraud prevalence, real provider risk, production thresholds, external validity, or causal importance of the currently named features.</p>
+</section>
+
+<section id="remediation">
+<h2>Required remediation and rerun plan</h2>
+<h3>Priority 0 — invalidate and regenerate affected evidence</h3>
+<ol>
+<li><strong>Repair the feature mart.</strong> Correct composite-history features, peer groups, DPC peer statistics, and graph semantics. Remove constant and mislabeled columns. Add deterministic unit tests with small hand-computed histories.</li>
+<li><strong>Repair experiment separation.</strong> Make train, validation, and test disjoint in both artifacts and actual fitting. Use nested CV or the validation block for model/hyperparameter selection, probability calibration, and threshold selection.</li>
+<li><strong>Lock the model before final testing.</strong> Evaluate the selected pipeline once on the untouched late-period test block. Do not select the winner on final-test amount.</li>
+<li><strong>Repair ablation.</strong> Use the same temporal split, same fixed model/hyperparameters, and the canonical evaluator key <code>amount_recovered_at_1pct</code>. Report both absolute yen and normalized share with explicit denominators.</li>
+<li><strong>Repair explainability.</strong> Obtain transformed names from the preprocessor, aggregate one-hot levels transparently, calculate repeated permutation importance with intervals, and use real SHAP only where supported.</li>
+<li><strong>Regenerate all tables, figures, prose, and conclusion language.</strong> Current Figures 4, 5, 7, and 8 and related text require re-audit; Figure 8 must be replaced.</li>
+</ol>
+<h3>Priority 1 — strengthen benchmark validity and governance</h3>
+<ol start="7">
+<li>Report clean and post-injection row counts, plan units, mutation rows, label rows, unique labeled claims, and rates under both denominators.</li>
+<li>Replace same-source amount reconciliation with an independent table-diff and claim-total reconciliation.</li>
+<li>Run clean and fraud-injected validation separately; enable strict age checks and explicitly whitelist only intended fraud-induced clinical exceptions.</li>
+<li>Expand external-fidelity thresholds or downgrade unsupported dimensions from “validated” to “diagnostic.”</li>
+<li>Generate de-linked provider archetypes and perform a source-linkage attack before any row-level provider release.</li>
+<li>Use provider- or patient-cluster bootstrap intervals where dependence matters, and include model-selection uncertainty.</li>
+</ol>
+<h3>Priority 2 — reproducibility and nomenclature</h3>
+<ol start="13">
+<li>Add Matplotlib to the reporting environment, lock all dependency versions, and publish a container digest.</li>
+<li>Align or clearly disclose source vintages, especially 2026 fee references used for a FY2024–2025 simulation.</li>
+<li>Package code, configs, provenance, manifests, test output, full validation reports, figure scripts, and checksums in one archival release.</li>
+<li>Rename proxy tasks and proxy features so the artifact name states what is actually computed.</li>
+</ol>
+<h3>Correct experimental sequence</h3>
+<pre>clean generation → separate clean validation
+                  → fraud injection → independent mutation/amount reconciliation
+                  → separate post-injection validation
+                  → fixed feature mart and causal leakage probes
+                  → temporal train / validation / untouched test
+                  → train + nested/validation selection
+                  → calibration and thresholds on validation/OOF only
+                  → lock pipeline
+                  → one-time final test + cluster bootstrap
+                  → same-split ablations + valid explainability
+                  → regenerate manuscript and archival evidence</pre>
+</section>
+
+<section id="manuscript">
+<h2>Manuscript corrections by location</h2>
+<div class="table-wrap"><table class=""><thead><tr><th>Location</th><th>Current implication</th><th>Required correction</th></tr></thead><tbody><tr><td>Methods, line 143</td><td>Near-duplicate candidates produced no realized labels.</td><td>State that 836 near-duplicate claims were inserted and reported under the high-level duplicate_billing label; explain subtype aggregation.</td></tr><tr><td>Methods, lines 143–145</td><td>Mutation audit contains independent before/after counterfactual totals and delta verification.</td><td>Qualify current ledger as traceability metadata; implement and then describe independent diffs.</td></tr><tr><td>Methods, line 168</td><td>Validation is executed over both clean and injected outputs.</td><td>Describe actual target-directory behavior or rerun separate validation and publish both reports.</td></tr><tr><td>Methods, line 168</td><td>Age-diagnosis compatibility is a passing clinical gate.</td><td>Remove until strict_age=True is executed and reported.</td></tr><tr><td>Methods, lines 170–172</td><td>Fidelity/privacy/leakage readiness is comprehensive.</td><td>Differentiate hard thresholds, informational diagnostics, aggregate release checks, and causal proxy leakage.</td></tr><tr><td>Methods, line 178</td><td>Temporal/nested design supports the primary benchmark.</td><td>Explain that current primary selection is test-driven, or fix the protocol before retaining the claim.</td></tr><tr><td>Results, line 311 and Figure 7</td><td>Lower bins are conservative.</td><td>Replace with “substantially overconfident” and report validation-based calibration after rerun.</td></tr><tr><td>Results, lines 322–340; Figures 4–5</td><td>Named features have valid model attributions.</td><td>Withdraw until transformed feature names and attributions are repaired.</td></tr><tr><td>Results, lines 344–351; Figure 8</td><td>Values are normalized top-1% amount recovery.</td><td>Withdraw: frozen code emits random-split PR-AUC due a key mismatch.</td></tr><tr><td>Discussion, lines 365–367</td><td>Ablation and feature importance establish multi-signal learning and readiness-gate protection.</td><td>Rewrite after corrected experiments; current evidence does not support this interpretation.</td></tr><tr><td>Data availability, lines 373 and 393–397</td><td>The manuscript source package contains code/config/evidence materials.</td><td>Distinguish the uploaded paper bundle from the GitHub and archival release, and publish a complete checksummed archive.</td></tr><tr><td>Conclusion, line 377</td><td>Interpretability and readiness evidence are established.</td><td>Limit conclusion to engineering framework and corrected, independently evaluated results.</td></tr></tbody></table></div>
+</section>
+
+<section id="sources">
+<h2>Source map and audit limitations</h2>
+<h3>Most load-bearing source paths</h3>
+<div class="table-wrap"><table class=""><thead><tr><th>Area</th><th>Source paths</th><th>Evidence used</th></tr></thead><tbody><tr><td>Pipeline and lineage</td><td>src/japan_claims_anti_fraud/pipeline.py; configs/manuscript_*.yaml</td><td>Stage order, plan allocation, target-directory validation, default ML lineage config.</td></tr><tr><td>Fraud engine</td><td>src/japan_claims_anti_fraud/generators/fraud_injection_engine.py</td><td>Near duplicates, campaign labels, inserted claims, audit/label writing, collusion amount.</td></tr><tr><td>Fraud validation</td><td>src/japan_claims_anti_fraud/validation/fraud_validation.py</td><td>Plan reconciliation, same-source amount equality, optional target-rate check.</td></tr><tr><td>Publication validation</td><td>src/japan_claims_anti_fraud/validation/validation_report.py; generators/validation_engine.py</td><td>strict_age=False and target-only validation scope.</td></tr><tr><td>Features</td><td>src/japan_claims_anti_fraud/features/feature_mart_builder.py</td><td>Rolling-history definitions, peer groups, hard-coded DPC fields.</td></tr><tr><td>Graph features</td><td>src/japan_claims_anti_fraud/features/graph_features.py</td><td>Prior-only update logic and proxy graph formulas.</td></tr><tr><td>Experiment runner</td><td>src/japan_claims_anti_fraud/ml/experiment_runner.py</td><td>Training indices, validation artifact mismatch, test-set selection, output generation.</td></tr><tr><td>Ablation/evaluation</td><td>src/japan_claims_anti_fraud/ml/ablation.py; ml/evaluate.py</td><td>Random split and canonical amount metric key.</td></tr><tr><td>Explainability</td><td>src/japan_claims_anti_fraud/ml/explainability.py</td><td>np.resize mapping and median-distance local proxy.</td></tr><tr><td>Packaging</td><td>pyproject.toml; requirements*.txt; README.md</td><td>Dependency gap, documented reproduction, test-status claim and release guidance.</td></tr><tr><td>Manuscript claims</td><td>manuscript.tex; twelve summary CSVs</td><td>Narrative statements, figures, metrics, calibration, ablation, provenance.</td></tr></tbody></table></div>
+<h3>Limitations of this audit</h3>
+<ul>
+<li>The full repository could not be cloned into the analysis runtime; source files were retrieved from GitHub at the frozen commit through the connected repository interface.</li>
+<li>The manuscript-scale generation and model training were not rerun. Findings labeled “confirmed” follow directly from the frozen source and supplied summary outputs; the inferred post-injection row count is explicitly marked as an inference.</li>
+<li>The claimed Zenodo release and GitHub release tag were not independently established from the supplied manuscript bundle during this source audit.</li>
+<li>The report does not assess whether every public reference asset may legally be redistributed; it assesses code/manuscript consistency and technical reproducibility.</li>
+<li>No real patient data were present or reviewed.</li>
+</ul>
+<p class="source-note">This report uses exact repository paths and manuscript line references rather than reproducing large portions of copyrighted source or article text. It is an engineering and scientific-method audit, not a legal opinion or peer-review decision.</p>
+</section>
+</main>
+<footer>
+<div><strong>Artifact:</strong> technical audit of <code>jdsa_manuscript_v11_final.zip</code> and repository commit <code>2f084dc214aa</code>. Generated 16 July 2026.</div>
+</footer>
+</body>
+</html>

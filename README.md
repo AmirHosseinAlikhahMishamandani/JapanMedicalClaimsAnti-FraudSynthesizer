@@ -1,175 +1,150 @@
 # Japan Medical Claims Anti-Fraud Synthesizer
 
-A reproducible, Japan-calibrated synthetic medical claims generation and anti-fraud machine-learning benchmark framework.
+A reproducible, reference-constrained simulator and evaluation framework for research on synthetic Japanese medical claims and controlled anti-fraud benchmarks.
 
-This repository generates multi-table synthetic Japanese medical claims data for research on fraud detection, data quality validation, privacy-preserving benchmarking, and reproducible machine-learning experiments. It produces patients, providers, provider specialties, episodes, claims, diagnoses, procedures, drugs, DPC billing rows, provider-patient graph edges, controlled fraud labels, validation reports, feature marts, and multi-task ML benchmark artifacts.
+This repository contains no real claim microdata and no observed provider-level fraud labels. It is not a clinical, payment, enforcement, or provider-ranking system. The v12 workflow is designed to make simulation assumptions, fraud accounting, temporal leakage controls, and evidence limits inspectable. Empirical conclusions require the generated run artifacts; those artifacts are intentionally excluded from source control.
 
-The project is designed for research use, manuscript preparation, and benchmark reproducibility. It is **not** intended for clinical decision-making, payment adjudication, provider ranking in production, or patient/provider identification.
+## Scientific scope
 
----
+The pipeline can generate patients, providers, specialties, episodes, claims, diagnoses, procedures, drugs, DPC rows, provider-patient edges, controlled fraud mutations, validation reports, feature marts, and machine-learning evaluation artifacts.
 
-## Key Contributions
+The project uses four distinct kinds of evidence:
 
-- **Japan-calibrated synthetic claims generation** using reference-constrained schema design and healthcare-domain rules.
-- **Multi-table claims model** covering patients, providers, episodes, claims, diagnoses, procedures, drugs, DPC rows, and fraud labels.
-- **Controlled fraud injection** with explicit fraud plans, mutation audits, candidate audits, and label reconciliation.
-- **Validation-first pipeline** covering structural, billing, clinical, temporal, graph, fraud, statistical, fidelity, and privacy checks.
-- **Leakage-aware feature engineering** for claim-level, provider-level, and graph/edge-aware anti-fraud modeling.
-- **Multi-task ML benchmark suite** including claim-level fraud detection, fraud-type classification, provider-level ranking, edge anomaly detection, held-out fraud type evaluation, held-out prefecture evaluation, and temporal drift evaluation.
-- **Manuscript readiness gate** that verifies validation status, privacy thresholds, fraud coverage, feature leakage checks, ML artifact completeness, split protocols, and benchmark-vs-dummy performance.
+| Evidence class | What it supports | What it does not support |
+| --- | --- | --- |
+| Directly calibrated external | Agreement with a named aggregate that directly constrains generation | Held-out validation or claim-level realism |
+| Indirectly constrained external | Agreement with another available reference asset | Independence from the generator |
+| Held-out/non-targeted fidelity | A diagnostic not directly targeted during generation | Equivalence to real Japanese claim microdata |
+| Internal integrity / privacy governance | Software invariants, reconciliation, and release-risk checks | External clinical validity or a formal privacy guarantee |
 
----
+Every manuscript claim should preserve these distinctions. “Japan-calibrated” in this project means constrained by documented aggregate references and rules; it does not mean that synthetic joint distributions or fraud prevalence have been validated against confidential Japanese claims.
 
-## Repository Layout
+## v12 scientific contract
+
+The corrected workflow is built around these invariants:
+
+- Fraud requests are counted as mutation events against the clean-claim denominator. They are not presented as final fraud prevalence.
+- Fraud mechanism, family, and subtype are separate fields. `duplicate_near_claim` is a distinct mechanism rather than an alias for exact duplicate billing.
+- Amount deltas are recomputed from clean and injected counterfactual claim totals and reconciled independently of the label amount.
+- Historical features use strictly earlier dates. Claims on the same date do not update one another’s history.
+- Graph features are derived from prior-only bipartite and projected graphs. PageRank, betweenness, clustering, connected-component identifiers, and component density are calculated graph quantities; the bridge/collusion score remains explicitly described as a heuristic.
+- The final temporal interval is isolated before candidate training. Development nested cross-validation selects the model and hyperparameters; a preceding interval fits calibration and thresholds; the frozen policy is written before one audited final-test access.
+- The primary estimand permits recurring providers across time but excludes raw entity IDs from predictors; provider and patient overlap is measured without target labels and is not used for model selection.
+- Ties in claim ranking are resolved with stable claim IDs.
+- Generalization challenges and feature ablations are development-only. They do not influence the untouched final interval.
+- Multi-seed summaries require five independent, complete generation-and-model runs. Model bootstrap resampling is not a substitute for generation seeds.
+- Failed or partial stages are retained as auditable failures and are not silently treated as completed results.
+
+## Scale profiles
+
+The manuscript profile and library scalability defaults are intentionally different:
+
+| Profile | Patients | Episodes | Purpose |
+| --- | ---: | ---: | --- |
+| `configs/manuscript_generation_v12.yaml` | 50,000 | 150,000 | One complete v12 manuscript scenario; repeat for five independent seeds |
+| `GenerationConfig()` / `PipelineConfig()` defaults | 500,000 | 1,000,000 | Scalability-oriented constructor defaults, not the manuscript sample size and not evidence that a run completed |
+| `configs/tiny_generation.yaml` | 50 | 100 | Fast command and environment smoke test |
+| `configs/v2_generation.yaml` | 2,000 | 5,000 | Legacy/moderate development profile |
+
+Do not describe the 500,000/1,000,000 defaults as the v12 experimental cohort. Do not combine the five 50,000/150,000 runs into one pseudo-cohort; retain per-seed values and report variation across independent runs.
+
+## Repository layout
 
 ```text
-configs/                         Run profiles for generation, fraud, validation, and ML
-data/                            Reference masters, lookup tables, and rule files
-docs/                            Runbook, architecture notes, inventories, and process documentation
+configs/                         Generation, fraud, validation, and ML profiles
+data/                            Reference masters, lookup tables, and clinical rules
+docs/                            Runbook, architecture notes, and inventories
 src/japan_claims_anti_fraud/     Installable Python package
-tests/                           Pytest suite and standard-library quality runner
-benchmarks/                      Optional runtime benchmark scripts
-scripts/                         Utility scripts
+tests/                           Pytest suite and lightweight quality runner
+benchmarks/                      Optional engineering benchmarks
+scripts/                         Revision runner and release-hygiene utilities
+outputs/                         Generated runs; excluded from source control
 main.py                          Legacy compatibility wrapper
-pyproject.toml                   Package metadata and optional dependency groups
-requirements.txt                 Runtime dependencies
-requirements-dev.txt             Runtime + test dependencies
+pyproject.toml                   Package metadata and exact dependency declarations
+requirements*.txt               Exact revision environments
 ```
 
-Generated datasets and experiment outputs are written under:
+## Installation and exact revision environment
+
+The package supports Python 3.10 or newer. The v12 revision environment used Python 3.12.12 with the exact package pins below.
 
 ```text
-outputs/
-data/synthetic/
+Python 3.12.12
+pip 26.1.1
+macOS 27.0, arm64
 ```
 
-These generated artifacts are intentionally excluded from source control.
-
----
-
-## What the Pipeline Produces
-
-A full run can create the following core tables:
+Runtime pins:
 
 ```text
-patients.csv / .parquet
-providers.csv / .parquet
-provider_specialties.csv / .parquet
-episodes.csv / .parquet
-claims.csv / .parquet
-claim_diagnoses.csv / .parquet
-claim_procedures.csv / .parquet
-claim_drugs.csv / .parquet
-claim_dpc.csv / .parquet
-fraud_labels.csv / .parquet
-provider_fraud_labels.csv / .parquet
-provider_patient_edges.csv / .parquet
-candidate_provider_patient_edges.csv / .parquet
+numpy==2.2.6
+pandas==2.3.3
+pyarrow==23.0.1
+PyYAML==6.0.3
+scikit-learn==1.7.2
+scipy==1.16.3
+matplotlib==3.10.7
+networkx==3.6
+joblib==1.5.2
+psutil==7.1.3
 ```
 
-It also writes validation, metadata, and benchmark artifacts such as:
+Optional manuscript model backends:
 
 ```text
-validation_report_v2.md
-validation_report_v2.csv
-readiness_report.md
-readiness_report.json
-dataset_card.md
-dataset_card.json
-reference_fidelity_report.csv
-privacy_report.csv
-fraud_validation_report.csv
-fraud_mutation_audit.csv
-feature_mart_claim_level.csv
-primary_benchmark_metrics.csv
-model_comparison.csv
-task_metrics.csv
-top_k_metrics.csv
-calibration_curve.csv
-feature_importance.csv
-permutation_importance.csv
-shap_summary.csv
+xgboost==3.2.0
+lightgbm==4.6.0
+catboost==1.2.10
 ```
 
----
+Development pins:
 
-## Installation
+```text
+pytest==9.0.3
+hypothesis==6.152.7
+```
 
-Use Python 3.10 or newer.
-
-For development and testing, create the virtual environment **outside the repository** if you want repository hygiene tests to pass.
+Create the virtual environment outside the repository so hygiene checks do not inspect it:
 
 ```bash
-python3 -m venv ../.venvs/jclaims
-source ../.venvs/jclaims/bin/activate
+python3.12 -m venv ../.venvs/jclaims-v12
+source ../.venvs/jclaims-v12/bin/activate
 python -m pip install --upgrade pip setuptools wheel
-python -m pip install -e ".[dev]"
+python -m pip install -e ".[dev,boosting]"
+python -c "import numpy, pandas, sklearn, xgboost, lightgbm, catboost; print('environment imports ok')"
 ```
 
-Runtime-only installation:
-
-```bash
-python -m pip install -r requirements.txt
-```
-
-Runtime plus test dependencies:
+The equivalent requirements-file installation is:
 
 ```bash
 python -m pip install -r requirements-dev.txt
+python -m pip install xgboost==3.2.0 lightgbm==4.6.0 catboost==1.2.10
 ```
 
-Optional extras:
+## Command-line interface
 
-```bash
-python -m pip install -e ".[parquet]"      # native Parquet support through pyarrow
-python -m pip install -e ".[performance]"  # optional performance checks
-python -m pip install -e ".[boosting]"     # optional XGBoost, LightGBM, CatBoost models
-```
-
-For the full manuscript ML benchmark, install all relevant extras:
-
-```bash
-python -m pip install -e ".[dev,parquet,boosting]"
-python -c "import xgboost, lightgbm, catboost; print('boosting backends ok')"
-```
-
----
-
-## Command-Line Interface
-
-After installation, the main entry point is:
-
-```bash
-jclaims --help
-```
-
-Main commands:
+The supported entry point is `jclaims`:
 
 ```text
-jclaims generate          Generate synthetic claims data
-jclaims inject-fraud      Inject controlled fraud into an existing run
-jclaims validate          Validate generated or fraud-injected outputs
-jclaims build-features    Build feature marts for ML
-jclaims train             Run ML benchmarks
-jclaims report            Generate report artifacts from ML outputs
-jclaims readiness         Run final manuscript/release readiness gates
+jclaims generate          Generate a clean run and optionally inject fraud
+jclaims inject-fraud      Inject fraud into an existing clean run
+jclaims validate          Rebuild modular validation artifacts
+jclaims build-features    Build claim, provider, patient, label, and lineage marts
+jclaims train             Run the configured legacy or v12 ML protocol
+jclaims report            Render plots from an ML experiment directory
+jclaims readiness         Apply smoke or manuscript readiness gates
 ```
 
----
+Use `jclaims --help` or `jclaims <command> --help` for the exact arguments.
 
-## Quick Smoke Run
+## Fast smoke workflow
 
-Use the smoke run for environment checks and fast development validation.
+This checks command wiring; it is not a manuscript experiment:
 
 ```bash
-jclaims generate --config configs/tiny_generation.yaml
-
-jclaims inject-fraud \
-  --config configs/v2_fraud.yaml \
-  --run-dir outputs/generation_runs/tiny
-
-jclaims validate \
-  --run-dir outputs/generation_runs/tiny/fraud_injected
+jclaims generate \
+  --config configs/tiny_generation.yaml \
+  --fraud-config configs/v2_fraud.yaml
 
 jclaims build-features \
   --run-dir outputs/generation_runs/tiny
@@ -181,461 +156,355 @@ jclaims train \
 
 jclaims report \
   --experiment-dir outputs/ml_experiments/tiny
+
+jclaims readiness \
+  --run-dir outputs/generation_runs/tiny \
+  --mode smoke
 ```
 
-Expected output locations:
+The unversioned manuscript profiles and `configs/v2_fraud.yaml`, `configs/v2_generation.yaml`, `configs/v2_ml.yaml`, and `configs/ml_smoke.yaml` remain compatibility/development profiles. They are not substitutes for the explicit v12 configs.
 
-```text
-outputs/generation_runs/tiny/
-outputs/generation_runs/tiny/fraud_injected/
-outputs/ml_experiments/tiny/
-```
+## Direct single-config manuscript workflow
 
----
+The exact checked-in primary configs are:
 
-## Standard Run
+- generation: `configs/manuscript_generation_v12.yaml`
+- fraud: `configs/manuscript_fraud_v12.yaml`
+- ML: `configs/ml_manuscript_v12.yaml`
+- validation thresholds and gates: `configs/validation_config_v12.yaml`
 
-Use the standard run for a moderate end-to-end dataset and benchmark.
-
-```bash
-jclaims generate --config configs/v2_generation.yaml
-
-jclaims inject-fraud \
-  --config configs/v2_fraud.yaml \
-  --run-dir outputs/generation_runs/v2_small
-
-jclaims validate \
-  --run-dir outputs/generation_runs/v2_small/fraud_injected
-
-jclaims build-features \
-  --run-dir outputs/generation_runs/v2_small
-
-jclaims train \
-  --config configs/v2_ml.yaml \
-  --feature-mart outputs/generation_runs/v2_small/fraud_injected/feature_mart_claim_level.csv \
-  --output-dir outputs/ml_experiments/v2_small
-
-jclaims report \
-  --experiment-dir outputs/ml_experiments/v2_small
-```
-
----
-
-## Manuscript Reproduction Run
-
-Use this sequence to reproduce the full manuscript-scale artifacts.
+Run the exact checked-in YAML values once as follows:
 
 ```bash
 jclaims generate \
-  --config configs/manuscript_generation.yaml \
-  --fraud-config configs/manuscript_fraud.yaml
+  --config configs/manuscript_generation_v12.yaml \
+  --fraud-config configs/manuscript_fraud_v12.yaml
 
 jclaims build-features \
-  --run-dir outputs/generation_runs/manuscript
+  --run-dir outputs/revision_runs/jdsa-404d6841-v12-20260716/manual_primary
 
 jclaims train \
-  --config configs/ml_manuscript.yaml \
-  --feature-mart outputs/generation_runs/manuscript/fraud_injected/feature_mart_claim_level.csv \
-  --output-dir outputs/ml_experiments/manuscript
+  --config configs/ml_manuscript_v12.yaml \
+  --feature-mart outputs/revision_runs/jdsa-404d6841-v12-20260716/manual_primary/feature_mart_claim_level.csv \
+  --output-dir outputs/revision_runs/jdsa-404d6841-v12-20260716/manual_primary/model
 
 jclaims report \
-  --experiment-dir outputs/ml_experiments/manuscript
+  --experiment-dir outputs/revision_runs/jdsa-404d6841-v12-20260716/manual_primary/model
 
 jclaims readiness \
-  --run-dir outputs/generation_runs/manuscript \
+  --run-dir outputs/revision_runs/jdsa-404d6841-v12-20260716/manual_primary \
   --mode manuscript
 ```
 
-The final readiness command is the hard manuscript gate. It checks that:
+Treat a nonzero exit from any command as a failed stage. The readiness gate is necessary but does not convert synthetic evaluation into real-world validation. This direct sequence uses the literal seeds in each YAML. The canonical isolated multi-seed runner overrides stage seeds from each scenario specification; use that runner, described below, for manuscript-level variability claims.
 
-- high-severity validation failures are absent,
-- structural failures are absent,
-- clinical failures are either absent or explicitly expected fraud signals,
-- key fidelity dimensions are backed by reference reports,
-- privacy hard thresholds pass,
-- fraud counts meet the configured plan,
-- fraud labels reconcile with mutation audit rows,
-- all enabled fraud types are represented,
-- leakage scanning passes on the actual ML feature matrix,
-- required ML artifacts exist,
-- benchmark tasks are complete,
-- proxy diagnostics remain separate from primary benchmark metrics,
-- task split protocols and rationales are documented,
-- non-dummy models beat the dummy baseline.
+## Fraud accounting and prevalence
 
-A successful manuscript run should produce:
+`target_fraud_rate` is retained as a compatibility alias. Its v12 meaning is the requested mutation-event rate, not the final share of fraudulent claims.
+
+The intended quantities are:
 
 ```text
-outputs/generation_runs/manuscript/readiness_report.md
-outputs/generation_runs/manuscript/readiness_report.json
-outputs/generation_runs/manuscript/dataset_card.md
-outputs/generation_runs/manuscript/validation_report_v2.md
-outputs/ml_experiments/manuscript/primary_benchmark_metrics.csv
-outputs/ml_experiments/manuscript/model_comparison.csv
-outputs/ml_experiments/manuscript/task_metrics.csv
-outputs/ml_experiments/manuscript/top_k_metrics.csv
+requested mutation-event rate
+    = requested mutation events / clean claim count
+
+realized mutation-event success rate
+    = successful mutation events / attempted mutation events
+
+final unique labeled-claim prevalence
+    = unique labeled claim IDs / final claim count after inserted claims
+
+label-row rate
+    = fraud label rows / final claim count
+
+provider-level prevalence
+    = affected provider IDs / final provider count
 ```
 
----
+These values can differ because eligibility limits cause shortfalls, some mechanisms insert claims, and the configured minimum total/per-mechanism counts can dominate a small requested rate. `fraud_injection_plan.csv` is the authority for the actual requested and planned counts used in a run.
 
-## Legacy Wrapper
+The corrected fraud outputs include:
 
-`main.py` remains available for compatibility and simple smoke runs:
+```text
+fraud_injection_plan.csv
+fraud_labels.csv
+fraud_mutation_audit.csv
+fraud_candidate_audit.csv
+fraud_mechanism_reconciliation.csv
+fraud_subtype_reconciliation.csv
+fraud_counterfactual_delta_audit.csv
+fraud_prevalence_reconciliation.json
+```
+
+Labels and audit rows carry `schema_version`, `fraud_mechanism`, `fraud_family`, `fraud_subtype`, mutation/event IDs, source-claim lineage for insertions, affected-entity fields, the request unit, clean and injected totals, independently recomputed deltas, and reconciliation status. Manuscript results must report requested counts, eligible and planned counts, attempts, successful events, failed events, inserted claims, unique affected claims/patients/providers, and delta reconciliation by mechanism and subtype.
+
+Sensitivity profiles are explicit:
+
+```text
+configs/revision_fraud_rate_01.yaml          1% requested event-rate scenario
+configs/manuscript_fraud_v12.yaml            3% corrected primary scenario
+configs/revision_fraud_rate_05.yaml          5% requested event-rate scenario
+configs/revision_fraud_challenge.yaml        harder, weighted composition scenario
+configs/revision_fraud_legacy_compatible.yaml legacy-compatible diagnostic
+```
+
+The harder scenario changes both composition and bounded mutation difficulty. It must be evaluated as a separate scenario, not pooled into the primary result.
+
+## Clinical generation, provider de-linking, and validation
+
+Diagnoses remain the clinical anchor; procedures, drugs, and DPC rows must be generated after diagnoses. Procedure and drug assignments now record patient-history context, compatible continuation/switching/discontinuation decisions, heterogeneity context, and legitimate hard-negative flags. The relevant probabilities are simulation assumptions, not estimated Japanese treatment rates. The generator APIs can write JSON assumption manifests when an `assumption_manifest_path` is supplied.
+
+Provider generation defaults to aggregate-archetype resampling with independent attribute donors, bounded bed-count perturbation, city/specialty resampling, synthetic IDs, and synthetic names. `provider_linkage_diagnostics.csv` measures exact source-signature matches and nearest-source distance. The manuscript privacy gate requires both exact-match count and exact-match rate to be zero. This is still a release-risk diagnostic, not a proof of anonymity.
+
+Validation is quantitative and keeps evidence roles explicit:
+
+- strict age/diagnosis and sex/diagnosis rules;
+- diagnosis/procedure, diagnosis/drug, provider-specialty/procedure, and DPC compatibility;
+- structural, billing, temporal, graph, and fraud reconciliation;
+- named-reference fidelity metrics with numerator, denominator, source, evidence class, targeting status, threshold, and interpretation;
+- patient small-cell/k-anonymity diagnostics and provider source-linkage diagnostics.
+
+Expected violations are only reclassified as injected fraud signals when an explicit fraud policy and matching label evidence justify them. Internal validation passing does not establish external realism.
+
+## Leakage-safe feature and graph contract
+
+`feature_mart_claim_level.csv` is accompanied by `feature_lineage.csv`. The lineage identifies exact source columns, formulas, time windows, same-day policy, missing-value behavior, aliases, and prior-only status.
+
+For history-dependent features:
+
+- only rows with `claim_date < current claim_date` contribute;
+- all claims on the same date see the same pre-day history;
+- patient/provider recurrence is grouped on the named entity or event, not inferred from an unrelated prior claim;
+- peer statistics use documented specialty/diagnosis/DPC peer groups and prior observations;
+- constant and deprecated placeholder columns are excluded from model features;
+- label, post-outcome, raw identifier, free-text leakage, and prohibited future-derived columns are blocked by the leakage scanner.
+
+Graph features use the prior patient-provider bipartite graph and lagged projected-provider snapshots. `suspicious_bridge_score_prior` / `provider_collusion_score` is a documented heuristic based on graph quantities; it is not represented as a learned collusion label or a standard graph centrality.
+
+## Frozen temporal ML protocol
+
+`configs/ml_manuscript_v12.yaml` selects `protocol_version: v12_frozen_temporal`. The protocol performs these stages in order:
+
+1. Reserve the latest 20% of unique claim dates as the sealed final interval.
+2. Leave a 30-day embargo before the final interval.
+3. Reserve the preceding calibration interval and leave another 30-day embargo before it.
+4. Run nested blocked temporal cross-validation only within the development partition.
+5. Select the model family and hyperparameters from development metrics only.
+6. Fit Platt calibration and all candidate operational thresholds on the calibration interval.
+7. Serialize the model, calibrator, feature list, selected parameters, thresholds, code hashes, split hashes, and comparator specification into `frozen_policy.json` and related frozen artifacts.
+8. Open the final-test vault once and evaluate the frozen selected model plus the predeclared frozen simple comparator and amount-blind diagnostic; no candidate selection occurs on this interval.
+
+The checked-in manuscript config uses `provider_guard_mode: identity_feature_exclusion` and leaves `cv.group_col` blank. This estimates future claims from the observed mix of recurring and new providers. Raw claim, patient, provider, episode, and mutation identifiers are excluded from model predictors; the frozen feature artifact records the guard result. Provider and patient overlap counts/fractions are computed without target labels, written to `split_manifest.json` and `entity_overlap_audit.csv`, and never used for model selection. This primary protocol is not provider-disjoint. The optional `drop_overlap` mode targets previously unseen providers and fails rather than relaxing the guard when recurring providers leave inadequate rows or class support.
+
+Model candidates in the checked-in manuscript profile are DummyClassifier, LogisticRegression, RandomForest, ExtraTrees, HistGradientBoosting, IsolationForest, XGBoost, LightGBM, and CatBoost. With `optional_model_policy: fail`, a missing configured backend fails the manuscript run rather than silently changing the comparison set.
+
+Key v12 ML artifacts include:
+
+```text
+split_manifest.json
+fold_assignment.csv
+entity_overlap_audit.csv
+fold_metrics.csv
+inner_cv_trials.csv
+outer_fold_predictions.csv
+nested_cv_summary.csv
+model_comparison.csv                         development nested-CV comparison
+frozen_policy.json
+frozen_model.pkl
+frozen_calibrator.pkl
+frozen_feature_list.json
+final_test_access.json
+final_test_partition_evidence.json
+metrics_summary.csv                          selected model, final interval
+top_k_metrics.csv
+calibration_metrics.csv
+calibration_curve.csv
+threshold_metrics.csv
+bootstrap_confidence_intervals.csv
+per_mechanism_metrics.csv
+amount_blind_metrics.csv
+amount_matched_metrics.csv
+ablation_metrics.csv
+permutation_importance.csv
+selected_claim_explanations.csv
+provider_risk_explanations.csv
+statistical_tests.csv
+```
+
+`model_comparison.csv` is a development estimate. `metrics_summary.csv` contains the single selected model’s final-interval evaluation. Candidate models are not ranked on the final interval.
+
+## Comparators and development challenges
+
+The frozen protocol includes a label-free `AuditableRuleComparator`. Its thresholds are estimated from development features without target labels; the score is the unweighted fraction of declared high-utilization rules triggered. The frozen rule specification and final comparison are written separately from the ML model.
+
+It also runs two predeclared development-only challenges:
+
+- unseen fraud types on a later development fold, when class support is sufficient;
+- a deterministic covariate-shift stress test with declared feature scaling and missingness.
+
+Skipped challenge rows retain a specific reason; they are not imputed as successful results.
+
+The generator comparator starts from a valid clean synthetic run and permutes episode-provider assignments inside exact episode-type, care-setting, and specialty strata. It preserves clinical child rows and within-stratum provider volume while weakening longitudinal patient-provider and projected-graph structure:
+
+```python
+from japan_claims_anti_fraud.comparators import build_marginal_generator_baseline
+
+build_marginal_generator_baseline(
+    "outputs/generation_runs/manuscript/clean",
+    "outputs/generation_runs/manuscript_marginal_clean",
+    seed=202604,
+)
+```
+
+The comparator function alone does not inject fraud or train models. The `marginal_comparator_seed_202604` scenario in the revision runner applies the same corrected fraud configuration, feature builder, frozen ML protocol, report path, and readiness criteria after constructing the comparator. It requires a complete `primary_seed_202604` scenario as its clean source.
+
+## Independent seeds, sensitivity runs, and aggregation
+
+`japan_claims_anti_fraud.experiments.revision_orchestrator` provides atomic stage publication, SHA-256 checkpoints, resume validation, failure retention, isolated scenario directories, and a free-disk guard. `primary_seed_scenarios()` declares five 50,000-patient/150,000-episode scenarios with seeds 202604–202608. `sensitivity_scenarios()` declares the 1%, 5%, and harder-composition scenarios.
+
+The executable revision runner wires generation, feature construction, frozen modeling, report rendering, and manuscript readiness into those APIs. It runs the five primary seeds, 1% and 5% rate sensitivities, the harder composition, the legacy-compatible diagnostic, and the marginal-generator comparator by default:
 
 ```bash
-python main.py --patients 1000 --episodes 2000
+python scripts/run_revision_experiments.py \
+  --output-root outputs/revision_runs/jdsa-404d6841-v12-20260716
 ```
 
-The preferred interface for new work is `jclaims`.
+Resume is enabled by default and validates hashes before reusing a completed stage. To run or resume one named scenario only:
 
----
-
-## Pipeline Order
-
-The generator is order-sensitive. Diagnoses must be created before downstream claim-detail rows because diagnoses are the clinical anchor for procedures, drugs, and DPC compatibility.
-
-```text
-1. patients
-2. providers
-3. provider_specialties
-4. episodes
-5. claims
-6. claim_diagnoses
-7. claim_procedures
-8. claim_drugs
-9. claim_dpc
-10. fraud labels and fraud audit artifacts
-11. validation reports
-12. distribution/fidelity/privacy reports
-13. feature marts
-14. ML experiment artifacts
-15. readiness reports
+```bash
+python scripts/run_revision_experiments.py \
+  --output-root outputs/revision_runs/jdsa-404d6841-v12-20260716 \
+  --scenario primary_seed_202604
 ```
 
-Important invariant:
+Available scenario IDs are written to `orchestration_plan.json`. Use `--no-resume` only with a new output root; the orchestrator refuses to overwrite existing uncheckpointed stage outputs. The runner records that the 500,000/1,000,000 constructor-default scale is not run by this script.
 
-```text
-Do not generate procedures, drugs, or DPC rows before diagnoses.
+The checked-in runner requires at least 25 GiB free before generation, 10 GiB before feature construction and modeling, and 1 GiB before report/readiness stages. These are pre-stage safety floors, not estimates of actual disk use.
+
+After all five primary scenarios report `COMPLETE`, the runner automatically invokes the fail-closed aggregator and writes `aggregate_primary/`. If scenarios were produced through another driver and that directory does not yet exist, invoke the same aggregation once with:
+
+```python
+from japan_claims_anti_fraud.experiments.aggregate_revision import aggregate_primary_seed_results
+
+root = "outputs/revision_runs/jdsa-404d6841-v12-20260716"
+scenario_dirs = [f"{root}/primary_seed_{seed}" for seed in range(202604, 202609)]
+aggregate_primary_seed_results(scenario_dirs, f"{root}/aggregate_primary")
 ```
 
----
+The aggregator writes per-seed values, mean, sample standard deviation, minimum, maximum, median, per-mechanism summaries, exclusions, and hashes. It raises instead of publishing a `COMPLETE` manifest when a required seed, readiness pass, final-test access record, or input artifact is missing.
 
-## Validation Coverage
+## Testing and quality checks
 
-The validation engine checks multiple dimensions of dataset quality and benchmark safety.
-
-```text
-Structural validation:
-  primary keys, foreign keys, required columns, row-level integrity
-
-Billing validation:
-  point reconciliation, yen conversion, non-negative amounts, claim total consistency
-
-Clinical validation:
-  age-diagnosis compatibility, sex-diagnosis compatibility, diagnosis-procedure compatibility,
-  diagnosis-drug compatibility, DPC-MDC-diagnosis compatibility
-
-Temporal validation:
-  claim dates inside episode windows, non-negative durations, sequence ordering,
-  chronic-vs-acute duration sanity
-
-Graph validation:
-  provider-patient edge coverage, edge uniqueness, provider relationship integrity
-
-Fraud validation:
-  fraud plan reconciliation, mutation audit reconciliation, label coverage,
-  fraud amount delta consistency, fraud type representation
-
-Statistical and fidelity validation:
-  distribution checks, reference-backed dimensions, internal distribution summaries
-
-Privacy validation:
-  small-cell review, hard privacy thresholds, manuscript privacy gates
-
-ML safety validation:
-  leakage scanner, split manifest checks, proxy metric separation, dummy baseline comparison
-```
-
----
-
-## ML Benchmark Tasks
-
-The manuscript benchmark can include several tasks:
-
-```text
-claim_binary              Claim-level binary fraud detection
-fraud_type_multiclass     Fraud-type classification
-provider_level            Provider-level risk ranking
-edge_anomaly              Suspicious provider-patient edge detection
-heldout_fraud_type        Generalization to unseen fraud categories
-heldout_prefecture        Geographic generalization across prefectures
-temporal_drift            Time-based generalization / drift evaluation
-```
-
-Primary benchmark metrics are separated from proxy diagnostics to avoid overstating diagnostic or convenience metrics as main experimental results.
-
----
-
-## Testing
-
-Run the full test suite:
+Run the complete suite:
 
 ```bash
 python -m pytest
 ```
 
-Run a specific test module:
+Run the v12-focused tests:
 
 ```bash
-python -m pytest tests/test_v2_artifacts.py -q
+python -m pytest -q tests/test_v12_*.py
 ```
 
-Run the lightweight quality runner:
+Run the standard-library quality runner:
 
 ```bash
 python tests/run_quality_checks.py
 ```
 
-Expected quality-runner success:
+Test counts are deliberately not hard-coded here. Use the JUnit/test output from the exact revision environment as the authority.
 
-```text
-quality checks passed
-```
+## Manuscript and release evidence
 
-Recent full-suite validation status for the packaged project:
+Before reporting a result, retain at least:
 
-```text
-144 passed, 3 warnings
-```
+- generation/fraud/ML configs and random seeds;
+- environment and dependency versions;
+- input and output SHA-256 hashes;
+- performance and resource reports;
+- validation, fidelity, privacy, and readiness reports;
+- fraud plan, label/audit reconciliation, and prevalence JSON;
+- feature lineage and the exact frozen feature list;
+- split/fold assignments, nested-CV trials, frozen policy, and final-access audit;
+- per-seed values, exclusions, and aggregate summaries.
 
-Warnings should be reviewed, but the above status is considered a passing test state.
+Generated artifacts belong under `outputs/` or an isolated revision-run directory and should not be committed as source. A manuscript table or figure must be traceable to a named artifact and scenario ID.
 
----
+## Public-safe release workflow
 
-## Repository Hygiene
-
-The repository hygiene tests intentionally fail if local runtime artifacts are committed or left in the project root.
-
-Before running final tests or creating a release ZIP, clean local artifacts:
-
-```bash
-find . -name ".DS_Store" -delete
-find . -name "__pycache__" -type d -prune -exec rm -rf {} +
-find . -name "*.pyc" -delete
-rm -rf .pytest_cache
-rm -rf __MACOSX
-rm -rf .venv
-```
-
-Recommended release ZIP exclusions:
-
-```text
-.git/
-.venv/
-.DS_Store
-__MACOSX/
-__pycache__/
-.pytest_cache/
-*.pyc
-outputs/
-data/synthetic/
-```
-
-Example source-only archive:
-
-```bash
-zip -r mlAntiFraudWithSynthData-source.zip . \
-  -x "*.git*" \
-  -x "*.venv*" \
-  -x "*__pycache__*" \
-  -x "*.pytest_cache*" \
-  -x "*__MACOSX*" \
-  -x "*.DS_Store" \
-  -x "*.pyc" \
-  -x "outputs/*" \
-  -x "data/synthetic/*"
-```
-
----
-
-## Manuscript Evidence Checklist
-
-Before writing or submitting a manuscript, freeze the following evidence files:
-
-```text
-outputs/generation_runs/manuscript/readiness_report.md
-outputs/generation_runs/manuscript/readiness_report.json
-outputs/generation_runs/manuscript/dataset_card.md
-outputs/generation_runs/manuscript/dataset_card.json
-outputs/generation_runs/manuscript/validation_report_v2.md
-outputs/generation_runs/manuscript/validation_report_v2.csv
-outputs/generation_runs/manuscript/reference_fidelity_report.csv
-outputs/generation_runs/manuscript/privacy_report.csv
-outputs/generation_runs/manuscript/fraud_validation_report.csv
-outputs/generation_runs/manuscript/fraud_mutation_audit.csv
-outputs/generation_runs/manuscript/fraud_candidate_audit.csv
-outputs/generation_runs/manuscript/fraud_injected/feature_mart_claim_level.csv
-outputs/ml_experiments/manuscript/primary_benchmark_metrics.csv
-outputs/ml_experiments/manuscript/model_comparison.csv
-outputs/ml_experiments/manuscript/task_metrics.csv
-outputs/ml_experiments/manuscript/top_k_metrics.csv
-outputs/ml_experiments/manuscript/calibration_curve.csv
-outputs/ml_experiments/manuscript/feature_importance.csv
-outputs/ml_experiments/manuscript/permutation_importance.csv
-outputs/ml_experiments/manuscript/shap_summary.csv
-outputs/ml_experiments/manuscript/split_manifest.json
-```
-
-Recommended manuscript figures can be produced from:
-
-```text
-dataset_card.json / dataset_card.md                         Dataset scale and table counts
-fraud_labels.csv                                             Fraud-type distribution
-validation_report_v2.csv                                     Validation status summary
-reference_fidelity_report.csv                                Reference fidelity summaries
-model_comparison.csv / metrics_summary.csv                   Model comparison
-top_k_metrics.csv                                            Top-k fraud recovery
-calibration_curve.csv / calibration_metrics.csv              Calibration analysis
-feature_importance.csv / permutation_importance.csv          Feature importance
-shap_summary.csv                                             Explainability summary
-provider_risk_explanations.csv                               Provider-level examples
-top_suspicious_claims_explained.csv                          Claim-level examples
-```
-
----
-
-## Programmatic Interface
-
-The pipeline can also be called from Python.
+`build_revision_release` accepts an explicit allowlist, refuses overwrite, publishes through a staging directory, hashes released files, filters common runtime artifacts, and validates ZIP paths. Never allowlist the repository root or a broad raw output directory. Select only reviewed code and reviewed manuscript/result files, and map result files to a neutral release path such as `results/`.
 
 ```python
 from pathlib import Path
-from japan_claims_anti_fraud.pipeline import PipelineConfig, run_pipeline
-
-run_pipeline(
-    PipelineConfig(
-        project_root=Path("."),
-        n_patients=1_000,
-        n_episodes=2_000,
-        inject_fraud=True,
-    )
+from japan_claims_anti_fraud.release_builder import (
+    ReleaseItem,
+    build_revision_release,
+    validate_release_archive,
 )
+
+items = [
+    ReleaseItem(Path("README.md"), "code/README.md"),
+    ReleaseItem(Path("LICENSE"), "code/LICENSE"),
+    ReleaseItem(Path("pyproject.toml"), "code/pyproject.toml"),
+    ReleaseItem(Path("requirements.txt"), "code/requirements.txt"),
+    ReleaseItem(Path("requirements-dev.txt"), "code/requirements-dev.txt"),
+    ReleaseItem(Path("src"), "code/src"),
+    ReleaseItem(Path("configs"), "code/configs"),
+    ReleaseItem(Path("scripts"), "code/scripts"),
+    ReleaseItem(Path("tests"), "code/tests"),
+]
+
+manifest = build_revision_release(
+    "revision_release/jclaims-v12",
+    "revision_release/jclaims-v12.zip",
+    items,
+    release_id="jclaims-v12",
+    metadata={"real_claim_microdata_included": False},
+)
+validate_release_archive("revision_release/jclaims-v12.zip")
 ```
 
-For reproducible experiments and manuscript runs, the command-line configuration files are preferred.
-
----
-
-## Troubleshooting
-
-### `jclaims` command not found
-
-Install the package in the active environment:
+Apply the independent legacy hygiene checker as a second control:
 
 ```bash
-python -m pip install -e ".[dev]"
+python scripts/check_release_zip.py revision_release/jclaims-v12.zip
 ```
 
-Then check:
+Automated filename/path checks do not inspect scientific validity, licensing, secrets, or confidential content. A human must review the allowlist and final archive contents before public release.
+
+The conservative builder rejects `data/`, `outputs/`, and core generated patient/claim-table filenames. The example is therefore a code/config/test package, not a standalone data bundle. Reproduction starts from the recorded code commit and obtains only permitted public reference assets through their documented provenance locations, with the recorded checksums verified locally. Reference masters or selected aggregate result tables require a separately reviewed release policy, provenance/licensing check, and safe destination names.
+
+## Repository hygiene
+
+The hygiene tests reject `.DS_Store`, `__MACOSX`, in-repository virtual environments, Python bytecode/caches, profiling outputs, and other runtime artifacts. Inspect before testing or packaging:
 
 ```bash
-jclaims --help
+find . \( -name '.DS_Store' -o -name '__MACOSX' -o -name '__pycache__' -o -name '*.pyc' \) -print
+git status --short
 ```
 
-### Hygiene tests fail because of `.venv`
+Do not commit `outputs/`, `data/synthetic/`, local revision workspaces, compiled manuscript auxiliaries, or generated release archives unless a release policy explicitly calls for a reviewed artifact.
 
-Create the virtual environment outside the repository:
+## Limitations and prohibited uses
+
+- No authorized real labeled Japanese claims are available in this repository. Real-data discrimination, calibration, transportability, and workflow utility remain unvalidated.
+- Injected labels represent programmed counterfactual mutations, not observed fraud or legal determinations.
+- Aggregate-reference agreement does not establish realistic high-dimensional dependencies.
+- Directly targeted reference dimensions are calibration evidence, not held-out validation.
+- Small-cell, k-anonymity, and source-linkage diagnostics are governance checks, not differential privacy or a guarantee against re-identification.
+- Provider de-linking and the marginal comparator reduce specified source/relational linkages but cannot prove the absence of every linkage attack.
+- Operational threshold costs are declared scenario assumptions, not measured investigation costs.
+- A single seed, a smoke run, or a successful unit test cannot support multi-seed manuscript claims.
+
+Appropriate uses include synthetic benchmark development, software validation, controlled fraud-injection experiments, leakage research, and reproducibility education. Prohibited uses include clinical decision-making, payment adjudication, real provider or patient identification, real provider ranking, and production fraud enforcement.
+
+## Legacy wrapper and documentation
+
+`main.py` remains a compatibility wrapper:
 
 ```bash
-python3 -m venv ../.venvs/jclaims
-source ../.venvs/jclaims/bin/activate
+python main.py --patients 1000 --episodes 2000
 ```
 
-Then remove the in-repository environment:
-
-```bash
-rm -rf .venv
-```
-
-### Hygiene tests fail because of `.DS_Store`
-
-Remove local OS metadata files:
-
-```bash
-find . -name ".DS_Store" -delete
-```
-
-### Optional boosting libraries are missing
-
-Install the boosting extras:
-
-```bash
-python -m pip install -e ".[boosting]"
-```
-
-Verify:
-
-```bash
-python -c "import xgboost, lightgbm, catboost; print('ok')"
-```
-
-### Manuscript readiness fails on a tiny run
-
-The manuscript readiness gate is intended for the manuscript-scale run. Tiny runs are useful for smoke testing, but they may not satisfy manuscript-level privacy, fidelity, fraud count, or benchmark completeness thresholds.
-
-### Validation includes expected fraud signals
-
-Some validation checks may report expected fraud signals after fraud injection. These should be interpreted separately from unexpected structural, billing, or clinical failures. The readiness gate distinguishes expected fraud signals from true blockers.
-
----
-
-## Research Use and Limitations
-
-This project generates synthetic data. It does not contain real patient records or real provider-level fraud labels. Outputs are calibrated to available aggregate references and rule-based constraints, not to confidential claim microdata.
-
-Appropriate uses:
-
-```text
-synthetic anti-fraud ML benchmarking
-data quality validation research
-privacy-aware synthetic data experiments
-graph/temporal fraud detection experiments
-educational and reproducibility studies
-```
-
-Inappropriate uses:
-
-```text
-clinical decision-making
-payment adjudication
-real provider ranking
-real patient or provider identification
-production fraud enforcement
-```
-
-Manuscript claims should describe the dataset as:
-
-```text
-Japan-calibrated
-synthetic
-reference-constrained
-research benchmark
-controlled fraud-injection framework
-```
-
-Avoid claiming that the generated data directly represents real fraud prevalence or real provider behavior.
-
----
-
-## Documentation
-
-Additional documentation:
-
-```text
-docs/RUNBOOK.md
-docs/ARCHITECTURE_AND_ML_PROCESS.md
-docs/data_inventory.csv
-docs/schema_inventory.csv
-```
-
-The runbook contains operational details. The architecture document describes the generation pipeline, validation design, and ML benchmarking process.
+Use `jclaims` plus checked-in configs for auditable experiments. Additional operational documentation is available in `docs/RUNBOOK.md`, `docs/ARCHITECTURE_AND_ML_PROCESS.md`, `docs/data_inventory.csv`, and `docs/schema_inventory.csv`. Where those older documents conflict with the v12 scientific contract above, the executable config, manifests, reconciliation artifacts, and frozen-policy evidence are authoritative.

@@ -1,0 +1,6 @@
+threshold_strategy,threshold,precision,recall
+fixed 0.50,0.5,0.5484,0.8613
+Youden J,0.5201,0.5747,0.8601
+maximum F1,0.9529,0.9746,0.8089
+cost-sensitive,0.8965,0.9388,0.823
+expected-recovery,8e-06,0.0306,1.0

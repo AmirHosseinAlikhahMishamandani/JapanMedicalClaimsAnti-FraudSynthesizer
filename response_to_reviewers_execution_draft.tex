@@ -1,0 +1,226 @@
+% Execution draft for the JDSA major revision.
+% This file is NOT submission-ready until every \Pending{} marker is replaced
+% with verified results and exact revised-manuscript line/table/figure references.
+\documentclass[11pt]{article}
+\usepackage[a4paper,margin=25mm]{geometry}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{parskip}
+\hypersetup{colorlinks=true,linkcolor=blue,urlcolor=blue}
+\newcommand{\ManuscriptTitle}{A Japan-Calibrated Synthetic Medical Claims Benchmark for Anti-Fraud Machine Learning}
+\newcommand{\SubmissionID}{404d6841-2545-4cd8-8142-bff6a08e3b1d}
+\newcommand{\Pending}[1]{\textcolor{red}{\textbf{[PENDING VERIFIED EVIDENCE: #1]}}}
+\newcommand{\Response}{\par\noindent\textbf{Response.}\ }
+\newcommand{\Changes}{\par\noindent\textbf{Changes made.}\ }
+\newcommand{\Limitation}{\par\noindent\textbf{Remaining limitation.}\ }
+
+\begin{document}
+
+\begin{center}
+{\Large\bfseries Response to the Editor and Reviewers}\[6pt]
+{\bfseries Manuscript: ``\ManuscriptTitle''}\\
+Submission ID: \SubmissionID
+\end{center}
+
+\section*{Response to the Editor}
+
+Dear Professor Kimura,
+
+Thank you for the opportunity to revise this manuscript. We agree that the original submission required corrected analyses, more restrained interpretation, and a clearer distinction between internal software consistency and evidence of external realism. We have treated the revision as a regeneration of the benchmark evidence rather than as a text-only correction. The principal revisions are: (i) complete fraud-mechanism and prevalence reconciliation; (ii) strict separation of model development from the untouched temporal test set; (iii) corrected temporal, peer-group, graph, ablation, and explainability logic; (iv) quantitative validation and held-out fidelity evidence; (v) repeated generation, injection, and modeling across multiple seeds and fraud scenarios; (vi) comparison with a simpler marginal benchmark; and (vii) a manuscript-specific reproducibility release. All claims and figures in the revised manuscript are generated from the corrected artifacts. \Pending{insert exact summary of completed runs, tests, revised tables/figures, and release identifiers.}
+
+We also narrowed the manuscript's claims. The benchmark is calibrated to specified public and aggregate Japanese references and coding/billing assets; it is not presented as equivalent to confidential Japanese claim microdata or as evidence of real fraud prevalence or production performance.
+
+\section*{Reviewer 1}
+
+\subsection*{Major Comment 1: Fraud-label accounting and near-duplicate reconciliation}
+
+\begin{quote}
+The distribution in Table 1 suggests that the near-duplicate allocation may have been recorded within duplicate billing, contrary to the statement that near-duplicate candidates produced no realized labels. The reviewer requests complete requested, eligible, planned, skipped, successful mutation, unique-claim, and final-label reconciliation for every mechanism and subtype.
+\end{quote}
+
+\Response We agree. Inspection of the frozen implementation confirmed that the near-duplicate path was configured separately but its successful labels were written under the broader duplicate-billing category with a near-duplicate subtype. The original statement that this path did not produce realized labels was therefore incorrect. We corrected the label schema so that the exact configured mechanism, broader fraud family, and mutation subtype are represented separately. We also regenerated the injection plan and reconciliation from the clean and injected tables.
+
+The revised reconciliation reports requested units, eligible candidates, planned mutation events, successful events, inserted claims, unique affected claims, final label rows, independently recomputed point/yen deltas, and mechanism/subtype totals. \Pending{insert exact corrected counts for all mechanisms and subtypes.}
+
+\Changes Table~\Pending{number} and Section~\Pending{section/lines} now report the complete mechanism/subtype reconciliation. The old statement concerning zero realized near-duplicate labels has been removed. All downstream ML results were regenerated from the corrected labels.
+
+\subsection*{Major Comment 2: Configured rate versus realized prevalence}
+
+\begin{quote}
+The manuscript reports a target rate of 3\%, whereas the final label count corresponds to approximately 4.3\% of the original claim count. Mutation targets, successful events, unique affected claims, and final prevalence are not interchangeable. The reviewer also requests sensitivity to alternative rates and compositions.
+\end{quote}
+
+\Response We agree. The original configuration parameter controlled requested mutation-event allocation; it did not guarantee final unique-claim prevalence. Some mechanisms can affect multiple claims or insert new claims, so the event count, label-row count, unique labeled-claim count, and final denominator differ. We replaced the ambiguous terminology with explicit event and prevalence definitions and retained a backward-compatible reader for the former configuration name.
+
+For each run we now report: requested mutation-event rate and denominator; successful mutation events; unique labeled claims; inserted claims; final claim count; label-row rate; mutation-event rate; and final unique-claim prevalence. We also evaluated \Pending{completed rate scenarios} and \Pending{completed mechanism-composition scenarios}.
+
+\Changes Definitions were added in Section~\Pending{section/lines}; reconciliation and sensitivity results appear in Table/Figure~\Pending{identifiers}. The abstract and limitations now state that prevalence and composition are created by design.
+
+\subsection*{Major Comment 3: Model selection and thresholding used the final test}
+
+\begin{quote}
+Candidate models and several thresholds appear to have been selected using the temporal test set. Model selection, tuning, calibration, and threshold determination should use only training/validation or inner folds, followed by one untouched final test evaluation.
+\end{quote}
+
+\Response We agree. The prior workflow selected the preferred model from test-set performance and derived threshold strategies from test labels/scores. We corrected this protocol. The revised workflow creates chronological training, validation, and final-test periods with provider grouping/guarding and a 30-day embargo. Hyperparameters and model family are selected within pre-test temporal folds; calibration and operating thresholds are fitted on pre-test validation data; score-tie handling is fixed in advance; and the final test is evaluated only after all choices are frozen.
+
+\Changes The complete data-use protocol, date boundaries, group exclusions, embargo, calibration, threshold selection, and deterministic tie rule are reported in Section~\Pending{section/lines} and the split manifest. Table~\Pending{number} distinguishes nested-CV estimates from the untouched holdout result. \Pending{insert audit result proving no test access before frozen evaluation.}
+
+\subsection*{Major Comment 4: Role of nested temporal cross-validation}
+
+\begin{quote}
+The relationship between nested temporal blocked cross-validation and the principal single-split results is unclear. Outer-fold estimates, variation, selected hyperparameters, and positive counts should be reported.
+\end{quote}
+
+\Response We agree. We now use nested temporal cross-validation only within the pre-test development period for model-family and hyperparameter assessment. A separate later period is retained as the untouched final holdout. The revised report includes fold dates, row and positive counts, provider overlap checks, embargo exclusions, selected hyperparameters, and fold-level performance.
+
+\Changes Table~\Pending{number} reports mean, standard deviation, and range across outer folds for each model; Table~\Pending{number} reports the frozen-model holdout result separately. The experiment and split manifests are included in the manuscript-specific release.
+
+\subsection*{Major Comment 5: The benchmark may be too easy}
+
+\begin{quote}
+Several supervised models achieve identical perfect top-1\% precision and recall, suggesting that obvious synthetic signals dominate. The reviewer requests per-mechanism analysis, subtler cases, and comparison with a simpler synthetic generator.
+\end{quote}
+
+\Response We agree that the original top-ranked task was highly separable and that strong synthetic detection performance does not establish realism. The revision reports one-versus-rest and mechanism-specific detection, amount recovery, and top-$k$ capture. We added a challenge scenario with bounded amount changes, delayed patterns, diagnosis-compatible substitutions, longitudinal overuse, coordinated provider behavior without extreme claim amounts, and hard negative controls. We also added \Pending{name of simple comparator} that preserves major marginals while removing relational, longitudinal, and graph dependencies.
+
+We further added amount-blind and/or amount-matched evaluations to quantify the contribution of direct amount consequences. \Pending{insert exact results showing which mechanisms remain easy/difficult and whether structured generation adds value.}
+
+\Changes Results appear in Section~\Pending{section/lines}, Table/Figure~\Pending{identifiers}. The discussion now describes high performance as synthetic separability under the specified mechanisms rather than as evidence that real fraud is easy to detect.
+
+\subsection*{Major Comment 6: Internal integrity is not independent realism validation}
+
+\begin{quote}
+Structural, billing, temporal, graph, and fraud checks demonstrate conformity to software rules, not independent resemblance to Japanese claims. Table 3 should report values, thresholds, warnings, and failures, and fidelity should include non-targeted relationships.
+\end{quote}
+
+\Response We agree. The revised evidence hierarchy distinguishes internal integrity/software validation, directly calibrated external marginals, indirectly constrained joint fidelity, held-out/non-targeted fidelity, and privacy/release governance. Clean and injected outputs are validated separately. Strict age/sex clinical checks are enabled for clean data; only explicitly declared fraud-rule violations may be classified as expected signals in injected data.
+
+The revised quantitative table reports metric, denominator, reference source, evidence role, value, threshold, status, and warning/failure count. Additional analyses include \Pending{list completed held-out/joint/longitudinal metrics}.
+
+\Changes The former PASS-only table has been replaced by Table~\Pending{number}; Sections~\Pending{sections/lines} now state precisely what each validation family does and does not establish.
+
+\subsection*{Major Comment 7: Robustness and uncertainty}
+
+\begin{quote}
+The principal results appear to use one generation and one fraud seed. The full workflow should be repeated over several seeds, and uncertainty should be reported for leading models.
+\end{quote}
+
+\Response We agree. We implemented resumable multi-seed orchestration and repeated clean generation, fraud injection, feature construction, model development, and final evaluation for \Pending{number of completed seeds}. We report per-seed and aggregate variation in fraud composition, prevalence, fidelity, PR-AUC, top-$k$ precision/recall, recovered amount, Brier score, and expected calibration error for the leading models. \Pending{insert exact aggregate summary.}
+
+\Changes Multi-seed results are reported in Section~\Pending{section/lines} and Table/Figure~\Pending{identifiers}. The abstract no longer emphasizes a single seed without variability.
+
+\subsection*{Major Comment 8: Exact manuscript-specific reproducibility materials and feature definitions}
+
+\begin{quote}
+Archived inventories appear to describe a larger 500,000-patient/1,000,000-episode run rather than the 50,000-patient/150,000-episode manuscript run. The reviewer requests exact configurations, inventories, hashes, results, figure sources, and correction of feature definitions such as the diagnosis z-score.
+\end{quote}
+
+\Response We agree. The 500,000-patient/1,000,000-episode values belong to a larger/default scalability profile and were mistakenly present in stale inventory material; they were not the source of the manuscript results. We regenerated a manuscript-specific release for the exact 50,000-patient/150,000-episode profile and replaced all inventories, hashes, validation summaries, experiment results, and figure source files.
+
+This profile was selected to make complete multi-seed and multi-scenario regeneration, validation, and artifact distribution computationally and storage-manageable. The revision reports measured runtime, peak memory where available, and output/archive size: \Pending{insert measured values}. We do not claim that a 500,000-patient run completed unless a new large-scale benchmark actually completed.
+
+We also corrected feature definitions and lineage, including diagnosis and specialty peer grouping, patient-provider recurrence, matching-procedure timing, DPC peer statistics, and graph metric names/implementations.
+
+\Changes The scale rationale appears in Section/Table~\Pending{identifiers}; exact release contents and hash manifest are described in the Data/Code Availability sections. Corrected feature definitions appear in Section~\Pending{section/lines} and the feature-lineage artifact.
+
+\subsection*{Minor Comment 1: Review-process wording}
+
+\Response We agree. All phrases that referred to reviewers or the review process have been replaced with neutral scientific language.
+
+\Changes See revised Discussion and Conclusion, lines~\Pending{line ranges}.
+
+\subsection*{Minor Comment 2: Meaning of ``Japan-calibrated''}
+
+\Response We agree. The title term is now defined as calibration to enumerated public/aggregate Japanese demographic, utilization, provider, coding, and reimbursement reference assets. It does not mean equivalence to confidential claim microdata. The abstract also states that fraud labels and prevalence are designed.
+
+\Changes See Abstract and Methods, lines~\Pending{line ranges}.
+
+\subsection*{Minor Comment 3: Redundant tables}
+
+\Response We agree. The former overlapping model and top-1\% tables were \Pending{combined or given distinct roles, with rationale}.
+
+\Changes See Table~\Pending{number}.
+
+\subsection*{Minor Comment 4: Exact preprocessing and tie handling}
+
+\Response We agree. The revised Methods reports numeric imputation/scaling, categorical imputation/one-hot encoding, estimator settings, temporal folds, provider grouping, embargo, calibration, threshold selection, and stable score-tie ordering.
+
+\Changes See Section~\Pending{section/lines} and the experiment manifest.
+
+\subsection*{Minor Comment 5: Related work}
+
+\Response We agree. We expanded the comparison with independently published synthetic claims, longitudinal healthcare simulation, fraud-simulation, graph anomaly, and synthetic-data evaluation literature. Repository citations are retained only for implementation provenance.
+
+\Changes See Related Work, lines~\Pending{line ranges}; new verified references are listed in the bibliography.
+
+\subsection*{Minor Comment 6: Data Availability repetition}
+
+\Response We agree and corrected the repeated phrase.
+
+\Changes See Data Availability, lines~\Pending{line range}.
+
+\section*{Reviewer 2}
+
+\subsection*{Comment 1: Longitudinal and patient-specific clinical realism}
+
+\begin{quote}
+Procedures and medications appear to use relatively simple sampling and may not capture patient-history and episode-specific variation. The reviewer requests stronger modeling or explicit limitation.
+\end{quote}
+
+\Response We agree. We revised procedure and medication generation to condition on diagnosis group, comorbidity, age, sex, care setting, specialty, episode type, previous procedures, previous therapeutic classes, chronic-treatment continuity, episode position, and prior utilization. The revised generator permits clinically compatible heterogeneity among patients sharing a diagnosis/provider and records all new probabilities as explicit simulation assumptions rather than empirical Japanese treatment rates.
+
+\Pending{insert quantitative evidence on continuity, switching, heterogeneity, compatibility, and strict validation.}
+
+\Changes See Methods Section~\Pending{section/lines}, assumption manifest, and clinical-fidelity results in Table/Figure~\Pending{identifiers}. The limitations retain the absence of claim-microdata calibration for treatment trajectories.
+
+\subsection*{Comment 2: More rigorous non-fraud realism evaluation}
+
+\begin{quote}
+Structural and statistical validation do not fully establish individual clinical plausibility. The reviewer recommends expert qualitative assessment or stronger quantitative fidelity metrics.
+\end{quote}
+
+\Response We agree with the need for stronger evidence. We added strict clean-claim clinical-rule validation and quantitative held-out/joint/longitudinal metrics for \Pending{completed dimensions}. We did not claim an independent expert assessment unless one was actually conducted by an identified qualified reviewer under a documented protocol. \Pending{state whether an actual expert review occurred; otherwise state that a rubric is supplied but no expert score is claimed.}
+
+\Changes See Section~\Pending{section/lines}, quantitative validation Table~\Pending{number}, and supplementary clinical-fidelity artifacts. The manuscript states that these analyses strengthen internal and aggregate evidence but do not replace validation against real claim histories.
+
+\subsection*{Comment 3: Real-versus-synthetic fraud performance}
+
+\begin{quote}
+Strong fraud-detection performance alone does not demonstrate realism. A comparison of fraud detection performance between real and synthetic claims would provide stronger evidence.
+\end{quote}
+
+\Response We agree that comparison against labeled real claims would provide stronger external evidence. The authors do not have authorization to use or disclose employer-held claim-level records for this research, and no suitable labeled Japanese claim-level dataset is available to the study. We therefore did not perform or imply a real-versus-synthetic performance comparison.
+
+We narrowed the contribution and conclusions, made this limitation explicit, and strengthened evaluation using public/aggregate reference fidelity, held-out non-targeted relationships, strict clinical-rule validation, multi-seed robustness, challenge scenarios, and a simple-generator comparator. These analyses improve evidence within the synthetic benchmark but do not establish empirical equivalence to real claims.
+
+\Changes This limitation is stated in the Abstract/Introduction/Limitations/Data Availability at lines~\Pending{line ranges}. Claims that strong model performance demonstrates realism have been removed.
+
+\section*{Summary of additional experiments and artifacts}
+
+\begin{longtable}{p{0.28\textwidth}p{0.62\textwidth}}
+\toprule
+Item & Revised evidence \\
+\midrule
+\endhead
+Fraud reconciliation & \Pending{artifact path and exact mechanism/subtype totals} \\
+Prevalence definitions & \Pending{artifact path and exact rates/denominators} \\
+Nested temporal CV & \Pending{fold count, date ranges, model results, hyperparameters} \\
+Untouched final holdout & \Pending{frozen model/policy and final metrics} \\
+Per-mechanism evaluation & \Pending{artifact path and main result} \\
+Multi-seed robustness & \Pending{seeds and aggregate statistics} \\
+Rate/composition sensitivity & \Pending{scenarios and results} \\
+Simple-generator comparator & \Pending{variant and results} \\
+Clinical/fidelity evidence & \Pending{metrics, thresholds, warnings/failures} \\
+Scale/reproducibility & \Pending{runtime, memory, storage, hashes, release identifier} \\
+\bottomrule
+\end{longtable}
+
+\section*{Closing statement}
+
+We thank the editor and reviewers for identifying issues that materially improved both the implementation and the scientific interpretation. The revised manuscript is intentionally more cautious: it presents a controlled, reference-constrained synthetic benchmark and its verified behavior, not an estimate of real Japanese fraud prevalence, real provider conduct, or production performance.
+
+\end{document}

@@ -1,0 +1,9 @@
+ablation_group,normalized_amount_recovered_at_1pct,delta_vs_all_features
+all_features,0.909,0.0
+minus_graph,0.9086,-0.0005
+minus_temporal,0.9064,-0.0026
+minus_clinical,0.9002,-0.0088
+minus_amount,0.9086,-0.0004
+only_graph,0.2355,-0.6735
+only_temporal,0.2165,-0.6926
+only_japan_reference_calibrated,0.4564,-0.4526

@@ -1,0 +1,402 @@
+
+\documentclass[pdflatex,iicol,sn-basic,Numbered]{sn-jnl}
+\usepackage{graphicx}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{algorithm}
+\usepackage{algorithmicx}
+\usepackage{algpseudocode}
+\usepackage{url}
+\providecommand{\doi}[1]{\href{https://doi.org/#1}{#1}}
+\raggedbottom
+\begin{document}
+
+\title[Japan-calibrated claims anti-fraud benchmark]{A Japan-Calibrated Synthetic Medical Claims Benchmark for Anti-Fraud Machine Learning}
+
+\author*[1]{\fnm{Amir Hossein} \sur{Alikhah Mishamandani (corresponding author)}}\email{amirhosseinalikhahm@gatech.edu}
+\author[2]{\fnm{Citadel Donna} \sur{Canceran}}\email{citadeldonna@gmail.com}
+\author[2]{\fnm{Buqin} \sur{Hu}}\email{hubuqin18@gmail.com}
+\author[2]{\fnm{Dipanjan} \sur{Bhui}}\email{dipanjan.bhui@gmail.com}
+
+\affil*[1]{\orgname{Georgia Institute of Technology}, \orgaddress{\city{Atlanta}, \state{GA}, \country{USA}}}
+\affil[2]{\orgdiv{Independent Researcher}, \orgaddress{\city{Tokyo}, \country{Japan}}}
+
+\abstract{Healthcare anti-fraud machine learning is constrained by restricted claim-level access, sparse confirmed fraud labels, privacy risk, and weak reproducibility across jurisdictions. This study presents a Japan-calibrated synthetic medical claims benchmark for anti-fraud analytics. The framework generates relational claims data from Japanese reference assets, temporal episodes of care, diagnosis-anchored procedures, drugs, Diagnosis Procedure Combination rows, provider-patient graph edges, controlled fraud injection, validation reports, and leakage-screened feature marts. The manuscript-scale run produced 50,000 synthetic patients, 7,640 providers, 150,000 episodes, 250,823 claims, 430,286 diagnosis rows, 320,999 procedure rows, 55,110 drug rows, 12,532 DPC rows, and 10,742 fraud labels across eight realized fraud mechanisms. Validation passed hard structural, billing, clinical, temporal, graph, fraud-reconciliation, privacy, feature-leakage, and manuscript-readiness gates. Machine-learning experiments evaluated linear, tree ensemble, gradient-boosting, and anomaly-detection baselines with top-$k$, calibration, threshold, ablation, and feature-importance analyses. HistGradientBoosting achieved the highest claim-level PR AUC (0.947), whereas LightGBM achieved the highest recall (0.919). Logistic regression recovered 108.4 million yen of injected fraud amount in the top 1\% ranked claims. The benchmark is intended as a reproducible research substrate for synthetic-data fidelity, privacy screening, graph-aware feature engineering, and healthcare anti-fraud model evaluation without using real patient records or real provider fraud labels.}
+
+\keywords{Synthetic medical claims, Healthcare fraud detection, Japan claims data, Machine learning benchmark, Privacy-preserving analytics, Provider-patient graph}
+\maketitle
+
+\section{Introduction}\label{sec:introduction}
+
+Healthcare fraud detection is an important data science problem, but reproducible research is difficult because real claim-level data are sensitive, confirmed fraud labels are sparse and delayed, and fraud mechanisms depend on jurisdiction-specific clinical and billing rules. Public datasets rarely contain the combination of patients, providers, encounters, diagnoses, procedures, prescriptions, inpatient billing rows, and longitudinal provider-patient relationships required to study claim-level detection and provider-level investigation together. Even when a model reports high area under the receiver-operating characteristic curve (ROC AUC), it may not answer the operational question faced by an anti-fraud team: which claims or providers should be reviewed first under a fixed investigation budget, and how much suspicious value is recovered by doing so?
+
+Synthetic data can reduce barriers to reproducible anti-fraud research, but only if it is treated as an auditable benchmark rather than as an unqualified substitute for real patient records. A flat synthetic table with plausible marginal distributions is insufficient for healthcare claims. Fraud signals emerge from the interaction of multiple tables: an episode must be clinically coherent, a primary diagnosis must anchor procedures and drugs, inpatient Diagnosis Procedure Combination (DPC) rows must reconcile with claim amounts, repeated provider-patient relationships must evolve over time, and injected fraud labels must correspond to actual row mutations. The benchmark must also protect against feature leakage, because synthetic labels can easily become trivial if the generator writes fraud indicators or post-mutation audit fields into the machine-learning feature matrix.
+
+This study presents a Japan-calibrated synthetic medical claims benchmark for healthcare anti-fraud analytics. The framework generates a multi-table claims schema using Japanese reference assets and domain constraints, injects controlled fraud mechanisms, validates the resulting dataset, builds leakage-screened feature marts, and evaluates machine-learning baselines under investigation-oriented metrics. The aim is not to estimate true Japanese fraud prevalence or reproduce confidential claim microdata. Instead, the aim is to provide a reproducible experimental substrate in which data-generation assumptions, fraud mechanisms, validation gates, privacy screening, and model behavior can be inspected and extended.
+
+This positioning also addresses the main external-validation constraint. The framework does not claim empirical equivalence to real claim microdata. Instead, it reports which dimensions are externally anchored by public or aggregate references, which dimensions are generated by explicit rules, and which machine-learning results should be interpreted only within the controlled benchmark. This separation prevents the benchmark from being mistaken for a prevalence study while preserving its value for reproducible data science.
+
+The contributions are fourfold. First, the framework constructs a reference-constrained claims dataset with patients, providers, provider specialties, episodes, claims, diagnoses, procedures, drugs, DPC rows, and provider-patient graph edges. Second, controlled fraud injection is implemented as a mutation layer with plan, candidate-audit, mutation-audit, claim-label, and provider-label artifacts. Third, the validation layer covers structural, billing, clinical, temporal, graph, fraud-reconciliation, fidelity, privacy, and leakage checks. Fourth, the benchmark evaluates model discrimination, top-$k$ investigation yield, calibration, threshold behavior, feature importance, and ablation performance rather than relying on a single classification metric.
+
+\section{Related work}\label{sec:related_work}
+
+\subsection{Synthetic healthcare and claims data}
+
+Synthetic healthcare data have become increasingly important for reproducible health informatics because patient-level records are difficult to share. Synthea showed that rule-based simulation can generate complete synthetic electronic health records from explicit disease and care-process modules \cite{walonoski2018synthea}. Deep generative approaches such as medGAN demonstrated that adversarial models can synthesize high-dimensional discrete patient records while evaluating distributional statistics, predictive utility, expert plausibility, and disclosure risk \cite{choi2017medgan}. Reviews of synthetic patient-data generation emphasize that evaluation must consider fidelity, downstream utility, and privacy risk together, because a dataset can look plausible while still being unsafe or unhelpful for a target task \cite{chen2021synthetic,goncalves2020generation}. Longitudinal patient-data generation adds the additional requirement that records remain coherent over time, especially when repeated observations, episodes, and treatment sequences are analyzed \cite{perkonoja2023longitudinal}.
+
+Claims data impose additional constraints beyond ordinary electronic health records. A claim is both a clinical and reimbursement object: diagnoses, procedures, drugs, inpatient bundles, provider attributes, timing, and payment arithmetic must remain mutually consistent. Public synthetic-health generators provide important precedents, but claims-based anti-fraud benchmarking requires explicit billing reconciliation, diagnosis-anchored detail rows, repeat-encounter structure, and mutation-traceable labels. The present study therefore uses a hybrid design: public and aggregate Japanese reference assets define observable calibration targets, while the selection of which synthetic variables, fraud mechanisms, and validation gates to implement is informed by the authors' non-proprietary technical experience with insurance and claims data engineering. No confidential operational rules, customer data, patient records, provider investigations, or named industry systems are used.
+
+\subsection{Synthetic tabular-data evaluation and privacy}
+
+Deep generative models provide complementary methods for tabular synthesis. CTGAN addresses mixed continuous and categorical variables in imbalanced tabular data \cite{xu2019ctgan}, and the Synthetic Data Vault line of work frames synthetic relational data generation as an engineering problem requiring metadata, schema, and table-level constraints \cite{patki2016sdv}. Evaluation frameworks for tabular synthetic data increasingly combine statistical resemblance, downstream utility, and privacy diagnostics instead of relying on visual plausibility or one marginal-distance measure \cite{synthcity2023,synteval2024}. Differentially private generative models, including PATE-GAN and related approaches, provide formal privacy mechanisms but may reduce utility or affect subgroups unevenly \cite{yoon2019pategan,zhang2018dpgan,ganev2021robinhood}. These findings motivate the present benchmark's separation of externally reference-backed fidelity, synthetic-only diagnostics, privacy gates, and downstream ML utility.
+
+\subsection{Healthcare fraud benchmarks and graph fraud detection}
+
+Healthcare fraud analytics has been studied with supervised classification, anomaly detection, graph analysis, and visual analytics. Medicare studies have shown that machine-learning classifiers can identify suspicious billing patterns, but they also expose challenges related to class imbalance, generalization, and the limited availability of confirmed labels \cite{bauder2017medicare,medicareml2025}. Public fraud benchmarks in other domains, such as credit-card transaction data, provide useful baselines for imbalanced detection but are usually flat, non-healthcare, and unable to test diagnosis-billing consistency, provider-patient networks, or health-system-specific reimbursement rules \cite{dalpozzolo2015calibrating}.
+
+Graph-oriented fraud analytics emphasizes that collusion and referral-like abuse can be expressed through repeated shared entities, suspicious communities, and relationship structure rather than through a single claim amount. General graph anomaly-detection surveys describe how node, edge, and subgraph anomalies require different assumptions and evaluation protocols \cite{akoglu2015graph}. Fraud-specific graph neural-network studies further note relation camouflage, feature camouflage, heterophily, and class imbalance as central challenges for graph fraud detection \cite{liu2022hagnn}. The present benchmark does not claim to solve graph fraud detection; instead, it provides provider-patient edges, provider-level aggregation, and edge-anomaly tasks so that graph-aware methods can be evaluated under the same source, validation, and privacy controls as claim-level models.
+
+A key limitation of fraud research is that real confirmed labels are scarce and often cannot be released. Controlled fraud injection can produce labeled positives for benchmarking, but it can also produce unrealistic artifacts if it is implemented only as an annotation step. In a claims benchmark, injection should mutate the underlying claims or detail rows, preserve referential integrity, and produce an audit trail that reconciles labels to mutations. This study therefore treats fraud injection as part of the data-generation mechanism and evaluates it with explicit candidate, mutation, label, and feature-leakage checks.
+
+\subsection{Benchmark models and explanations}
+
+The resulting contribution is best understood as a benchmark construction study rather than only a model-comparison study. The scientific object is the controlled relationship between reference-constrained data generation, mutation-based fraud labels, leakage-safe features, privacy gates, and downstream model behavior. This design makes failure modes inspectable: high binary performance can be compared with fraud-family confusion, top-$k$ economic recovery, provider-ranking behavior, ablation loss, and calibration error instead of being interpreted as deployment evidence from a single metric.
+
+Gradient-boosted decision trees are strong baselines for heterogeneous tabular data. XGBoost, LightGBM, and CatBoost differ in tree construction, categorical handling, and optimization choices, but all are widely used for structured prediction tasks \cite{chen2016xgboost,ke2017lightgbm,prokhorenkova2018catboost}. Scikit-learn provides reproducible implementations for linear models, ensembles, calibration, and evaluation \cite{pedregosa2011sklearn}. Because fraud detection is operationally sensitive, model explanations are also useful. SHAP-style additive explanations provide one way to summarize feature contribution patterns, while permutation importance tests whether performance deteriorates when a feature is disrupted \cite{lundberg2017shap}. The benchmark includes both internal importance proxies and permutation-based diagnostics to avoid relying on one interpretation mechanism.
+
+
+\section{Methods}\label{sec:methods}
+
+\subsection{Design objective and contribution model}
+
+The benchmark was designed as a reproducible data-science artifact rather than as a claim that synthetic records are equivalent to real Japanese claim microdata. Its methodological contribution is the integration of data capture, reference-based calibration, relational data creation, longitudinal episode simulation, graph construction, controlled label generation, privacy screening, and downstream machine-learning evaluation in one inspectable pipeline. This framing aligns the work with the Regular stream of JDSA because the main contribution is an original and reproducible experimental framework for complex health-data analytics, not a descriptive estimate of real-world fraud prevalence.
+
+The design is intentionally hybrid rather than fully synthetic in the sense of learning every field, dependency, and fraud mechanism from a confidential source database. Public and aggregate Japanese reference assets determine the externally auditable calibration boundary. Rule-based generators then construct relational claims, episode timing, billing detail rows, DPC records, and provider-patient relationships. The choice of which fields, relationships, fraud mechanisms, and validation gates to implement is informed by the authors' non-proprietary technical experience in insurance and claims data engineering, but the implementation does not encode named proprietary systems, confidential business rules, customer data, real patient records, real provider investigations, or real fraud labels.
+
+The design has five explicit requirements. First, all generated claim-detail rows must remain referentially valid across patients, providers, episodes, claims, diagnoses, procedures, drugs, and DPC tables. Second, clinical and billing details must be generated after diagnosis assignment so that the primary diagnosis anchors downstream compatibility. Third, controlled fraud labels must correspond to actual row mutations or relationship-level anomalies rather than to detached annotations. Fourth, validation must separate externally reference-backed fidelity from synthetic-only diagnostics. Fifth, machine-learning results must be evaluated under investigation-oriented metrics such as top-$k$ recovery and threshold utility, because anti-fraud review capacity is usually constrained.
+
+\subsection{System overview and reproducibility controls}
+
+Figure~\ref{fig:pipeline} summarizes the end-to-end workflow. The pipeline begins with public and aggregate reference assets, then generates clean synthetic entities, episodes, claims, clinical detail rows, DPC rows, provider-patient edges, fraud-injected copies, validation reports, feature marts, and benchmark artifacts. The implemented command-line workflow executes the same order used in the manuscript: patients, providers and specialties, candidate provider-patient links, episodes, claims, diagnoses, procedures, drugs, DPC rows, fraud injection, validation, feature construction, machine-learning training, reporting, and readiness checks.
+
+The manuscript run used the configuration profile with 50,000 patients, 150,000 episodes, the observation window from 1 April 2024 to 31 March 2025, random seed 202604, inpatient ratio 0.055, DPC claim ratio 0.045, drug claim ratio 0.65, Parquet copy generation, and manuscript output directory \cite{repo_manuscript_generation_config}. Fraud injection used the manuscript fraud profile with target fraud rate 0.03, minimum 1,000 fraud labels, at least 100 labels per realized fraud type, maximum one mutation per claim, no multi-fraud claims, and seed 3030 \cite{repo_manuscript_fraud_config}. The ML profile used temporal splitting, fraud amount recovered at the top 1\% of ranked claims as the selection objective, required optional boosting backends, and nested temporal blocked cross-validation with provider grouping and a 30-day embargo \cite{repo_ml_manuscript_config}. The code revision inspected for this manuscript package is repository commit \texttt{2f084dc214aa} (2f084dc214aa2e68887d715e75e8a788def88e8b), frozen under release tag \texttt{jdsa-submission-v1} and archived through Zenodo as \doi{10.5281/zenodo.20362238} \cite{alikhah_jclaims_2026}. The corresponding public GitHub release is identified by the same tag.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.92\textwidth]{Fig1_pipeline_flow.pdf}
+\caption{End-to-end generation, validation, feature-engineering, and benchmark workflow. Diagnoses are generated before procedures, drugs, and DPC rows so downstream billing details remain clinically anchored.}
+\label{fig:pipeline}
+\end{figure*}
+
+\begin{algorithm}[t]
+\caption{Reference-constrained claims benchmark generation}\label{alg:pipeline}
+\begin{algorithmic}[1]
+\Require Japanese public or aggregate references, generation configuration, fraud configuration, validation configuration, and random seed
+\Ensure Clean tables, fraud-injected tables, validation reports, feature marts, benchmark outputs, and release manifests
+\State Load reference assets and normalize schema, codes, dates, points, geography, and facility attributes.
+\State Generate patient records from age, sex, population, geography, and chronic-risk constraints.
+\State Generate providers, specialties, bed attributes, DPC-capability proxies, and capacity features.
+\State Sample candidate provider-patient relationships under geographic, specialty, and capacity constraints.
+\State Simulate longitudinal episodes over the configured observation window.
+\State Generate claims from episodes and enforce claim-date and care-setting consistency.
+\State Assign one primary diagnosis per claim and preserve episode-level diagnosis coherence.
+\State Generate diagnosis-conditioned procedures, drugs, and DPC rows.
+\State Reconcile claim totals to base, procedure, drug, and DPC point components.
+\State Inject enabled fraud mechanisms as auditable table mutations and relationship anomalies.
+\State Write fraud plan, candidate audit, mutation audit, claim labels, and provider labels.
+\State Validate structural, billing, clinical, temporal, graph, fraud, fidelity, privacy, and leakage gates.
+\State Build leakage-screened feature marts and train benchmark models with documented splits.
+\State Write manifests, file hashes, tables, figures, and data-release artifacts.
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Reference assets, attribution, and external validation boundary}
+
+The generator uses public or aggregate reference assets as calibration anchors. Municipal population and geographic sampling weights are derived from the e-Stat population reference for Japan's Population Census \cite{estat_city_population}. e-Stat's terms permit reuse with source attribution and require a processing statement when edited or transformed; this manuscript therefore treats e-Stat-derived variables as processed calibration inputs rather than as unchanged official statistics \cite{estat_terms}. Hospital facility, specialty, bed-count, DPC-capability, and consultation-hour attributes are derived from the MHLW hospital facility and specialty-hour files \cite{mhlw_hospital_facility_20251201,mhlw_hospital_speciality_20251201}. MHLW's public-data terms require source attribution and a processing statement when content is edited or processed, so derived provider features are described as generated from MHLW reference materials rather than as official provider records \cite{mhlw_terms}.
+
+Diagnosis coding uses WHO ICD-10 2019 metadata and the Japanese disease-classification reference available through e-Stat \cite{who_icd10_2019,estat_icd10_japan}. WHO's classification licensing guidance allows use of ICD classifications when appropriately cited and without adaptation of the codes; the benchmark therefore normalizes and maps diagnosis codes but does not present modified ICD codes as a WHO-authored derivative classification \cite{who_copyright}. Procedure, drug, medical-fee, and point-reconciliation rules use the Social Insurance Medical Fee Payment Fund (SSK) medical-fee master page and master PDF, together with MHLW reimbursement materials \cite{ssk_kihonmasta,ssk_master_pdf_20260501,mhlw_medical_fee_2026}. SSK's website usage page states that rights generally belong to SSK and that unauthorized use or reproduction is prohibited; accordingly, the manuscript cites SSK resources as reference assets and the release policy does not claim unrestricted redistribution of the original SSK files \cite{ssk_terms}. Aggregate patient-count, procedure-count, prescription, and monthly utilization calibration uses the MHLW NDB Open Data page \cite{mhlw_ndb_open_data}.
+
+The processed reference corpus archived with the release contains 111 inventoried data files: 17 reference-master files, 20 DPC reference files, 43 NDB aggregate reference files, and 31 synthetic-output inventory entries. The archived inventory records file paths, data layer, row counts, column counts, and column names for reproducibility and auditability. The major processed reference tables include 815 municipal population rows, 7,640 hospital-provider rows, 12,221 bilingual ICD-10 rows, 27,649 disease-name rows, 11,736 medical-action rows, 18,396 drug rows, 4,626 comment-master rows, 2,387 disease-modifier rows, and DPC mapping/point tables including 5,898 ICD mappings, 8,621 surgery definitions, 9,248 conversion rows, and 3,267 DPC point rows.
+
+This reference design defines the external-validation boundary. The benchmark is externally anchored where aggregate references exist: age, sex, prefecture, provider type, DPC-capability proxy, monthly utilization, inpatient/outpatient mix, selected procedure and prescription dimensions, ICD chapter summaries, DPC MDC distributions, and length-of-stay diagnostics. It is not externally anchored at the level of real patient trajectories, true provider behavior, true collusion networks, or real fraud prevalence. The manuscript therefore reports reference fidelity as calibration evidence and uses model results to compare algorithms within a controlled synthetic benchmark, not to infer real Japanese fraud rates. This distinction is also used in the data-availability policy: public and processed reference assets, code, configurations, and summary evidence are citable research materials, whereas generated row-level synthetic claims are governed as research-only benchmark outputs and are not official statistics or real healthcare records.
+
+\subsection{Entity generation and temporal episode modeling}
+
+Patient generation creates synthetic patient identifiers, demographics, geography, and risk indicators. Geography is sampled through normalized population weights, and demographic distributions are calibrated against aggregate patient-count references where available. The generator keeps patient identifiers synthetic and does not import or transform real person-level records. Provider generation creates hospital and clinic-like entities with provider type, prefecture, specialty count, bed-capacity features, and DPC-capability proxies. Provider specialty rows define which clinical contexts can be assigned to each provider.
+
+Episodes connect patients and providers over the observation window. The episode model is intentionally upstream of claims because claim sequences should arise from care trajectories rather than from independent row sampling. Episode sampling uses provider-patient candidate edges, care setting, specialty compatibility, monthly seasonality, inpatient probability, DPC probability when applicable, and date bounds. Claims are then generated within episodes with sequence positions and dates constrained to the episode window. This structure allows temporal features such as prior visits, recent claims, repeated procedures, day index in episode, seasonality, and days since previous activity to be computed without using future data.
+
+\subsection{Diagnosis-anchored clinical and billing generation}
+
+Diagnosis assignment is the clinical anchor of the data model. Each claim receives exactly one primary diagnosis, and repeated claims within an episode preserve primary-diagnosis coherence unless a controlled transition rule applies. The diagnosis generator resolves Japanese receipt disease codes to valid ICD-10 parents where direct ICD-10 matches are unavailable, retaining the receipt diagnosis code separately from the normalized ICD-10 code. Sex- and age-specific compatibility rules prevent implausible assignments, such as obstetric diagnoses for male patients or male-only diagnoses for female patients.
+
+Procedures, drugs, and DPC rows are generated after diagnosis assignment. Procedure rows are sampled from medical action masters under diagnosis, care-setting, provider-specialty, and point constraints. Drug rows are sampled from drug masters with diagnosis and chronicity constraints. DPC rows are generated for inpatient DPC-compatible claims using MDC and diagnosis compatibility. Claim totals are recomputed from base points plus procedure, drug, and DPC components, and yen amounts are derived from point totals using the configured point-to-yen multiplier. This billing arithmetic is validated after clean generation and again after fraud injection.
+
+\subsection{Provider-patient graph construction}
+
+The benchmark includes a provider-patient graph because healthcare anti-fraud signals often emerge from repeated relationships, shared patients, community structure, and provider-patient continuity rather than only from one claim amount. Candidate edges are sampled before episode generation and finalized after claims are produced. Graph features include provider degree, patient-provider degree, prior relationship age, community identifiers, community density, projected clustering, betweenness-like proxies, shared-patient counts, repeat-visit measures, and suspicious bridge scores. The feature builder adds prior graph features to claim-level, provider-level, and patient-level marts while excluding raw identifiers from model features \cite{repo_feature_mart_builder}.
+
+\subsection{Controlled fraud injection}
+
+Fraud injection is implemented as an explicit mutation layer over a clean baseline. The manuscript configuration evaluated duplicate billing, near-duplicate-claim screening, upcoding, excessive testing, drug overprescribing, DPC severity upcoding, phantom billing, unbundling, and provider collusion. Eight mechanisms produced realized labels in the manuscript-scale run: duplicate billing, upcoding, excessive testing, drug overprescribing, DPC severity upcoding, phantom billing, unbundling, and provider collusion. Near-duplicate candidates were retained as a guarded eligibility path but did not contribute realized labels in the reported run, avoiding the earlier ambiguity between configured and realized fraud types. The injection engine writes a clean copy, a fraud-injected copy, a fraud-injection plan, candidate-skip audit, mutation audit, claim-level fraud labels, and provider-level fraud labels \cite{repo_fraud_engine}. The fraud plan records requested, eligible, planned, skipped, actual label, actual mutation, unique-claim, and delta-point counts. Mutation rows record before/after values, changed columns, counterfactual claim totals, deltas, row hashes, rule versions, seeds, and subtype evidence.
+
+This design is meant to avoid detached labels. A claim is labeled only when the corresponding mechanism has an auditable mutation or relationship anomaly. Validation reconciles labels with mutation identifiers and verifies that fraud amount equals the mutation delta. The manuscript-scale labels are intentionally controlled by configuration; therefore, the label distribution is useful for benchmarking but is not evidence of actual fraud-family prevalence in Japan.
+
+\begin{table}[t]
+\caption{Fraud mechanisms represented in the manuscript-scale run.}\label{tab:fraud_types}
+\centering
+\begin{tabular}{lr}
+\toprule
+Fraud mechanism & Labels \\
+\midrule
+Excessive testing & 4053 \\
+Duplicate billing & 1673 \\
+DPC severity upcoding & 836 \\
+Upcoding & 836 \\
+Drug overprescribing & 836 \\
+Phantom billing & 836 \\
+Unbundling & 836 \\
+Provider collusion & 836 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Validation, privacy screening, and leakage control}
+
+Validation is designed as a hard readiness gate rather than as a decorative report. It is executed over both the clean baseline and the fraud-injected outputs when applicable, and it separates four evidentiary roles: structural validity, domain-rule validity, external-reference fidelity, and release-governance/privacy validity. Structural checks enforce primary keys, foreign keys, required columns, one primary diagnosis per claim, complete claim-detail relationships, complete provider-patient edges for claims, and uniqueness of edge keys. Billing checks enforce total-point reconciliation, point-to-yen conversion, non-negative amount components, non-fraud hard caps, and amount-distribution diagnostics. Clinical checks test age-diagnosis, sex-diagnosis, inpatient/outpatient procedure setting, diagnosis-procedure compatibility, diagnosis-drug compatibility, and DPC-MDC-diagnosis compatibility. Temporal checks enforce claim dates inside episode windows, non-negative episode durations, and monotonic claim sequences. Graph checks verify complete provider-patient edge coverage and unique patient-provider edge keys. Fraud checks reconcile requested types, eligible candidates, skipped candidates, planned mutations, actual labels, valid claim references, mutation identifiers, delta points, fraud amount, and absence of textual fraud leakage.
+
+Reference-fidelity validation uses Jensen-Shannon divergence, total variation, population stability index, chi-square diagnostics, mutual-information distance, Kolmogorov-Smirnov statistics, and Earth mover's distance, depending on whether the target dimension is categorical, ordered, or continuous. The evidence is interpreted by source strength. Demographic, sex, prefecture, and monthly-utilization checks are treated as stronger because they are directly anchored to NDB or population aggregates. Provider-type and DPC-capability checks are treated as moderate-strength because they use MHLW facility references and generated provider attributes. Procedure, drug, diagnosis-chapter, and graph-joint distributions are treated as weaker but useful diagnostics because they combine public masters, aggregate NDB tables, and rule-based simulation. Privacy screening separates hard publication-level gates from more detailed engineering diagnostics. The publication quasi-identifier set uses generalized age life stage, sex, and prefecture. Detailed city- or provider-level diagnostics are retained for governance, but the manuscript interpretation is based on hard gates that avoid small-cell disclosure in the reported evidence.
+
+Feature leakage control is applied before modeling. Label columns, mutation-audit variables, textual fraud descriptors, direct post-injection indicators, raw identifiers, and raw dates are excluded from the trainable feature matrix. The readiness gate requires the leakage scanner to pass on the actual machine-learning matrix used for training, not merely on a nominal schema. The feature builder also writes a feature-lineage artifact documenting source tables, inclusion status, temporal safety, label use, exclusion reason, feature family, and description \cite{repo_feature_mart_builder}.
+
+\subsection{Machine-learning benchmark design}
+
+The primary benchmark task is claim-level binary fraud detection. Secondary tasks include provider-level ranking, fraud-type classification, fraud amount regression, held-out fraud-type diagnostics, held-out prefecture diagnostics, temporal drift diagnostics, and provider-patient edge anomaly diagnostics. Primary metrics are separated from proxy and engineering diagnostics. This separation is important because a diagnostic may help debug a benchmark without being strong enough to support a claim of deployment readiness.
+
+Models include a dummy classifier, logistic regression, random forest, extra trees, histogram gradient boosting, isolation forest, XGBoost, LightGBM, and CatBoost. The evaluation reports ROC AUC, PR AUC, precision, recall, specificity, F1, balanced accuracy, Matthews correlation coefficient, Brier score, expected calibration error, false positives per 1,000 claims, recall at 10 false positives, top-$k$ precision and recall, recovered injected amount at top-$k$, bootstrap confidence intervals, threshold strategies, internal feature importance, permutation importance, SHAP-style importance summaries, and feature-group ablations. Leakage-safe splitting supports stratified random, patient-group, provider-group, prefecture-holdout, fraud-type-holdout, temporal, and temporal-blocked strategies; the manuscript profile uses temporal splitting and nested temporal blocked cross-validation with provider grouping and embargo control \cite{repo_splitters}. The main split contained 9,177 positive training claims and 1,565 positive test claims. The provider-level task contained 3,215 positive training providers and 925 positive test providers.
+
+\subsection{Software tests and manuscript readiness}
+
+The repository includes tests for pipeline foundation, entity generation, claim generation, diagnosis assignment, procedure assignment, drug assignment, DPC generation, fraud rules, fraud-strengthening checks, clinical YAML rules, billing controls, validation engine behavior, configuration objects, reproducibility contracts, manifest lineage, I/O utilities, CLI commands, feature and V2 artifacts, nested cross-validation, manuscript acceptance gates, fast-mode/readiness behavior, repository hygiene, release ZIP hygiene, and quality-runner checks. The manuscript is therefore supported by both data-output validation and software-level regression tests. The current revision records the inspected repository commit; if the code changes again before submission, the manuscript should be regenerated with the replacement frozen commit.
+
+\section{Results}\label{sec:results}
+
+\subsection{Dataset scale}
+
+Table~\ref{tab:scale} reports the main manuscript-scale row counts. The dataset is large enough to support imbalanced supervised learning while remaining small enough for reproducible development on standard research hardware.
+
+\begin{table}[t]
+\caption{Core table sizes in the manuscript-scale run.}\label{tab:scale}
+\centering
+\begin{tabular}{lr}
+\toprule
+Table & Rows \\
+\midrule
+patients & 50,000 \\
+providers & 7,640 \\
+episodes & 150,000 \\
+claims & 250,823 \\
+claim diagnoses & 430,286 \\
+claim procedures & 320,999 \\
+claim drugs & 55,110 \\
+claim DPC & 12,532 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Validation and readiness gates}
+
+The manuscript run passed the hard validation and readiness gates. Structural validation passed for all core primary keys, detail-table foreign keys, and one-primary-diagnosis-per-claim constraints. Billing validation passed claim-total reconciliation, yen conversion, non-negativity, and hard caps for non-fraud claims. Clinical validation passed the non-fraud interpretability gates for age, sex, care setting, DPC compatibility, diagnosis-procedure compatibility, and diagnosis-drug compatibility. Temporal validation passed claim-window and episode-duration checks. Graph validation confirmed that every claim had a provider-patient edge and that edges were unique by patient-provider pair. Fraud validation confirmed that labels reconciled with the mutation audit and that fraud amount equaled mutation deltas. The archived data inventory and schema inventory make the reference corpus auditable at file and column level, while the source-provenance summary links each calibration family to the cited public source. Readiness checks confirmed that hard privacy thresholds passed, all enabled fraud types were represented, the actual machine-learning feature matrix passed leakage scanning, required machine-learning artifacts were present, benchmark tasks were complete, proxy metrics were separated from primary metrics, and non-dummy models beat the dummy baseline.
+
+\begin{table*}[t]
+\caption{Manuscript-readiness and validation summary. Diagnostic warnings are excluded from the main evidence table and handled as release-governance information rather than primary scientific results.}\label{tab:validation}
+\centering
+\begin{tabular}{p{0.26\textwidth}p{0.14\textwidth}p{0.50\textwidth}}
+\toprule
+Gate family & Status & Evidence used for manuscript interpretation \\
+\midrule
+Structural integrity & PASS & Unique and non-null keys, valid foreign keys, and one primary diagnosis per claim. \\
+Billing reconciliation & PASS & Claim total equals base plus procedure, drug, and DPC points; yen conversion uses point multiplier. \\
+Clinical and temporal coherence & PASS & Age, sex, care-setting, DPC, and episode-window constraints passed for non-fraud interpretation. \\
+Graph integrity & PASS & Provider-patient edge coverage is complete and edge keys are unique. \\
+Fraud reconciliation & PASS & Plans, labels, mutations, valid claim references, and fraud amount deltas reconcile. \\
+Privacy hard gates & PASS & Publication-level quasi-identifier aggregation passes hard small-cell and k-anonymity checks. \\
+ML readiness & PASS & Leakage scanner, split protocols, required artifacts, task completion, and dummy-baseline comparison passed. \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\subsection{Reference fidelity and privacy evidence}
+
+The strongest reference fidelity dimensions were demographic and temporal. Patient age distribution had Jensen-Shannon divergence of 0.00068 and total variation of 0.0202 against NDB patient counts by sex and age. Sex distribution had Jensen-Shannon divergence of $1.1\times 10^{-6}$ and total variation of 0.00122. Prefecture distribution had Jensen-Shannon divergence of 0.00063 and total variation of 0.0219. Monthly claim distribution had Jensen-Shannon divergence of 0.00271 and total variation of 0.0335 against NDB monthly procedure-billed counts. Provider type distribution matched the MHLW provider master in the manuscript run. Other dimensions, such as procedure category, drug class, and diagnosis chapter, remain useful as calibration diagnostics but should be interpreted more cautiously because they reflect available aggregate references and rule-based generation rather than real claim microdata.
+
+Publication-level privacy hard gates passed. The publication quasi-identifier set of age life stage, sex, and prefecture had zero rare combinations, zero small cells under threshold 5, minimum k-anonymity of 9, fifth-percentile k-anonymity of 20.45, and median k-anonymity of 60. The manuscript therefore reports aggregate evidence and summary artifacts, not row-level patient or provider examples that could be misinterpreted as real entities.
+
+\subsection{Claim-level model comparison}
+
+Table~\ref{tab:model_comparison} compares claim-level binary fraud detection models. HistGradientBoosting achieved the highest PR AUC (0.947) and F1 (0.915), while LightGBM achieved the highest recall (0.919). Logistic regression achieved PR AUC of 0.878 and recovered the largest injected fraud amount among the top 1\% ranked claims. Isolation Forest underperformed the supervised models, which is expected because the injected labels encode supervised fraud mechanisms rather than purely unsupervised outliers. Figure~\ref{fig:model_comparison} shows PR AUC by model, and Fig.~\ref{fig:top1pct} shows recovered injected amount at the 1\% review threshold.
+
+\begin{table*}[t]
+\caption{Claim-level binary fraud-detection performance. Amount at 1\% is injected fraud amount recovered among the top 1\% highest-ranked test claims.}\label{tab:model_comparison}
+\centering
+\begin{tabular}{lrrrrrr}
+\toprule
+Model & ROC AUC & PR AUC & Precision & Recall & F1 & Amount at 1\% yen \\
+\midrule
+DummyClassifier & 0.500 & 0.034 & 0.000 & 0.000 & 0.000 & 1,860,467 \\
+LogisticRegression & 0.973 & 0.878 & 0.548 & 0.861 & 0.670 & 108,389,973 \\
+RandomForest & 0.956 & 0.808 & 0.625 & 0.803 & 0.703 & 12,478,031 \\
+ExtraTrees & 0.911 & 0.715 & 0.464 & 0.730 & 0.567 & 1,471,391 \\
+HistGradientBoosting & 0.993 & 0.947 & 0.994 & 0.847 & 0.915 & 102,867,360 \\
+IsolationForest & 0.760 & 0.113 & 0.169 & 0.346 & 0.227 & 2,437,306 \\
+XGBoost & 0.980 & 0.899 & 0.996 & 0.749 & 0.855 & 82,105,189 \\
+LightGBM & 0.993 & 0.942 & 0.717 & 0.919 & 0.806 & 104,831,844 \\
+CatBoost & 0.968 & 0.883 & 0.999 & 0.776 & 0.873 & 43,857,095 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.90\textwidth]{Fig2_model_comparison.pdf}
+\caption{Claim-level PR AUC by model. Gradient-boosted and supervised tree models dominate the dummy and unsupervised anomaly-detection baselines.}
+\label{fig:model_comparison}
+\end{figure*}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.88\textwidth]{Fig3_top1pct_amount.pdf}
+\caption{Injected fraud amount recovered among the top 1\% highest-ranked test claims by model. Operational utility differs from PR AUC: logistic regression recovered the largest amount at this fixed review budget.}
+\label{fig:top1pct}
+\end{figure*}
+
+\subsection{Top-k investigation performance}
+
+Top-$k$ review metrics are central for anti-fraud analytics because review capacity is limited. At the top 1\% threshold, logistic regression, random forest, HistGradientBoosting, XGBoost, LightGBM, and CatBoost all reached precision at $k$ of 1.0 and recall at $k$ of approximately 0.327, but recovered amounts differed substantially. Logistic regression recovered 108.4 million yen, LightGBM recovered 104.8 million yen, HistGradientBoosting recovered 102.9 million yen, XGBoost recovered 82.1 million yen, CatBoost recovered 43.9 million yen, and random forest recovered 12.5 million yen. This divergence shows that models can identify a similar number of fraudulent claims while prioritizing economically different cases.
+
+Figure~\ref{fig:topk_curve} extends the top-$k$ comparison across review budgets. The three strongest operational candidates converged above 117 million yen recovered by the 3--10\% review range, but their early-retrieval behavior differed. Logistic regression had the highest top-1\% amount, whereas LightGBM and HistGradientBoosting had stronger overall discrimination and recall. A reviewer should therefore interpret model selection as objective-dependent: PR AUC selects the best ranking over the full precision-recall curve, whereas top-$k$ recovered amount selects the best model for constrained investigation value.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.92\textwidth]{Fig6_topk_recovery_curve.pdf}
+\caption{Top-$k$ recovered injected amount for selected supervised models. The curves report recovered amount as review capacity increases from 0.1\% to 10\% of test claims.}
+\label{fig:topk_curve}
+\end{figure*}
+
+\begin{table}[t]
+\caption{Top 1\% investigation results.}\label{tab:top1}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{lrrr}
+\toprule
+Model & Prec. & Rec. & Amount \\
+\midrule
+Logistic & 1.000 & 0.327 & 108.4M yen \\
+HistGB & 1.000 & 0.327 & 102.9M yen \\
+LightGBM & 1.000 & 0.327 & 104.8M yen \\
+XGBoost & 1.000 & 0.327 & 82.1M yen \\
+CatBoost & 1.000 & 0.327 & 43.9M yen \\
+RandForest & 1.000 & 0.327 & 12.5M yen \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Thresholding, uncertainty, and calibration}
+
+For logistic regression, bootstrap confidence intervals were PR AUC 0.863--0.891, ROC AUC 0.968--0.977, and precision at top 1\% equal to 1.000--1.000. Threshold analysis showed the expected tradeoff between precision and recall. A fixed 0.50 threshold produced precision 0.548 and recall 0.861. The maximum-F1 threshold increased precision to 0.975 but reduced recall to 0.809. A cost-sensitive threshold produced precision 0.939 and recall 0.823. An expected-recovery threshold achieved recall 1.0 but precision only 0.0306, illustrating why threshold choice must be tied to operational review cost.
+
+Figure~\ref{fig:calibration} shows the logistic-regression calibration curve. The highest-probability bin had mean predicted probability 0.994 and observed fraud rate 0.940, while lower-probability bins were conservative in observed rate. The Brier score was 0.0235 and expected calibration error was 0.0675. This level of calibration is useful for ranking and triage, but probability outputs should not be interpreted as real-world fraud probabilities because the labels are synthetic and the fraud prevalence is generated by design.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{Fig7_calibration_curve.pdf}
+\caption{Calibration curve for logistic regression. Point size is proportional to bin count. The highest-score bin contains most detected positives, while lower bins show conservative observed rates.}
+\label{fig:calibration}
+\end{figure}
+
+\subsection{Feature importance and interpretability}
+
+Feature-importance diagnostics indicate that the model used temporal, DPC, procedure, drug, amount, and graph-derived signals rather than only a single synthetic artifact. Figure~\ref{fig:feature_importance} summarizes the highest internal importance proxies. The top features include days since the same procedure, DPC peer z-scores, seasonality, month-end billing, drug count, chronic risk, procedure signatures, DPC comorbidity and surgery flags, DPC presence, provider graph degree, patient 90-day points, provider type, and length-of-stay z-scores.
+
+Permutation importance provides a stricter diagnostic because it measures the decrease in PR AUC after disrupting a feature. Figure~\ref{fig:perm_importance} shows that claim amount z-score by diagnosis, procedure signature, provider community identifiers, drug signature, DPC presence, DPC severity flag, procedure count, episode type, drug count, and provider unique-patient counts had the largest permutation effects. The overlap between internal and permutation-based importance supports the interpretation that the benchmark captures several fraud mechanisms, but the differences also warn against treating a single feature-importance method as definitive.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.90\textwidth]{Fig4_feature_importance.pdf}
+\caption{Top internal feature-importance proxies. Features span temporal recurrence, DPC intensity, seasonality, procedure/drug utilization, chronicity, and provider graph context.}
+\label{fig:feature_importance}
+\end{figure*}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.90\textwidth]{Fig5_permutation_importance.pdf}
+\caption{Top permutation-importance features measured as PR AUC decrease. The strongest predictors include diagnosis-relative amount outliers, procedure and drug signatures, provider-community features, DPC indicators, and utilization counts.}
+\label{fig:perm_importance}
+\end{figure*}
+
+The top suspicious-claim explanations were dominated by claim total points and provider-community features such as provider degree, community density, prior community identifier, and shared-patient counts. Provider-risk explanations showed the same family of signals. This consistency is desirable for debugging because claim-level and provider-level outputs point to related graph and amount mechanisms. At the same time, this pattern highlights a future improvement: the benchmark should continue to diversify fraud mechanisms so that explanations are not overly concentrated in high-amount DPC-like signatures.
+
+\subsection{Ablation analysis}
+
+Feature-group ablations provide a sanity check on benchmark design. With all features, normalized recovered amount at the top 1\% review threshold was 0.909. Removing graph features reduced this value only slightly to 0.9086, removing temporal features reduced it to 0.9064, removing clinical features reduced it to 0.9002, and removing amount features reduced it to 0.9086. In contrast, graph-only features achieved 0.2355, temporal-only features achieved 0.2165, and Japan-reference-calibrated features alone achieved 0.4564. Figure~\ref{fig:ablation} shows these results.
+
+The ablation pattern indicates that the strongest top-1\% economic recovery is still driven by a combination of feature groups rather than by graph or temporal features alone. It also suggests that clinical and amount-related features are currently more influential than the relational features for early amount recovery. This is a useful benchmark finding rather than a weakness: it identifies where future fraud mechanisms should be expanded if the benchmark is intended to stress graph-native or temporal-generalization models more strongly.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.92\textwidth]{Fig8_ablation.pdf}
+\caption{Feature-group ablation for logistic regression. Values are normalized injected amount recovered at the top 1\% review threshold. Single-family feature sets underperform the full feature matrix.}
+\label{fig:ablation}
+\end{figure*}
+
+\subsection{Secondary task diagnostics}
+
+The multi-task runner completed all configured tasks. Provider-level ranking achieved provider precision at $k$ of 1.0 in the primary output. Fraud-type classification was retained as a proxy diagnostic with macro-F1 of 0.0657 in the logistic-regression diagnostic, suggesting that binary detection is substantially stronger than fraud-family separation in the current version. Fraud amount regression was retained as an engineering diagnostic with mean absolute error of 2,857.19 yen. Held-out fraud-type evaluation used upcoding as the held-out category and reported held-out recall proxy of 1.0. Held-out prefecture diagnostics used Tottori Prefecture and reported 249 held-out rows. Temporal drift diagnostics used 51,149 late-period rows. These diagnostics are valuable for future development, but they are not interpreted as primary evidence of deployment readiness.
+
+\section{Discussion}\label{sec:discussion}
+
+The results show that a reference-constrained synthetic benchmark can support richer anti-fraud research than a single flat classification dataset. The generated data include relational structure, clinical anchoring, DPC billing rows, provider-patient graph edges, controlled fraud labels, mutation audits, validation reports, privacy diagnostics, and leakage-screened feature marts. This design directly addresses a common barrier in healthcare fraud research: the inability to share realistic and labeled claim-level data with enough structure for reproducible model development.
+
+The benchmark also shows why anti-fraud model evaluation should not rely on one metric. HistGradientBoosting had the strongest PR AUC and F1, while LightGBM had the strongest recall, but logistic regression recovered the largest injected amount at the top 1\% review threshold. These results are not contradictory. They reflect different operating objectives. A payer or insurer with limited review capacity may care more about the economic yield of the top few hundred claims than about a global curve metric. Conversely, a research benchmark should still report PR AUC, calibration, and threshold behavior because operational review budgets and costs vary across institutions.
+
+Feature-importance and ablation results provide additional evidence that the benchmark is not merely detecting a visible label column. Important features include temporal recurrence, DPC intensity, diagnosis-relative amount outliers, procedure and drug signatures, provider-community variables, and patient-provider relationship measures. However, the ablation results also show that graph-only and temporal-only features do not yet match the full feature matrix for top-1\% economic recovery. This identifies a concrete direction for the next benchmark version: add harder collusion mechanisms, delayed patterns, and subtler provider-patient network anomalies that cannot be solved mostly by amount and utilization signals.
+
+The validation strategy is as important as the modeling results. Hard structural, billing, temporal, fraud-reconciliation, privacy, and leakage gates passed before the manuscript benchmark was interpreted. In reviewer terms, this reduces the risk that high model performance is caused by broken foreign keys, unreconciled billing arithmetic, label-only fraud injection, or direct feature leakage. Nevertheless, strong top-1\% precision should be read as a property of this controlled benchmark, not as evidence that real-world fraud is easy to identify. The weaker fraud-family diagnostic and the ablation losses are therefore retained deliberately: they show where the current benchmark remains challenging and where future versions should reduce reliance on amount-heavy signatures. The benchmark remains synthetic and should not be used to estimate true fraud prevalence, real provider behavior, or production enforcement thresholds. Its value lies in controlled experimentation, reproducibility, algorithm comparison, and transparent failure analysis.
+
+\subsection{Limitations}
+
+Several limitations remain. First, the data are calibrated to available aggregate references and rule systems rather than to confidential Japanese claim microdata. Second, fraud prevalence and fraud-family composition are configured by design, so estimated probabilities are benchmark probabilities rather than real-world fraud probabilities. Third, some reference dimensions are stronger than others: demographic and temporal dimensions are better supported than procedure, drug, diagnosis, and graph joint distributions. Fourth, current top-$k$ recovery is strongly influenced by high-amount and DPC-like signatures. Fifth, provider-level examples in the benchmark are synthetic and must not be interpreted as real provider-risk evidence.
+
+The row-level release policy is defined as a research-only synthetic-data policy. Because full manuscript-scale row-level tables, feature marts, and experiment directories are large, the manuscript source package contains the source code, configurations, summary evidence, inventories, and policy files needed to regenerate and audit them rather than bundling all generated rows. If generated row-level synthetic tables are distributed separately, the package should include generation/fraud/validation/ML configuration files, file hashes, manifests, validation summaries, privacy reports, data dictionary, dataset card, and scripts needed to rebuild tables and figures. Any such release excludes real patient records, real provider fraud labels, proprietary operational decisions, and any claim that synthetic provider identifiers correspond to real provider risk. Permitted uses are reproducible research, education, method comparison, synthetic-data validation, and anti-fraud benchmark development. Prohibited uses are clinical decision-making, payment adjudication, production provider ranking, patient or provider identification, or estimating actual Japanese fraud prevalence. Any public archive should preserve this use policy with the dataset card and privacy report.
+
+\section{Conclusion}\label{sec:conclusion}
+
+This study introduced a Japan-calibrated synthetic medical claims benchmark for healthcare anti-fraud analytics. The framework combines reference-constrained multi-table generation, temporal episode modeling, diagnosis-anchored billing details, DPC rows, provider-patient graph construction, controlled fraud injection, validation and privacy gates, leakage-aware feature engineering, and multi-task machine-learning evaluation. The manuscript-scale run passed hard readiness gates and produced strong supervised benchmark performance. HistGradientBoosting achieved the strongest PR AUC, LightGBM achieved the strongest recall, and logistic regression achieved the largest injected amount recovered at the top 1\% review threshold. Feature-importance, permutation, calibration, threshold, and ablation analyses add interpretability and reviewer-facing evidence beyond standard discrimination metrics. The benchmark should be interpreted as a reproducible research substrate, not as a real-world fraud prevalence estimator. Future work should expand external calibration, add subtler graph and temporal fraud mechanisms, strengthen fairness and subgroup robustness analysis, and evaluate additional sequence and graph neural models under the same release-governance and validation framework.
+
+\section*{Acknowledgements}
+
+Not applicable.
+
+\section*{Statements and Declarations}
+
+\textbf{Funding}\quad No funding was received for this study.
+
+\textbf{Competing interests}\quad The authors declare no competing interests related to this manuscript.
+
+\textbf{Ethics approval and consent to participate}\quad Not applicable. The study uses synthetic data generated from public or aggregate reference structures and does not use real patient records or real provider fraud labels.
+
+\textbf{Consent for publication}\quad Not applicable.
+
+\textbf{Data availability}\quad The archived release supporting this manuscript is available from Zenodo under DOI \doi{10.5281/zenodo.20362238} and from the corresponding public GitHub release \texttt{jdsa-submission-v1}. The release contains the source code, configuration files, processed public/reference assets where redistribution is permitted, source-provenance notes, data and schema inventories, summary CSV files used to construct manuscript tables and figures, and the research-only data-release policy. The public/reference assets used for calibration are available from the original providers cited in the References, including e-Stat population and classification resources, MHLW hospital and NDB Open Data resources, WHO ICD-10 metadata, and SSK medical-fee master resources. Due to file size, the manuscript source package does not bundle the full row-level generated synthetic claims tables, feature marts, or complete experiment-output directories. These row-level artifacts are generated benchmark data, not real patient records, and contain no real provider fraud labels; they can be regenerated from the archived code and manuscript configurations. Any separate distribution of generated row-level synthetic outputs should include the dataset card, data dictionary, configuration files, file hashes, validation reports, privacy report, and intended/prohibited-use policy. The release policy permits reproducible research, education, benchmark comparison, and synthetic-data validation; it prohibits clinical decision-making, payment adjudication, production provider ranking, patient or provider identification, and estimation of real Japanese fraud prevalence.
+
+\textbf{Materials availability}\quad Summary CSV files used for manuscript tables and figures, source-provenance summaries, and release-governance notes are included in the manuscript package and archived release.
+
+\textbf{Code availability}\quad The source code used for data generation, validation, controlled fraud injection, feature engineering, and machine-learning benchmarking is archived at Zenodo under DOI \doi{10.5281/zenodo.20362238}. The corresponding public GitHub release is \texttt{jdsa-submission-v1}. The code state inspected for this manuscript package is commit \texttt{2f084dc214aa} (2f084dc214aa2e68887d715e75e8a788def88e8b).
+
+\textbf{Author contribution}\quad Amir Hossein Alikhah Mishamandani led the study design, synthetic data framework, manuscript preparation, and benchmark interpretation. Citadel Donna Canceran, Buqin Hu, and Dipanjan Bhui contributed to data-engineering review, pipeline design review, benchmark interpretation, and manuscript revision. All authors reviewed and approved the final manuscript.
+
+\bibliography{references}
+\end{document}

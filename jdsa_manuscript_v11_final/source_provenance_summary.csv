@@ -1,0 +1,10 @@
+asset_family,source,role,citation_key
+population_geography,e-Stat municipal population reference,city/prefecture patient calibration,estat_city_population
+hospital_facility,MHLW hospital facility information,provider type/bed/DPC capability calibration,mhlw_hospital_facility_20251201
+hospital_specialty,MHLW hospital specialty and consultation hours,provider specialty calibration,mhlw_hospital_speciality_20251201
+diagnosis_coding,WHO ICD-10 2019 metadata,ICD normalization and parent mapping,who_icd10_2019
+diagnosis_coding_japan,e-Stat Japanese disease classification,Japanese diagnosis classification reference,estat_icd10_japan
+medical_fee,SSK basic medical-fee master,procedure and fee-point constraints,ssk_kihonmasta
+medical_fee_mhlw,MHLW medical fee information,billing rule context,mhlw_medical_fee_2026
+medical_fee_pdf,SSK 2026-05-01 master PDF,medical fee master snapshot,ssk_master_pdf_20260501
+claims_aggregate,MHLW NDB Open Data,aggregate patient/procedure/prescription calibration,mhlw_ndb_open_data
