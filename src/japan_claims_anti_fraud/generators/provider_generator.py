@@ -234,6 +234,10 @@ class ProviderGenerator:
         provider_specialties = self._build_provider_specialties(working)
         self._validate_provider_output(providers)
         self._validate_provider_specialties(provider_specialties, providers)
+        if self.config.delink_source_rows and not (
+            self.config.use_real_provider_ids or self.config.use_real_provider_names
+        ):
+            self._validate_no_exact_source_signatures(providers, provider_specialties)
         return providers, provider_specialties
 
     def generate_to_csv(
@@ -325,23 +329,10 @@ class ProviderGenerator:
         prepared["_bed_count"] = pd.to_numeric(prepared["Total_Beds"], errors="coerce").fillna(0).round().astype(int).clip(lower=0)
         prepared["_bed_band"] = prepared["_bed_count"].map(self._bed_count_band)
         prepared["_specialties"] = prepared["Specialties"].map(self._extract_normalized_specialties)
-        # Treat both the raw department breadth and its released normalized breadth
-        # as observable source signatures.  Several Japanese department labels can
-        # collapse into one normalized specialty; checking only the latter could
-        # therefore miss an exact match under a linkage attack using the public
-        # source's raw department count.
-        source_signatures: set[tuple[str, str, str, int, int]] = set()
-        for _, row in prepared.iterrows():
-            signature_prefix = (
-                str(row["_provider_type"]),
-                str(row["_prefecture"]),
-                str(row.get("Provider_City", "")),
-                int(row["_bed_count"]),
-            )
-            source_signatures.add((*signature_prefix, len(row["_specialties"])))
-            source_signatures.add(
-                (*signature_prefix, self._source_specialty_count(row.get("Specialties", "")))
-            )
+        # ``max_providers`` is only a generation-size control.  Avoid signatures
+        # from the complete public reference so a small generation sample cannot
+        # collide with a source row that happened to be excluded from its donor pool.
+        source_signatures = self._source_provider_signatures(self.full_hospital_master)
         pool_indices = self._archetype_pool_indices(prepared)
         cities_by_prefecture = {
             str(prefecture): group["city"].dropna().astype(str).drop_duplicates().tolist()
@@ -369,8 +360,21 @@ class ProviderGenerator:
                 candidates=city_candidates,
             )
             specialties = self._sample_specialty_summary(summary, provider_type, bed_count)
+            # The source name is intentionally removed.  Resolve the type that
+            # will survive the later working-frame standardization before
+            # checking public-source signatures; otherwise a named high-bed
+            # clinic can be checked as a clinic and then released as a hospital.
+            released_provider_type = self._standardize_provider_type(
+                pd.Series(
+                    {
+                        "Provider_Name": "",
+                        "Provider_Type": provider_type,
+                        "Total_Beds": bed_count,
+                    }
+                )
+            )
             city, bed_count, specialties = self._avoid_exact_source_signature(
-                provider_type,
+                released_provider_type,
                 prefecture,
                 city,
                 bed_count,
@@ -383,7 +387,7 @@ class ProviderGenerator:
                 {
                     "Provider_ID": f"ARCHETYPE_SOURCE_{sequence + 1:06d}",
                     "Provider_Name": "",
-                    "Provider_Type": provider_type,
+                    "Provider_Type": released_provider_type,
                     "Provider_Prefecture": prefecture,
                     "Provider_City": city,
                     "Specialties": "|".join(specialties),
@@ -393,6 +397,34 @@ class ProviderGenerator:
                 }
             )
         return pd.DataFrame(rows)
+
+    def _source_provider_signatures(
+        self,
+        reference: pd.DataFrame,
+    ) -> set[tuple[str, str, str, int, int]]:
+        """Return release-relevant signatures for the full public reference."""
+
+        signatures: set[tuple[str, str, str, int, int]] = set()
+        for _, row in reference.iterrows():
+            signature_prefix = (
+                self._standardize_provider_type(row),
+                str(row.get("Provider_Prefecture", "")).strip(),
+                str(row.get("Provider_City", "")).strip(),
+                max(self._safe_int(row.get("Total_Beds", 0)), 0),
+            )
+            # Treat both raw department breadth and released normalized breadth
+            # as observable.  Japanese department labels can collapse into one
+            # normalized specialty, while the hard gate uses the raw count.
+            signatures.add(
+                (
+                    *signature_prefix,
+                    len(self._extract_normalized_specialties(row.get("Specialties", ""))),
+                )
+            )
+            signatures.add(
+                (*signature_prefix, self._source_specialty_count(row.get("Specialties", "")))
+            )
+        return signatures
 
     def _avoid_exact_source_signature(
         self,
@@ -1021,6 +1053,28 @@ class ProviderGenerator:
         min_ranks = df.groupby("provider_id")["specialty_rank"].min()
         if not (min_ranks == 1).all():
             raise ValueError("specialty_rank must start from 1 for every provider.")
+
+    def _validate_no_exact_source_signatures(
+        self,
+        providers: pd.DataFrame,
+        provider_specialties: pd.DataFrame,
+    ) -> None:
+        """Fail closed if release-safe synthesis reproduces a public signature."""
+
+        from japan_claims_anti_fraud.validation.privacy_validation import (
+            provider_source_exact_match_count,
+        )
+
+        exact_count = provider_source_exact_match_count(
+            providers,
+            self.full_hospital_master,
+            provider_specialties=provider_specialties,
+        )
+        if exact_count:
+            raise ValueError(
+                "Release-safe provider synthesis produced "
+                f"{exact_count} exact public-source signature match(es)."
+            )
 
 
 if __name__ == "__main__":

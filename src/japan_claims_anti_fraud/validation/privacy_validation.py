@@ -7,6 +7,13 @@ import pandas as pd
 
 
 DEFAULT_QUASI_IDENTIFIERS = ["age_band", "sex", "prefecture", "city"]
+PROVIDER_LINKAGE_EXACT_COLUMNS = [
+    "provider_type",
+    "prefecture",
+    "city",
+    "bed_count",
+    "specialty_count",
+]
 
 
 def privacy_report(
@@ -160,9 +167,7 @@ def provider_linkage_diagnostics(
             ]
         )
 
-    exact_columns = ["provider_type", "prefecture", "city", "bed_count", "specialty_count"]
-    reference_signatures = set(map(tuple, reference[exact_columns].astype(object).to_numpy()))
-    exact = synthetic[exact_columns].astype(object).apply(tuple, axis=1).isin(reference_signatures)
+    exact = _provider_source_exact_match_mask(synthetic, reference)
     nearest = _nearest_provider_distances(synthetic, reference)
     exact_count = int(exact.sum())
     exact_rate = float(exact.mean()) if len(exact) else 0.0
@@ -219,6 +224,41 @@ def provider_linkage_diagnostics(
     report["directly_targeted"] = False
     report["severity"] = report["status"].map({"FAIL": "high", "WARN": "medium", "PASS": "low"})
     return report
+
+
+def provider_source_exact_match_count(
+    providers: pd.DataFrame,
+    provider_reference: pd.DataFrame,
+    *,
+    provider_specialties: pd.DataFrame | None = None,
+) -> int:
+    """Count exact public-source signatures using the release-gate convention."""
+
+    synthetic = _normalize_synthetic_providers(providers, provider_specialties)
+    reference = _normalize_reference_providers(provider_reference)
+    if synthetic.empty or reference.empty:
+        raise ValueError(
+            "Provider source-linkage matching requires non-empty synthetic and reference data."
+        )
+    return int(_provider_source_exact_match_mask(synthetic, reference).sum())
+
+
+def _provider_source_exact_match_mask(
+    synthetic: pd.DataFrame,
+    reference: pd.DataFrame,
+) -> pd.Series:
+    reference_signatures = set(
+        map(
+            tuple,
+            reference[PROVIDER_LINKAGE_EXACT_COLUMNS].astype(object).to_numpy(),
+        )
+    )
+    return (
+        synthetic[PROVIDER_LINKAGE_EXACT_COLUMNS]
+        .astype(object)
+        .apply(tuple, axis=1)
+        .isin(reference_signatures)
+    )
 
 
 def _publication_privacy_frame(df: pd.DataFrame, small_cell_threshold: int) -> tuple[pd.DataFrame, list[str]]:

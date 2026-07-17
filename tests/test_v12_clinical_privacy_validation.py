@@ -4,6 +4,7 @@ from pathlib import Path
 import shutil
 
 import pandas as pd
+import pytest
 
 from japan_claims_anti_fraud.generators.drug_assignment_generator import (
     DrugAssignmentConfig,
@@ -383,6 +384,83 @@ def test_provider_archetypes_have_no_exact_source_signature(tmp_path):
     )
     assert ("clinic", "大阪府", city, bed_count, len(specialty_set)) not in adversarial_signatures
     assert "合成地域" in city
+
+
+def _high_bed_named_clinic_source() -> tuple[pd.DataFrame, pd.DataFrame]:
+    source = pd.DataFrame(
+        {
+            "Provider_ID": ["CLINIC_ANCHOR", "HOSPITAL_MATCH"],
+            "Provider_Name": ["札幌心臓血管クリニック", "札幌南病院"],
+            "Provider_Type": [1, 1],
+            "Provider_Prefecture": ["北海道", "北海道"],
+            "Provider_City": ["札幌市", "札幌市"],
+            "Specialties": ["内科|循環器内科|呼吸器内科"] * 2,
+            "Total_Beds": [107, 100],
+            "Open_Days_Count": [7, 7],
+        }
+    )
+    cities = pd.DataFrame({"prefecture": ["北海道"], "city": ["札幌市"]})
+    return source, cities
+
+
+def _forced_high_bed_clinic_generator(tmp_path) -> ProviderGenerator:
+    source, cities = _high_bed_named_clinic_source()
+    source_path = tmp_path / "providers_source.csv"
+    cities_path = tmp_path / "cities.csv"
+    source.to_csv(source_path, index=False)
+    cities.to_csv(cities_path, index=False)
+    generator = ProviderGenerator(
+        source_path,
+        cities_path,
+        config=ProviderGeneratorConfig(
+            random_seed=202608,
+            minimum_archetype_pool_size=1,
+            max_providers=1,
+        ),
+    )
+    generator._jitter_bed_count = lambda values, band, donor_value: 100
+    generator._sample_city = lambda prefecture, donor_city, *, candidates=None: "札幌市"
+    generator._sample_specialty_summary = (
+        lambda summary, provider_type, bed_count: [
+            "respiratory_medicine",
+            "cardiology",
+            "internal_medicine",
+        ]
+    )
+    return generator
+
+
+def test_provider_type_is_finalized_before_source_signature_avoidance(tmp_path):
+    generator = _forced_high_bed_clinic_generator(tmp_path)
+    providers, specialties = generator.generate()
+    first = providers.iloc[0]
+    assert first["provider_type"] == "hospital"
+    assert int(first["bed_count"]) == 101
+    diagnostics = provider_linkage_diagnostics(
+        providers,
+        generator.full_hospital_master,
+        provider_specialties=specialties,
+    )
+    exact = diagnostics.loc[
+        diagnostics["metric"].eq("provider_source_exact_match_count")
+    ].iloc[0]
+    assert int(exact["value"]) == 0
+
+
+def test_release_safe_provider_generation_fails_closed_on_exact_source_match(tmp_path):
+    generator = _forced_high_bed_clinic_generator(tmp_path)
+    generator._avoid_exact_source_signature = (
+        lambda provider_type,
+        prefecture,
+        city,
+        bed_count,
+        specialties,
+        bed_band,
+        source_signatures,
+        city_candidates=None: (city, bed_count, specialties)
+    )
+    with pytest.raises(ValueError, match="exact public-source signature"):
+        generator.generate()
 
 
 def test_max_provider_sample_does_not_narrow_linkage_reference(tmp_path):
