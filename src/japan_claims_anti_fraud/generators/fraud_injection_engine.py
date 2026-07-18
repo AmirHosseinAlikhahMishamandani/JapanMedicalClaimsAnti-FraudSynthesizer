@@ -1263,6 +1263,7 @@ class FraudInjectionEngine:
                     )
                     continue
                 new_rows.append(new_row)
+                evidence_key = new_row["claim_drug_id"]
                 new_total = float(new_row["total_points"])
                 evidence = {"therapeutic_class": str(row.therapeutic_class), "second_drug_code": str(new_row["drug_code"])}
             elif subtype == "high_cost_substitution":
@@ -3868,7 +3869,7 @@ class FraudInjectionEngine:
             if key_col and key_col in table.columns:
                 exists = table[key_col].astype(str).eq(evidence_key).any()
                 if not exists and "claim_id" in table.columns:
-                    exists = table["claim_id"].astype(str).eq(evidence_key).any() or table["claim_id"].astype(str).eq(str(row.claim_id)).any()
+                    exists = table["claim_id"].astype(str).eq(evidence_key).any()
             else:
                 exists = table["claim_id"].astype(str).eq(str(row.claim_id)).any() if "claim_id" in table.columns else False
             if not exists:

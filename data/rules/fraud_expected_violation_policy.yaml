@@ -11,6 +11,12 @@ drug_overprescribing:
   subtype_allowed_violations:
     diagnosis_incompatible_prescribing:
       - diagnosis_drug_compatibility
+  scenario_subtype_allowed_violations:
+    legacy:
+      duplicate_therapeutic_class:
+        - diagnosis_drug_compatibility
+      high_cost_substitution:
+        - diagnosis_drug_compatibility
 dpc_severity_upcoding:
   allowed_violations:
     - dpc_mdc_icd_compatibility

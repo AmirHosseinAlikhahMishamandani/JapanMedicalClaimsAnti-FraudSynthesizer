@@ -555,6 +555,46 @@ def test_same_therapeutic_substitution_preserves_diagnosis_compatibility():
     assert selected["drug_class"] == "antihypertensive"
 
 
+def test_legacy_same_therapeutic_substitution_preserves_unfiltered_behavior():
+    engine = object.__new__(FraudInjectionEngine)
+    engine.config = FraudInjectionConfig(fraud_difficulty_scenario="legacy")
+    master = pd.DataFrame(
+        [
+            {
+                "drug_code": "INCOMPATIBLE_HIGH",
+                "drug_class": "antidiabetic",
+                "therapeutic_class": "cardiometabolic",
+                "route": "oral",
+                "points_per_unit": 20.0,
+            },
+            {
+                "drug_code": "COMPATIBLE_HIGH",
+                "drug_class": "antihypertensive",
+                "therapeutic_class": "cardiometabolic",
+                "route": "oral",
+                "points_per_unit": 15.0,
+            },
+        ]
+    )
+    row = SimpleNamespace(
+        drug_code="ORIGINAL",
+        therapeutic_class="cardiometabolic",
+        route="oral",
+        points_per_unit=10.0,
+    )
+
+    selected = engine._select_same_therapeutic_drug(
+        master,
+        row,
+        higher_cost=True,
+        icd10="I10",
+    )
+
+    assert selected is not None
+    assert selected["drug_code"] == "INCOMPATIBLE_HIGH"
+    assert selected["drug_class"] == "antidiabetic"
+
+
 def test_pristine_copy_source_filter_is_independent_of_multi_fraud_mode():
     engine = object.__new__(FraudInjectionEngine)
     engine.config = FraudInjectionConfig(allow_multi_fraud_claims=True)
@@ -800,3 +840,85 @@ def test_duplicate_therapeutic_class_enforces_full_claim_bound(tmp_path, monkeyp
     assert candidate_audit["skip_reason"].astype(str).eq(
         "duplicate_therapeutic_class_exceeds_amount_multiplier_bound"
     ).any()
+
+
+def test_duplicate_therapeutic_label_points_to_inserted_drug_row(tmp_path, monkeypatch):
+    _write_minimal_clean_run(tmp_path)
+    drugs = pd.DataFrame(
+        [
+            {
+                "claim_drug_id": f"CDR{index:012d}",
+                "claim_id": f"CL{index:010d}",
+                "patient_id": f"P{index}",
+                "provider_id": "H1",
+                "drug_code": f"DRUG{index}",
+                "drug_name_ja": "試験薬",
+                "drug_name_en": "Test drug",
+                "drug_class": "analgesic",
+                "therapeutic_class": "pain",
+                "route": "oral",
+                "days_supply": 30,
+                "quantity": 2,
+                "points_per_unit": 5.0,
+                "total_points": 10.0,
+                "prescription_date": f"2026-01-{index:02d}",
+            }
+            for index in range(1, 5)
+        ]
+    )
+    drugs.to_csv(tmp_path / "claim_drugs.csv", index=False)
+    source_keys = set(drugs["claim_drug_id"].astype(str))
+
+    monkeypatch.setattr(
+        FraudInjectionEngine,
+        "_sample",
+        lambda self, frame, n: frame.head(min(int(n), len(frame))).copy(),
+    )
+    monkeypatch.setattr(FraudInjectionEngine, "_drug_master", lambda self: pd.DataFrame())
+    FraudInjectionEngine(
+        tmp_path,
+        config=_only_mechanism(
+            drug_overprescribing_count=3,
+            fraud_difficulty_scenario="legacy",
+        ),
+    ).generate()
+
+    labels = pd.read_csv(tmp_path / "fraud_labels.csv")
+    duplicate = labels[
+        labels["fraud_subtype"].eq("duplicate_therapeutic_class")
+    ].iloc[0]
+    evidence_key = str(duplicate["evidence_key"])
+    injected_drugs = pd.read_csv(tmp_path / "fraud_injected" / "claim_drugs.csv")
+    audit = pd.read_csv(tmp_path / "fraud_mutation_audit.csv")
+    audit_row = audit[audit["mutation_id"].eq(duplicate["mutation_id"])].iloc[0]
+    evidence_row = injected_drugs[
+        injected_drugs["claim_drug_id"].astype(str).eq(evidence_key)
+    ].iloc[0]
+
+    assert evidence_key not in source_keys
+    assert injected_drugs["claim_drug_id"].astype(str).eq(evidence_key).sum() == 1
+    assert str(evidence_row["claim_id"]) == str(duplicate["claim_id"])
+    assert str(audit_row["table_name"]) == "claim_drugs"
+    assert str(audit_row["primary_key"]) == evidence_key
+
+
+def test_label_evidence_validation_rejects_wrong_child_primary_key():
+    engine = object.__new__(FraudInjectionEngine)
+    fraud_tables = {
+        "claim_drugs": pd.DataFrame(
+            {
+                "claim_drug_id": ["CDR000000000001"],
+                "claim_id": ["CL0000000001"],
+            }
+        )
+    }
+    labels = pd.DataFrame(
+        {
+            "evidence_table": ["claim_drugs"],
+            "evidence_key": ["CDR_DOES_NOT_EXIST"],
+            "claim_id": ["CL0000000001"],
+        }
+    )
+
+    with pytest.raises(ValueError, match="Fraud label evidence row is missing"):
+        engine._validate_label_evidence(fraud_tables, labels)

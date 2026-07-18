@@ -313,6 +313,19 @@ def load_fraud_expected_violation_policy(
                 policy[f"{fraud_type}:{fraud_subtype}"] = {
                     str(value) for value in allowed or []
                 }
+        scenario_values = (
+            config.get("scenario_subtype_allowed_violations", {})
+            if isinstance(config, dict)
+            else {}
+        )
+        if isinstance(scenario_values, dict):
+            for scenario, subtype_policy in scenario_values.items():
+                if not isinstance(subtype_policy, dict):
+                    continue
+                for fraud_subtype, allowed in subtype_policy.items():
+                    policy[f"{fraud_type}:{fraud_subtype}@{scenario}"] = {
+                        str(value) for value in allowed or []
+                    }
     return policy
 
 
@@ -340,14 +353,42 @@ def _fraud_claim_allowed_violations(
         return {}
     claim_policy: dict[str, set[str]] = {}
     columns = ["claim_id", "fraud_type"]
-    if "fraud_subtype" in fraud_labels.columns:
-        columns.append("fraud_subtype")
+    columns.extend(
+        column
+        for column in (
+            "fraud_subtype",
+            "fraud_difficulty_scenario",
+            "clinical_compatibility_enforced",
+        )
+        if column in fraud_labels.columns
+    )
     for row in fraud_labels[columns].itertuples(index=False):
         claim_id = str(row.claim_id)
         allowed = set(policy.get(str(row.fraud_type), set()))
-        fraud_subtype = str(getattr(row, "fraud_subtype", ""))
+        raw_subtype = getattr(row, "fraud_subtype", "")
+        fraud_subtype = "" if pd.isna(raw_subtype) else str(raw_subtype)
         if fraud_subtype:
             allowed.update(policy.get(f"{row.fraud_type}:{fraud_subtype}", set()))
+        raw_scenario = getattr(row, "fraud_difficulty_scenario", "")
+        scenario = "" if pd.isna(raw_scenario) else str(raw_scenario)
+        compatibility_enforced = getattr(
+            row,
+            "clinical_compatibility_enforced",
+            None,
+        )
+        explicitly_disabled = (
+            isinstance(compatibility_enforced, (int, float, np.integer, np.floating))
+            and not isinstance(compatibility_enforced, (bool, np.bool_))
+            and np.isfinite(float(compatibility_enforced))
+            and float(compatibility_enforced) == 0.0
+        )
+        if fraud_subtype and scenario and explicitly_disabled:
+            allowed.update(
+                policy.get(
+                    f"{row.fraud_type}:{fraud_subtype}@{scenario}",
+                    set(),
+                )
+            )
         claim_policy.setdefault(claim_id, set()).update(allowed)
     return claim_policy
 

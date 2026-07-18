@@ -3,6 +3,7 @@ import pytest
 
 from japan_claims_anti_fraud.validation.clinical_plausibility import (
     load_clinical_rule_files,
+    load_fraud_expected_violation_policy,
     validate_clinical_plausibility,
 )
 
@@ -113,6 +114,26 @@ def test_fraud_policy_does_not_hide_unjustified_clinical_failures():
     assert row["unjustified_rows_failed"] == 1
 
 
+def test_legacy_scenario_policy_is_scoped_to_subtype_and_scenario():
+    policy = load_fraud_expected_violation_policy()
+
+    assert policy[
+        "drug_overprescribing:duplicate_therapeutic_class@legacy"
+    ] == {"diagnosis_drug_compatibility"}
+    assert policy[
+        "drug_overprescribing:high_cost_substitution@legacy"
+    ] == {"diagnosis_drug_compatibility"}
+    assert "diagnosis_drug_compatibility" not in policy["drug_overprescribing"]
+    assert "diagnosis_drug_compatibility" not in policy.get(
+        "drug_overprescribing:duplicate_therapeutic_class",
+        set(),
+    )
+    assert "diagnosis_drug_compatibility" not in policy.get(
+        "drug_overprescribing:high_cost_substitution",
+        set(),
+    )
+
+
 @pytest.mark.parametrize(
     ("fraud_subtype", "expected_status", "expected_rows", "unjustified_rows"),
     [
@@ -160,6 +181,145 @@ def test_diagnosis_drug_expected_signal_is_subtype_specific(
     assert row["status"] == expected_status
     assert row["expected_fraud_signal_rows"] == expected_rows
     assert row["unjustified_rows_failed"] == unjustified_rows
+
+
+@pytest.mark.parametrize(
+    "fraud_subtype",
+    ["high_cost_substitution", "duplicate_therapeutic_class"],
+)
+def test_legacy_unenforced_diagnosis_drug_signal_is_expected(fraud_subtype):
+    patients, claims, diagnoses, procedures, drugs, dpc = _base_tables()
+    patients.loc[0, "sex"] = "F"
+    diagnoses.loc[0, "icd10_code"] = "E11"
+    drugs = pd.DataFrame(
+        {
+            "claim_id": ["CL1"],
+            "patient_id": ["P1"],
+            "provider_id": ["H1"],
+            "drug_class": ["urology"],
+        }
+    )
+    labels = pd.DataFrame(
+        {
+            "claim_id": ["CL1"],
+            "fraud_type": ["drug_overprescribing"],
+            "fraud_subtype": [fraud_subtype],
+            "fraud_difficulty_scenario": ["legacy"],
+            "clinical_compatibility_enforced": [0],
+        }
+    )
+
+    report = validate_clinical_plausibility(
+        patients,
+        claims,
+        diagnoses,
+        procedures,
+        drugs,
+        dpc,
+        fraud_labels=labels,
+    )
+
+    row = report[report["check"] == "diagnosis-drug compatibility"].iloc[0]
+    assert row["status"] == "EXPECTED_FRAUD_SIGNAL"
+    assert row["expected_fraud_signal_rows"] == 1
+    assert row["unjustified_rows_failed"] == 0
+
+
+@pytest.mark.parametrize(
+    ("scenario", "fraud_subtype", "compatibility_enforced"),
+    [
+        ("corrected_primary", "high_cost_substitution", 1),
+        ("legacy", "high_cost_substitution", 1),
+        ("legacy", "high_cost_substitution", "0"),
+        ("legacy", "high_cost_substitution", False),
+        ("legacy", "high_cost_substitution", float("nan")),
+        (" legacy", "high_cost_substitution", 0),
+        ("legacy", "high_cost_substitution ", 0),
+        (None, "high_cost_substitution", 0),
+        ("legacy", None, 0),
+    ],
+)
+def test_scenario_specific_diagnosis_drug_policy_fails_closed(
+    scenario,
+    fraud_subtype,
+    compatibility_enforced,
+):
+    patients, claims, diagnoses, procedures, drugs, dpc = _base_tables()
+    patients.loc[0, "sex"] = "F"
+    diagnoses.loc[0, "icd10_code"] = "E11"
+    drugs = pd.DataFrame(
+        {
+            "claim_id": ["CL1"],
+            "patient_id": ["P1"],
+            "provider_id": ["H1"],
+            "drug_class": ["urology"],
+        }
+    )
+    labels = pd.DataFrame(
+        {
+            "claim_id": ["CL1"],
+            "fraud_type": ["drug_overprescribing"],
+            "fraud_subtype": [fraud_subtype],
+            "fraud_difficulty_scenario": [scenario],
+            "clinical_compatibility_enforced": [compatibility_enforced],
+        }
+    )
+
+    report = validate_clinical_plausibility(
+        patients,
+        claims,
+        diagnoses,
+        procedures,
+        drugs,
+        dpc,
+        fraud_labels=labels,
+    )
+
+    row = report[report["check"] == "diagnosis-drug compatibility"].iloc[0]
+    assert row["status"] == "FAIL"
+    assert row["expected_fraud_signal_rows"] == 0
+    assert row["unjustified_rows_failed"] == 1
+
+
+@pytest.mark.parametrize(
+    "missing_column",
+    ["fraud_difficulty_scenario", "clinical_compatibility_enforced"],
+)
+def test_scenario_specific_diagnosis_drug_policy_requires_metadata(missing_column):
+    patients, claims, diagnoses, procedures, drugs, dpc = _base_tables()
+    patients.loc[0, "sex"] = "F"
+    diagnoses.loc[0, "icd10_code"] = "E11"
+    drugs = pd.DataFrame(
+        {
+            "claim_id": ["CL1"],
+            "patient_id": ["P1"],
+            "provider_id": ["H1"],
+            "drug_class": ["urology"],
+        }
+    )
+    label_data = {
+        "claim_id": ["CL1"],
+        "fraud_type": ["drug_overprescribing"],
+        "fraud_subtype": ["duplicate_therapeutic_class"],
+        "fraud_difficulty_scenario": ["legacy"],
+        "clinical_compatibility_enforced": [0],
+    }
+    del label_data[missing_column]
+
+    report = validate_clinical_plausibility(
+        patients,
+        claims,
+        diagnoses,
+        procedures,
+        drugs,
+        dpc,
+        fraud_labels=pd.DataFrame(label_data),
+    )
+
+    row = report[report["check"] == "diagnosis-drug compatibility"].iloc[0]
+    assert row["status"] == "FAIL"
+    assert row["expected_fraud_signal_rows"] == 0
+    assert row["unjustified_rows_failed"] == 1
 
 
 @pytest.mark.parametrize("role", ["PRIMARY", "SECONDARY"])
