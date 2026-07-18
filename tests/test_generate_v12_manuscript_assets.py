@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from hashlib import sha256
 from importlib.util import module_from_spec, spec_from_file_location
+import json
 from pathlib import Path
 import sys
 from typing import Any
@@ -103,6 +104,124 @@ def test_static_figure_bytes_are_deterministic_and_metadata_free() -> None:
     assert first[1].startswith(b"%PDF-")
     forbidden = {b"tEXt", b"zTXt", b"iTXt", b"tIME", b"eXIf"}
     assert forbidden.isdisjoint({kind for kind, _ in module._png_chunks(first[0])})
+
+
+def test_scenario_validation_accepts_only_bound_marginal_fingerprint(
+    tmp_path: Path,
+) -> None:
+    module = _module()
+    base_fingerprint = "a" * 64
+    source_binding = {
+        "scenario_id": module.PRIMARY_SCENARIO_ID,
+        "scenario_completion_sha256": "b" * 64,
+        "generate_checkpoint_sha256": "c" * 64,
+        "generate_tree_sha256": "d" * 64,
+        "clean_source_table_sha256": {"claims.csv": "e" * 64},
+    }
+    bound_fingerprint = sha256(
+        json.dumps(
+            {
+                "execution_fingerprint": base_fingerprint,
+                "source_binding": source_binding,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+
+    def write_scenario(scenario_id: str, fingerprint: str) -> Path:
+        scenario = tmp_path / scenario_id
+        for name in ["generate", "model", "checkpoints"]:
+            (scenario / name).mkdir(parents=True, exist_ok=True)
+        (scenario / "generate" / "manifest.json").write_text(
+            json.dumps({"run_id": f"run-{scenario_id}"}), encoding="utf-8"
+        )
+        (scenario / "model" / "experiment_manifest.json").write_text(
+            json.dumps({"experiment_id": f"experiment-{scenario_id}"}),
+            encoding="utf-8",
+        )
+        if scenario_id == module.MARGINAL_COMPARATOR_SCENARIO_ID:
+            (scenario / "generate" / "comparator_source_binding.json").write_text(
+                json.dumps(source_binding), encoding="utf-8"
+            )
+            (scenario / "generate" / "marginal_generator_manifest.json").write_text(
+                json.dumps({"primary_source_binding": source_binding}),
+                encoding="utf-8",
+            )
+        (scenario / "scenario_manifest.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": "revision-orchestration-v2",
+                    "scenario": {
+                        "scenario_id": scenario_id,
+                        "n_patients": 50_000,
+                        "n_episodes": 150_000,
+                    },
+                    "stage_order": list(module.STAGE_ORDER),
+                    "stage_input_fingerprints": {
+                        stage: fingerprint for stage in module.STAGE_ORDER
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        checkpoint_hashes = {}
+        for stage in module.STAGE_ORDER:
+            checkpoint = scenario / "checkpoints" / f"{stage}.json"
+            checkpoint.write_text(
+                json.dumps(
+                    {
+                        "status": "COMPLETE",
+                        "input_fingerprint": fingerprint,
+                        "output_hashes": {},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            checkpoint_hashes[stage] = sha256(checkpoint.read_bytes()).hexdigest()
+        (scenario / "scenario_completion.json").write_text(
+            json.dumps(
+                {
+                    "scenario_id": scenario_id,
+                    "status": "COMPLETE",
+                    "stages": list(module.STAGE_ORDER),
+                    "stage_count": len(module.STAGE_ORDER),
+                    "stage_checkpoint_sha256": checkpoint_hashes,
+                }
+            ),
+            encoding="utf-8",
+        )
+        return scenario
+
+    write_scenario("primary_seed_202604", base_fingerprint)
+    comparator = write_scenario(
+        module.MARGINAL_COMPARATOR_SCENARIO_ID,
+        bound_fingerprint,
+    )
+
+    assert module._validate_scenario(
+        tmp_path,
+        "primary_seed_202604",
+        base_fingerprint,
+    )["generation_run_id"] == "run-primary_seed_202604"
+    assert module._validate_scenario(
+        tmp_path,
+        module.MARGINAL_COMPARATOR_SCENARIO_ID,
+        base_fingerprint,
+    )["generation_run_id"] == "run-marginal_comparator_seed_202604"
+
+    manifest_path = comparator / "scenario_manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["stage_input_fingerprints"] = {
+        stage: base_fingerprint for stage in module.STAGE_ORDER
+    }
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="stage fingerprints mismatch"):
+        module._validate_scenario(
+            tmp_path,
+            module.MARGINAL_COMPARATOR_SCENARIO_ID,
+            base_fingerprint,
+        )
 
 
 def test_marked_source_provenance_binds_all_three_sources(

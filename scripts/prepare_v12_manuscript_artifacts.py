@@ -973,7 +973,8 @@ def _release_runbook_bytes(
         "",
         "## Manuscript artifacts and release",
         "",
-        "Generate the run-bound figure/table inputs once before compiling the manuscript:",
+        "Bootstrap the run-bound figure/table inputs, then complete two evidence/asset passes so "
+        "the final compile-input closure and caption-generation arguments are both current:",
         "",
         "```bash",
         (
@@ -989,7 +990,8 @@ def _release_runbook_bytes(
             "jdsa_manuscript_v12_revision/manuscript_marked.tex"
         ),
         (
-            'python scripts/collect_revision_test_evidence.py --cwd "${PROJECT_ROOT}" '
+            'env PYTHONPATH="${PROJECT_ROOT}/src" python '
+            'scripts/collect_revision_test_evidence.py --cwd "${PROJECT_ROOT}" '
             '--output-dir "${PROJECT_ROOT}/revision_work/revision_test_evidence" '
             '--execution-identity "${OUTPUT_ROOT}/execution_identity.json"'
         ),
@@ -1019,6 +1021,47 @@ def _release_runbook_bytes(
         "rendered PNG, then create `revision_work/pdf_qa/inspection_attestation.json` with schema "
         "`pdf-visual-inspection-attestation-v1` and the exact source/page/render-hash records from "
         "`pdf_qa.json`. No script may self-attest visual inspection. Then run:",
+        "",
+        "```bash",
+        (
+            'python scripts/render_v12_pdfs_for_qa.py --project-root "${PROJECT_ROOT}" '
+            '--output-dir "${PROJECT_ROOT}/revision_work/pdf_qa" '
+            '--execution-identity "${OUTPUT_ROOT}/execution_identity.json" '
+            "--inspection-attestation "
+            '"${PROJECT_ROOT}/revision_work/pdf_qa/inspection_attestation.json"'
+        ),
+        release_asset_command,
+        (
+            'env PYTHONPATH="${PROJECT_ROOT}/src" python '
+            'scripts/collect_revision_test_evidence.py --cwd "${PROJECT_ROOT}" '
+            '--output-dir "${PROJECT_ROOT}/revision_work/revision_test_evidence" '
+            '--execution-identity "${OUTPUT_ROOT}/execution_identity.json"'
+        ),
+        (
+            'cp "${PROJECT_ROOT}/revision_work/revision_test_evidence/latex_compile/'
+            'clean_manuscript/manuscript.pdf" '
+            '"${PROJECT_ROOT}/jdsa_manuscript_v12_revision/manuscript.pdf"'
+        ),
+        (
+            'cp "${PROJECT_ROOT}/revision_work/revision_test_evidence/latex_compile/'
+            'marked_manuscript/manuscript_marked.pdf" '
+            '"${PROJECT_ROOT}/jdsa_manuscript_v12_revision/manuscript_marked.pdf"'
+        ),
+        (
+            'cp "${PROJECT_ROOT}/revision_work/revision_test_evidence/latex_compile/'
+            'reviewer_response/response_to_reviewers.pdf" '
+            '"${PROJECT_ROOT}/revision_response/response_to_reviewers.pdf"'
+        ),
+        (
+            'python scripts/render_v12_pdfs_for_qa.py --project-root "${PROJECT_ROOT}" '
+            '--output-dir "${PROJECT_ROOT}/revision_work/pdf_qa" '
+            '--execution-identity "${OUTPUT_ROOT}/execution_identity.json"'
+        ),
+        "```",
+        "",
+        "The second PDF-QA render intentionally reports `FAIL`. Inspect every final rendered page again, "
+        "replace the attestation with the exact new ordered page/hash records, and require the attested "
+        "QA pass before regenerating the final assets:",
         "",
         "```bash",
         (

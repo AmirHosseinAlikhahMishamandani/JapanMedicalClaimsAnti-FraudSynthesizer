@@ -1628,7 +1628,7 @@ def test_manuscript_release_contract_requires_all_scenarios_and_registry_binding
             encoding="utf-8",
         )
 
-    def refresh_scenario_evidence(scenario_id):
+    def refresh_scenario_evidence(scenario_id, scenario_fingerprint=fingerprint):
         scenario = output_root / scenario_id
         checkpoint_hashes = {}
         for stage in REVISION_STAGE_ORDER:
@@ -1637,7 +1637,7 @@ def test_manuscript_release_contract_requires_all_scenarios_and_registry_binding
                 json.dumps(
                     {
                         "status": "COMPLETE",
-                        "input_fingerprint": fingerprint,
+                        "input_fingerprint": scenario_fingerprint,
                         "output_hashes": _tree_hashes(scenario / stage),
                     }
                 ),
@@ -1697,7 +1697,32 @@ def test_manuscript_release_contract_requires_all_scenarios_and_registry_binding
         ),
         encoding="utf-8",
     )
-    refresh_scenario_evidence("marginal_comparator_seed_202604")
+    comparator_fingerprint = hashlib.sha256(
+        json.dumps(
+            {
+                "execution_fingerprint": fingerprint,
+                "source_binding": comparator_binding,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+    comparator_scenario = output_root / "marginal_comparator_seed_202604"
+    comparator_manifest_path = comparator_scenario / "scenario_manifest.json"
+    comparator_scenario_manifest = json.loads(
+        comparator_manifest_path.read_text(encoding="utf-8")
+    )
+    comparator_scenario_manifest["stage_input_fingerprints"] = {
+        stage: comparator_fingerprint for stage in REVISION_STAGE_ORDER
+    }
+    comparator_manifest_path.write_text(
+        json.dumps(comparator_scenario_manifest),
+        encoding="utf-8",
+    )
+    refresh_scenario_evidence(
+        "marginal_comparator_seed_202604",
+        comparator_fingerprint,
+    )
     aggregate_manifest_path = aggregate / "multi_seed_manifest.json"
     aggregate_manifest = json.loads(aggregate_manifest_path.read_text(encoding="utf-8"))
     aggregate_manifest["source_scenario_completion_sha256"] = {
@@ -2007,6 +2032,21 @@ def test_manuscript_release_contract_requires_all_scenarios_and_registry_binding
         mutate(payload)
         forged[path] = json.dumps(payload).encode("utf-8")
         return forged
+
+    with pytest.raises(ValueError, match="Public scenario identity is invalid"):
+        _validate_public_manuscript_payloads(
+            tamper_public_json(
+                "scenarios/marginal_comparator_seed_202604/scenario_manifest.json",
+                lambda payload: payload.update(
+                    {
+                        "stage_input_fingerprints": {
+                            stage: execution_identity["fingerprint_sha256"]
+                            for stage in REVISION_STAGE_ORDER
+                        }
+                    }
+                ),
+            )
+        )
 
     with pytest.raises(ValueError, match="metadata are not identical"):
         _validate_public_manuscript_payloads(

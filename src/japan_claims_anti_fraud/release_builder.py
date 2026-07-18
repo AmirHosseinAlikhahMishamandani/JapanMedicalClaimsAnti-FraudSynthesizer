@@ -2508,6 +2508,21 @@ def _validate_public_manuscript_payloads(
         )
 
 
+def _bound_execution_fingerprint(
+    execution_fingerprint: str,
+    source_binding: dict[str, object],
+) -> str:
+    canonical = json.dumps(
+        {
+            "execution_fingerprint": execution_fingerprint,
+            "source_binding": source_binding,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def _validate_public_registry_inventory_and_provenance(
     *,
     payloads: dict[str, bytes],
@@ -2689,6 +2704,9 @@ def _validate_public_registry_inventory_and_provenance(
                 f"Public release input differs from execution identity: {identity_relative}"
             )
     comparator_id = "marginal_comparator_seed_202604"
+    comparator_binding_path = (
+        f"scenarios/{comparator_id}/generate/comparator_source_binding.json"
+    )
     expected_comparator_bindings = {
         f"scenarios/{comparator_id}/{relative}"
         for relative in COMPARATOR_SOURCE_BINDING_FILES
@@ -2700,14 +2718,24 @@ def _validate_public_registry_inventory_and_provenance(
         expected_sources[archive_path] = (
             output_prefix / comparator_id / relative
         ).as_posix()
+    comparator_binding = parse_json(comparator_binding_path)
+    comparator_fingerprint = _bound_execution_fingerprint(
+        str(identity.get("fingerprint_sha256", "")),
+        comparator_binding,
+    )
 
     required_stages = list(REVISION_STAGE_ORDER)
     for scenario_id in REQUIRED_V12_SCENARIO_IDS:
         scenario_prefix = f"scenarios/{scenario_id}"
         scenario_manifest = parse_json(f"{scenario_prefix}/scenario_manifest.json")
         scenario = scenario_manifest.get("scenario")
+        scenario_fingerprint = (
+            comparator_fingerprint
+            if scenario_id == comparator_id
+            else identity.get("fingerprint_sha256")
+        )
         expected_fingerprints = {
-            stage: identity.get("fingerprint_sha256") for stage in required_stages
+            stage: scenario_fingerprint for stage in required_stages
         }
         if (
             scenario_manifest.get("schema_version") != "revision-orchestration-v2"
@@ -2744,8 +2772,7 @@ def _validate_public_registry_inventory_and_provenance(
             output_hashes = checkpoint.get("output_hashes")
             if (
                 checkpoint.get("status") != "COMPLETE"
-                or checkpoint.get("input_fingerprint")
-                != identity.get("fingerprint_sha256")
+                or checkpoint.get("input_fingerprint") != scenario_fingerprint
                 or checkpoint_hashes.get(stage) != checkpoint_private_hash
                 or not isinstance(output_hashes, dict)
             ):
@@ -2817,15 +2844,10 @@ def _validate_public_registry_inventory_and_provenance(
                 )
 
     primary_prefix = "scenarios/primary_seed_202604"
-    binding_path = (
-        "scenarios/marginal_comparator_seed_202604/generate/"
-        "comparator_source_binding.json"
-    )
     marginal_manifest_path = (
         "scenarios/marginal_comparator_seed_202604/generate/"
         "marginal_generator_manifest.json"
     )
-    comparator_binding = parse_json(binding_path)
     marginal_manifest = parse_json(marginal_manifest_path)
     primary_generate_checkpoint_path = f"{primary_prefix}/checkpoints/generate.json"
     primary_generate_checkpoint = parse_json(primary_generate_checkpoint_path)

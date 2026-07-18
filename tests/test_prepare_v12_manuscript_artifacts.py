@@ -263,7 +263,27 @@ def _write_manuscript_asset_fixture(
             "primary_source_binding": comparator_binding,
         },
     )
-    _refresh_stage_and_completion(comparator, "generate")
+    comparator_fingerprint = hashlib.sha256(
+        json.dumps(
+            {
+                "execution_fingerprint": identity["fingerprint_sha256"],
+                "source_binding": comparator_binding,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+    comparator_manifest_path = comparator / "scenario_manifest.json"
+    comparator_scenario_manifest = json.loads(
+        comparator_manifest_path.read_text(encoding="utf-8")
+    )
+    comparator_scenario_manifest["stage_input_fingerprints"] = {
+        stage: comparator_fingerprint
+        for stage in ["generate", "features", "model", "report", "readiness"]
+    }
+    _write_json(comparator_manifest_path, comparator_scenario_manifest)
+    for stage in ["generate", "features", "model", "report", "readiness"]:
+        _refresh_stage_and_completion(comparator, stage)
 
     aggregate_manifest_path = output / "aggregate_primary" / "multi_seed_manifest.json"
     aggregate_manifest = json.loads(aggregate_manifest_path.read_text(encoding="utf-8"))
@@ -1476,6 +1496,10 @@ def test_release_runbook_verifies_exact_identity_dependencies_and_asset_bytes():
     assert "python -m pip install --no-build-isolation -e" in text
     assert "Declared dependency is not exactly pinned" in text
     assert "python -m ruff --version" in text
+    assert text.count("scripts/collect_revision_test_evidence.py") == 2
+    assert text.count('env PYTHONPATH="${PROJECT_ROOT}/src"') == 2
+    assert text.count("--allow-incomplete-supporting-evidence") == 1
+    assert "The second PDF-QA render intentionally reports `FAIL`" in text
     assert text.index("--verify-existing") < text.index(
         "python scripts/prepare_v12_manuscript_artifacts.py"
     )

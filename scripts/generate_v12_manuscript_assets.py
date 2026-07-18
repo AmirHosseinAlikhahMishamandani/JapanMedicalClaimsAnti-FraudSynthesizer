@@ -67,6 +67,7 @@ REQUIRED_SCENARIO_IDS = (
 )
 PRIMARY_SCENARIO_IDS = REQUIRED_SCENARIO_IDS[:5]
 PRIMARY_SCENARIO_ID = REQUIRED_SCENARIO_IDS[0]
+MARGINAL_COMPARATOR_SCENARIO_ID = "marginal_comparator_seed_202604"
 STAGE_ORDER = ("generate", "features", "model", "report", "readiness")
 SCRIPT_PROJECT_RELATIVE = "scripts/generate_v12_manuscript_assets.py"
 SCRIPT_ARCHIVE_PATH = "scripts/generate_v12_manuscript_assets.py"
@@ -1015,12 +1016,64 @@ def _publish_bundle(
         shutil.rmtree(staging_root, ignore_errors=True)
 
 
+def _bound_execution_fingerprint(
+    execution_fingerprint: str,
+    source_binding: Mapping[str, object],
+) -> str:
+    canonical = json.dumps(
+        {
+            "execution_fingerprint": execution_fingerprint,
+            "source_binding": source_binding,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _scenario_execution_fingerprint(
+    scenario_root: Path,
+    scenario_id: str,
+    execution_fingerprint: str,
+) -> str:
+    if scenario_id != MARGINAL_COMPARATOR_SCENARIO_ID:
+        return execution_fingerprint
+
+    source_binding = _read_json(
+        scenario_root / "generate" / "comparator_source_binding.json"
+    )
+    expected_binding_keys = {
+        "scenario_id",
+        "scenario_completion_sha256",
+        "generate_checkpoint_sha256",
+        "generate_tree_sha256",
+        "clean_source_table_sha256",
+    }
+    comparator_manifest = _read_json(
+        scenario_root / "generate" / "marginal_generator_manifest.json"
+    )
+    if (
+        set(source_binding) != expected_binding_keys
+        or source_binding.get("scenario_id") != PRIMARY_SCENARIO_ID
+        or comparator_manifest.get("primary_source_binding") != source_binding
+    ):
+        raise ValueError(
+            "Marginal comparator execution fingerprint lacks its exact primary-source binding"
+        )
+    return _bound_execution_fingerprint(execution_fingerprint, source_binding)
+
+
 def _validate_scenario(
     output_root: Path,
     scenario_id: str,
     execution_fingerprint: str,
 ) -> dict[str, str]:
     scenario_root = output_root / scenario_id
+    scenario_fingerprint = _scenario_execution_fingerprint(
+        scenario_root,
+        scenario_id,
+        execution_fingerprint,
+    )
     manifest = _read_json(scenario_root / "scenario_manifest.json")
     if manifest.get("schema_version") != "revision-orchestration-v2":
         raise ValueError(f"Unsupported scenario manifest schema: {scenario_id}")
@@ -1035,7 +1088,7 @@ def _validate_scenario(
         raise ValueError(f"Scenario stage order mismatch: {scenario_id}")
     stage_fingerprints = manifest.get("stage_input_fingerprints")
     if not isinstance(stage_fingerprints, dict) or stage_fingerprints != {
-        stage: execution_fingerprint for stage in STAGE_ORDER
+        stage: scenario_fingerprint for stage in STAGE_ORDER
     }:
         raise ValueError(f"Scenario stage fingerprints mismatch: {scenario_id}")
 
@@ -1058,7 +1111,7 @@ def _validate_scenario(
         checkpoint = _read_json(checkpoint_path)
         if (
             checkpoint.get("status") != "COMPLETE"
-            or checkpoint.get("input_fingerprint") != execution_fingerprint
+            or checkpoint.get("input_fingerprint") != scenario_fingerprint
             or not isinstance(checkpoint.get("output_hashes"), dict)
         ):
             raise ValueError(
