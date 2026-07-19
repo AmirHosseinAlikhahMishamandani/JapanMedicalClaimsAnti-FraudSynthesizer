@@ -16,6 +16,9 @@ from pypdf import PdfWriter
 from japan_claims_anti_fraud.release_builder import (
     CANONICAL_MANUSCRIPT_ASSET_BINDINGS,
     CANONICAL_MANUSCRIPT_SOURCE_CSV_PROFILES,
+    OBSERVATION_WINDOW_AUDIT_KEYS,
+    OBSERVATION_WINDOW_BOUNDARY_SEMANTICS,
+    OBSERVATION_WINDOW_READINESS_CHECKS,
     REQUIRED_MANUSCRIPT_ARTIFACT_KINDS,
     REQUIRED_EXPERIMENT_DEPENDENCIES,
     REQUIRED_SCENARIO_ARTIFACT_PATHS,
@@ -1119,20 +1122,21 @@ def _write_placeholder(path: Path) -> None:
 
 def _refresh_stage_and_completion(scenario: Path, stage: str) -> None:
     checkpoint = scenario / "checkpoints" / f"{stage}.json"
+    existing_checkpoint = json.loads(checkpoint.read_text(encoding="utf-8"))
     scenario_manifest = json.loads(
         (scenario / "scenario_manifest.json").read_text(encoding="utf-8")
     )
     input_fingerprint = scenario_manifest.get("stage_input_fingerprints", {}).get(
         stage, "pending"
     )
-    _write_json(
-        checkpoint,
-        {
-            "status": "COMPLETE",
-            "input_fingerprint": input_fingerprint,
-            "output_hashes": _tree_hashes(scenario / stage),
-        },
-    )
+    refreshed_checkpoint = {
+        "status": "COMPLETE",
+        "input_fingerprint": input_fingerprint,
+        "output_hashes": _tree_hashes(scenario / stage),
+    }
+    if "result" in existing_checkpoint:
+        refreshed_checkpoint["result"] = existing_checkpoint["result"]
+    _write_json(checkpoint, refreshed_checkpoint)
     completion_path = scenario / "scenario_completion.json"
     completion = json.loads(completion_path.read_text(encoding="utf-8"))
     completion["stage_checkpoint_sha256"][stage] = _sha(checkpoint)
@@ -1196,7 +1200,77 @@ def _write_scenario(output_root: Path, scenario_id: str, ordinal: int) -> None:
         "final_provider_count": 10,
         "provider_level_prevalence": _rate(providers, 10),
         "mutation_audit_row_count": requested,
+        "observation_window_audit": {
+            "configured_start_date": "2024-04-01",
+            "configured_end_date": "2025-03-31",
+            "clean_observed_start_date": "2024-04-01",
+            "clean_observed_end_date": "2025-03-31",
+            "final_claim_date_min": "2024-04-01",
+            "final_claim_date_max": "2025-03-31",
+            "out_of_window_counts": {
+                key: 0 for key in sorted(OBSERVATION_WINDOW_AUDIT_KEYS)
+            },
+            "status": "PASS",
+            "boundary_semantics": OBSERVATION_WINDOW_BOUNDARY_SEMANTICS,
+        },
     }
+    (scenario / "generate" / "generation_config.yaml").write_text(
+        "start_date: '2024-04-01'\nend_date: '2025-03-31'\n",
+        encoding="utf-8",
+    )
+    pd.DataFrame(
+        [{"claim_date": "2024-04-01"}, {"claim_date": "2025-03-31"}]
+    ).to_csv(scenario / "generate" / "claims.csv", index=False)
+    pd.DataFrame(
+        [{"claim_date": "2024-04-01"}, {"claim_date": "2025-03-31"}]
+    ).to_csv(
+        scenario / "features" / "feature_mart_claim_level.csv",
+        index=False,
+    )
+    injected = scenario / "generate" / "fraud_injected"
+    pd.DataFrame(
+        [{"claim_date": "2024-04-01"}, {"claim_date": "2025-03-31"}]
+    ).to_csv(injected / "claims.csv", index=False)
+    pd.DataFrame(
+        [
+            {
+                "episode_start_date": "2024-04-01",
+                "episode_end_date": "2024-04-01",
+                "start_date": "2024-04-01",
+                "end_date": "2024-04-01",
+            },
+            {
+                "episode_start_date": "2025-03-31",
+                "episode_end_date": "2025-03-31",
+                "start_date": "2025-03-31",
+                "end_date": "2025-03-31",
+            },
+        ]
+    ).to_csv(injected / "episodes.csv", index=False)
+    pd.DataFrame(
+        [{"onset_date": "2024-04-01"}, {"onset_date": "2025-03-31"}]
+    ).to_csv(injected / "claim_diagnoses.csv", index=False)
+    pd.DataFrame(
+        [{"service_date": "2024-04-01"}, {"service_date": "2025-03-31"}]
+    ).to_csv(injected / "claim_procedures.csv", index=False)
+    pd.DataFrame(
+        [
+            {"prescription_date": "2024-04-01"},
+            {"prescription_date": "2025-03-31"},
+        ]
+    ).to_csv(injected / "claim_drugs.csv", index=False)
+    pd.DataFrame(
+        [
+            {
+                "admission_date": "2024-04-01",
+                "discharge_date": "2024-04-01",
+            },
+            {
+                "admission_date": "2025-03-31",
+                "discharge_date": "2025-03-31",
+            },
+        ]
+    ).to_csv(injected / "claim_dpc.csv", index=False)
     _write_json(
         scenario
         / "generate"
@@ -1267,6 +1341,18 @@ def _write_scenario(output_root: Path, scenario_id: str, ordinal: int) -> None:
             "durable_final_test_ledger_sha256": _sha(ledger),
         },
     )
+    _write_json(
+        scenario / "model" / "split_manifest.json",
+        {
+            "boundaries": {
+                "train_end": "2024-09-30",
+                "calibration_start": "2024-10-01",
+                "calibration_end": "2024-12-31",
+                "final_test_start": "2025-01-01",
+                "final_test_end": "2025-03-31",
+            }
+        },
+    )
     (scenario / "report" / "figure.png").write_bytes(b"png")
 
     if scenario_id == "primary_seed_202604":
@@ -1281,7 +1367,9 @@ def _write_scenario(output_root: Path, scenario_id: str, ordinal: int) -> None:
             "claim_drugs.csv",
             "claim_dpc.csv",
         ]:
-            (scenario / "generate" / name).write_text("id\n1\n", encoding="utf-8")
+            clean_table = scenario / "generate" / name
+            if not clean_table.exists():
+                clean_table.write_text("id\n1\n", encoding="utf-8")
     if scenario_id == "marginal_comparator_seed_202604":
         primary = output_root / "primary_seed_202604"
         primary_generation = primary / "generate"
@@ -1326,13 +1414,48 @@ def _write_scenario(output_root: Path, scenario_id: str, ordinal: int) -> None:
     checkpoint_hashes = {}
     for stage in ["generate", "features", "model", "report", "readiness"]:
         checkpoint = scenario / "checkpoints" / f"{stage}.json"
+        checkpoint_payload = {
+            "status": "COMPLETE",
+            "input_fingerprint": "pending",
+            "output_hashes": _tree_hashes(scenario / stage),
+        }
+        if stage == "model":
+            checkpoint_payload["result"] = {
+                "observation_window_contract": {
+                    "configured_start_date": "2024-04-01",
+                    "configured_end_date": "2025-03-31",
+                    "feature_mart_start_date": "2024-04-01",
+                    "feature_mart_end_date": "2025-03-31",
+                    "final_test_end_date": "2025-03-31",
+                    "status": "PASS",
+                }
+            }
+        elif stage == "readiness":
+            checks = [
+                {
+                    "check": check,
+                    "status": "PASS",
+                    "severity": "critical",
+                    "rows_failed": 0,
+                }
+                for check in sorted(OBSERVATION_WINDOW_READINESS_CHECKS)
+            ]
+            checks.append(
+                {
+                    "check": "ml_final_test_within_observation_window:claim_date",
+                    "status": "PASS",
+                    "severity": "critical",
+                    "rows_failed": 0,
+                }
+            )
+            checkpoint_payload["result"] = {
+                "readiness_status": "PASS",
+                "mode": "manuscript",
+                "checks": checks,
+            }
         _write_json(
             checkpoint,
-            {
-                "status": "COMPLETE",
-                "input_fingerprint": "pending",
-                "output_hashes": _tree_hashes(scenario / stage),
-            },
+            checkpoint_payload,
         )
         checkpoint_hashes[stage] = _sha(checkpoint)
     _write_json(
@@ -1420,7 +1543,10 @@ def _project_fixture(tmp_path: Path) -> tuple[Path, Path, dict[str, Path]]:
     configs = project / "configs"
     configs.mkdir()
     for name in REQUIRED_V12_CONFIG_NAMES:
-        (configs / name).write_text("version: v12\n", encoding="utf-8")
+        content = "version: v12\n"
+        if name == "manuscript_generation_v12.yaml":
+            content += "start_date: '2024-04-01'\nend_date: '2025-03-31'\n"
+        (configs / name).write_text(content, encoding="utf-8")
     for name in ["pyproject.toml", "requirements.txt", "requirements-dev.txt"]:
         (project / name).write_text(
             "verified dependency specification\n", encoding="utf-8"
