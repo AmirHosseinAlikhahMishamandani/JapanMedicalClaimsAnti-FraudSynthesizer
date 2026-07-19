@@ -329,7 +329,34 @@ def _write_manuscript_asset_fixture(
             writer = csv.writer(handle, lineterminator="\n")
             writer.writerow(columns)
             for row_number in range(maximum_rows):
-                writer.writerow([f"aggregate_{row_number}" for _ in columns])
+                if identifier == "Table3_quantitative_validation":
+                    values = {
+                        "evidence_class": "internal_structural_integrity",
+                        "metric_or_check": f"validation_check_{row_number}",
+                        "dataset_scope": (
+                            "clean"
+                            if row_number < maximum_rows // 2
+                            else "fraud_injected"
+                        ),
+                        "numerator": 1,
+                        "denominator": 1,
+                        "value": 1,
+                        "reference_source": "configured software rules",
+                        "configured_threshold": 1,
+                        "status": "PASS",
+                        "warning_count": 0,
+                        "failure_count": 0,
+                        "expected_fraud_signal_count": "",
+                        "unjustified_failure_count": "",
+                        "rows_failed": 0,
+                        "interpretation": "Verified validation fixture.",
+                        "directly_targeted": False,
+                    }
+                    writer.writerow([values[column] for column in columns])
+                else:
+                    writer.writerow(
+                        [f"aggregate_{row_number}" for _ in columns]
+                    )
 
     figure_assets = []
     for identifier in figure_ids:
