@@ -30,6 +30,8 @@ from japan_claims_anti_fraud.validation.clinical_plausibility import (
 class FraudInjectionConfig:
     schema_version: str = "2.0"
     random_seed: int = 3030
+    observation_start_date: str | None = None
+    observation_end_date: str | None = None
     target_requested_mutation_event_rate: float | None = None
     requested_mutation_event_denominator: int | None = None
     allocation_basis: str = "explicit_mechanism_counts"
@@ -61,6 +63,28 @@ class FraudInjectionConfig:
     minimum_fraud_labels_per_type: int = 0
 
     def __post_init__(self) -> None:
+        normalized_observation_dates: dict[str, pd.Timestamp] = {}
+        for name in ("observation_start_date", "observation_end_date"):
+            value = getattr(self, name)
+            if value is None:
+                continue
+            try:
+                normalized = pd.Timestamp(value).normalize()
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{name} must be a valid date when supplied.") from exc
+            if pd.isna(normalized):
+                raise ValueError(f"{name} must be a valid date when supplied.")
+            normalized_observation_dates[name] = normalized
+            object.__setattr__(self, name, normalized.strftime("%Y-%m-%d"))
+        if (
+            "observation_start_date" in normalized_observation_dates
+            and "observation_end_date" in normalized_observation_dates
+            and normalized_observation_dates["observation_start_date"]
+            > normalized_observation_dates["observation_end_date"]
+        ):
+            raise ValueError(
+                "observation_start_date must be on or before observation_end_date."
+            )
         normalized_weights = {
             str(fraud_type): float(weight)
             for fraud_type, weight in dict(self.fraud_type_weights or {}).items()
@@ -261,8 +285,16 @@ class FraudInjectionEngine:
         self._initialize_patient_birth_year_index(tables)
         self._validate_claim_age_consistency(tables)
         self._validate_all_diagnosis_age_compatibility(tables)
+        self._initialize_observation_window(tables)
+        self._validate_observation_window(tables, scope="clean")
+        self._validate_episode_date_consistency(tables, scope="clean")
+        self._validate_procedure_service_dates_within_episode(tables, scope="clean")
+        self._validate_drug_prescription_dates_match_claims(tables, scope="clean")
         self._clean_claim_ids = set(tables["claims"]["claim_id"].astype(str))
         self._clean_claim_totals = self._relational_claim_totals(tables)
+        self._clean_phantom_procedure_template = (
+            self._select_phantom_procedure_template(tables["claim_procedures"])
+        )
         self._write_tables(tables, self.clean_dir)
         fraud_tables = {name: df.copy() for name, df in tables.items()}
         injection_plan = self._build_injection_plan(fraud_tables)
@@ -276,6 +308,7 @@ class FraudInjectionEngine:
         self._claim_mutation_counts: dict[str, int] = {}
         self._initialize_id_allocators(fraud_tables)
         self._initialize_child_claim_index(fraud_tables)
+        self._initialize_temporal_row_indexes(fraud_tables)
         self._initialize_episode_position_index(fraud_tables)
         self._inject_dpc_severity_upcoding(fraud_tables, labels)
         self._inject_duplicate_billing(fraud_tables, labels)
@@ -722,6 +755,14 @@ class FraudInjectionEngine:
         claims = tables.get("claims", pd.DataFrame())
         self._allocated_claim_ids = set(claims.get("claim_id", pd.Series(dtype=str)).dropna().astype(str))
         self._claim_id_counter = self._max_prefixed_id(self._allocated_claim_ids, "CL")
+        episodes = tables.get("episodes", pd.DataFrame())
+        self._allocated_episode_ids = set(
+            episodes.get("episode_id", pd.Series(dtype=str)).dropna().astype(str)
+        )
+        self._episode_id_counter = self._max_prefixed_id(
+            self._allocated_episode_ids,
+            "E",
+        )
         self._allocated_child_ids: dict[str, set[str]] = {}
         self._child_id_counters: dict[str, int] = {}
         for table_name, id_col, prefix in [
@@ -747,6 +788,86 @@ class FraudInjectionEngine:
                 for claim_id, group in table.groupby(table["claim_id"].astype(str), sort=False)
             }
 
+    def _initialize_temporal_row_indexes(
+        self,
+        tables: dict[str, pd.DataFrame],
+    ) -> None:
+        """Index parent rows once for constant-time temporal mutations."""
+
+        self._claim_row_index = self._unique_row_index(
+            tables.get("claims", pd.DataFrame()),
+            "claim_id",
+        )
+        self._episode_row_index = self._unique_row_index(
+            tables.get("episodes", pd.DataFrame()),
+            "episode_id",
+        )
+
+    @staticmethod
+    def _unique_row_index(table: pd.DataFrame, id_column: str) -> dict[str, object]:
+        if table.empty or id_column not in table.columns:
+            return {}
+        identifiers = table[id_column].astype(str)
+        if identifiers.duplicated().any() or table.index.duplicated().any():
+            raise ValueError(
+                f"Temporal row indexing requires unique {id_column} values and row indexes."
+            )
+        return dict(zip(identifiers, table.index, strict=True))
+
+    def _row_by_id(
+        self,
+        tables: dict[str, pd.DataFrame],
+        table_name: str,
+        id_column: str,
+        identifier: object,
+        index_attribute: str,
+    ) -> pd.Series | None:
+        table = tables.get(table_name, pd.DataFrame())
+        if table.empty or id_column not in table.columns:
+            return None
+        identifier_text = str(identifier)
+        row_index = getattr(self, index_attribute, None)
+        if row_index is None:
+            matches = table.index[table[id_column].astype(str).eq(identifier_text)]
+            if len(matches) != 1:
+                return None
+            index = matches[0]
+        else:
+            index = row_index.get(identifier_text)
+            if index is None:
+                return None
+        try:
+            row = table.loc[index]
+        except KeyError:
+            return None
+        return row if isinstance(row, pd.Series) else None
+
+    def _claim_row_by_id(
+        self,
+        tables: dict[str, pd.DataFrame],
+        claim_id: object,
+    ) -> pd.Series | None:
+        return self._row_by_id(
+            tables,
+            "claims",
+            "claim_id",
+            claim_id,
+            "_claim_row_index",
+        )
+
+    def _episode_row_by_id(
+        self,
+        tables: dict[str, pd.DataFrame],
+        episode_id: object,
+    ) -> pd.Series | None:
+        return self._row_by_id(
+            tables,
+            "episodes",
+            "episode_id",
+            episode_id,
+            "_episode_row_index",
+        )
+
     @staticmethod
     def _max_prefixed_id(values: Iterable[object], prefix: str) -> int:
         max_seen = 0
@@ -759,14 +880,22 @@ class FraudInjectionEngine:
     def _inject_duplicate_billing(self, tables: dict[str, pd.DataFrame], labels: list[dict[str, object]]) -> None:
         procedures = tables["claim_procedures"]
         candidates = self._filter_mutable_claims(procedures)
-        sample = self._sample_unique_claims(candidates, self._planned_count("duplicate_billing"))
+        planned = self._planned_count("duplicate_billing")
+        sample = self._sample_unique_claims(candidates, len(candidates))
         if sample.empty:
             return
-        duplicate_rows = []
+        duplicate_rows: list[pd.Series] = []
+        label_payloads: list[tuple[pd.Series, str, str | None]] = []
+        new_claims: list[dict[str, object]] = []
+        new_episodes: list[pd.Series] = []
+        staged_diagnoses: list[pd.DataFrame] = []
         subtype_cycle = ["exact_duplicate", "same_family_duplicate", "adjacent_month_duplicate"]
-        for offset, (_, original) in enumerate(sample.iterrows()):
+        produced = 0
+        for _, original in sample.iterrows():
+            if produced >= planned:
+                break
             row = original.copy()
-            subtype = subtype_cycle[offset % len(subtype_cycle)]
+            subtype = subtype_cycle[produced % len(subtype_cycle)]
             row["claim_procedure_id"] = self._next_child_ids(tables["claim_procedures"], "claim_procedure_id", "CPR", 1)[0]
             if subtype == "same_family_duplicate":
                 family = candidates[candidates["procedure_category"].astype(str) == str(original.get("procedure_category"))]
@@ -776,23 +905,195 @@ class FraudInjectionEngine:
                     for column in ["procedure_code", "procedure_name_ja", "procedure_name_en", "points_per_unit", "total_points"]:
                         if column in row.index:
                             row[column] = replacement[column]
-            elif subtype == "adjacent_month_duplicate" and "service_date" in row.index:
-                row["service_date"] = (pd.Timestamp(row["service_date"]) + pd.DateOffset(months=1)).strftime("%Y-%m-%d")
-            row["fraud_subtype_hint"] = subtype
+            elif subtype == "adjacent_month_duplicate":
+                source_claim_id = str(original.get("claim_id", ""))
+                source_service_date = pd.to_datetime(
+                    row.get("service_date"), errors="coerce"
+                )
+                shifted_service_date = source_service_date + pd.DateOffset(months=1)
+                if not self._date_within_observation_window(shifted_service_date):
+                    self._record_candidate_skip(
+                        "duplicate_billing",
+                        original.get("claim_id", ""),
+                        original.get("patient_id", ""),
+                        original.get("provider_id", ""),
+                        "claim_procedures",
+                        original.get("claim_procedure_id", ""),
+                        "adjacent_month_service_date_outside_clean_observation_window",
+                    )
+                    continue
+                parent_claim = self._claim_row_by_id(tables, source_claim_id)
+                if parent_claim is None:
+                    self._record_candidate_skip(
+                        "duplicate_billing",
+                        original.get("claim_id", ""),
+                        original.get("patient_id", ""),
+                        original.get("provider_id", ""),
+                        "claims",
+                        original.get("claim_id", ""),
+                        "adjacent_month_parent_claim_missing",
+                    )
+                    continue
+                if str(parent_claim.get("claim_type", "")) == "dpc":
+                    self._record_candidate_skip(
+                        "duplicate_billing",
+                        original.get("claim_id", ""),
+                        original.get("patient_id", ""),
+                        original.get("provider_id", ""),
+                        "claims",
+                        original.get("claim_id", ""),
+                        "adjacent_month_source_claim_is_dpc",
+                    )
+                    continue
+                parent_episode = self._episode_row_by_id(
+                    tables,
+                    str(parent_claim.get("episode_id", "")),
+                )
+                if parent_episode is None:
+                    self._record_candidate_skip(
+                        "duplicate_billing",
+                        original.get("claim_id", ""),
+                        original.get("patient_id", ""),
+                        original.get("provider_id", ""),
+                        "episodes",
+                        parent_claim.get("episode_id", ""),
+                        "adjacent_month_parent_episode_missing",
+                    )
+                    continue
+
+                new_claim_id = self._next_claim_id(tables, new_claims)
+                new_episode_id = self._next_episode_id(tables)
+                new_claim = parent_claim.to_dict()
+                new_claim["claim_id"] = new_claim_id
+                new_claim["episode_id"] = new_episode_id
+                new_claim["claim_sequence_in_episode"] = 1
+                if "base_points" in new_claim:
+                    new_claim["base_points"] = 0.0
+                self._set_claim_date_fields(new_claim, shifted_service_date, tables)
+
+                diagnoses = self._prepare_copied_child_rows(
+                    tables,
+                    "claim_diagnoses",
+                    source_claim_id,
+                    new_claim_id,
+                    "claim_diagnosis_id",
+                    "CDX",
+                    patient_id=parent_claim.get("patient_id", ""),
+                    provider_id=parent_claim.get("provider_id", ""),
+                )
+                if diagnoses.empty or not self._diagnoses_age_compatible(
+                    new_claim,
+                    diagnoses,
+                ):
+                    self._record_candidate_skip(
+                        "duplicate_billing",
+                        original.get("claim_id", ""),
+                        original.get("patient_id", ""),
+                        original.get("provider_id", ""),
+                        "claim_diagnoses",
+                        original.get("claim_id", ""),
+                        "adjacent_month_copied_diagnosis_invalid",
+                    )
+                    continue
+
+                shifted_date_text = shifted_service_date.strftime("%Y-%m-%d")
+                row["claim_id"] = new_claim_id
+                if "patient_id" in row.index:
+                    row["patient_id"] = parent_claim.get("patient_id", "")
+                if "provider_id" in row.index:
+                    row["provider_id"] = parent_claim.get("provider_id", "")
+                row["service_date"] = shifted_date_text
+                if "episode_position" in row.index:
+                    row["episode_position"] = 1
+                prepared = {
+                    "claim_diagnoses": diagnoses,
+                    "claim_procedures": pd.DataFrame([row]),
+                }
+                valid, amount, reason = self._validate_prepared_inserted_claim(
+                    new_claim,
+                    prepared,
+                )
+                if not valid:
+                    self._record_candidate_skip(
+                        "duplicate_billing",
+                        original.get("claim_id", ""),
+                        original.get("patient_id", ""),
+                        original.get("provider_id", ""),
+                        "claims",
+                        original.get("claim_id", ""),
+                        f"adjacent_month_{reason}",
+                    )
+                    continue
+                new_claim["total_points"] = round(amount, 2)
+                new_claim["total_cost_yen"] = int(
+                    round(amount * self.config.cost_yen_per_point)
+                )
+                if "total_yen" in new_claim:
+                    new_claim["total_yen"] = new_claim["total_cost_yen"]
+                for alias, value in self._detail_point_aliases(prepared).items():
+                    if alias in new_claim:
+                        new_claim[alias] = value
+
+                new_episode = parent_episode.copy(deep=True)
+                new_episode["episode_id"] = new_episode_id
+                new_episode["patient_id"] = parent_claim.get("patient_id", "")
+                new_episode["provider_id"] = parent_claim.get("provider_id", "")
+                self._set_episode_date_fields(
+                    new_episode,
+                    shifted_service_date,
+                    shifted_service_date,
+                )
+                if "episode_type" in new_episode.index:
+                    new_episode["episode_type"] = "adjacent_month_duplicate_episode"
+                if "expected_claim_count" in new_episode.index:
+                    new_episode["expected_claim_count"] = 1
+                if "patient_age_at_episode" in new_episode.index:
+                    new_episode["patient_age_at_episode"] = self._patient_age_for_date(
+                        str(parent_claim.get("patient_id", "")),
+                        shifted_service_date,
+                        tables,
+                    )
+                new_claims.append(new_claim)
+                new_episodes.append(new_episode)
+                staged_diagnoses.append(diagnoses)
+                label_payloads.append((row.copy(), subtype, source_claim_id))
+                duplicate_rows.append(row)
+                produced += 1
+                continue
+
             duplicate_rows.append(row)
+            label_payloads.append((row.copy(), subtype, None))
+            produced += 1
         duplicate = pd.DataFrame(duplicate_rows)
-        tables["claim_procedures"] = pd.concat([procedures, duplicate], ignore_index=True)
-        self._initialize_child_claim_index(tables)
-        for row in duplicate.itertuples(index=False):
-            subtype = str(getattr(row, "fraud_subtype_hint", "exact_duplicate"))
-            self._append_label(
-                labels, row.claim_id, row.patient_id, row.provider_id,
-                "duplicate_billing", subtype, "FRD_DUP_001", "moderate",
-                float(row.total_points), "procedure duplicate row", "claim_procedures",
-                row.claim_procedure_id, "absent", f"duplicate:{row.procedure_code}",
+        if new_episodes:
+            tables["episodes"] = pd.concat(
+                [tables["episodes"], pd.DataFrame(new_episodes)],
+                ignore_index=True,
             )
-        if "fraud_subtype_hint" in tables["claim_procedures"].columns:
-            tables["claim_procedures"] = tables["claim_procedures"].drop(columns=["fraud_subtype_hint"])
+        if new_claims:
+            tables["claims"] = pd.concat(
+                [tables["claims"], pd.DataFrame(new_claims)],
+                ignore_index=True,
+            )
+        if staged_diagnoses:
+            tables["claim_diagnoses"] = pd.concat(
+                [tables["claim_diagnoses"], *staged_diagnoses],
+                ignore_index=True,
+            )
+        if not duplicate.empty:
+            tables["claim_procedures"] = pd.concat(
+                [procedures, duplicate],
+                ignore_index=True,
+            )
+        self._initialize_child_claim_index(tables)
+        for row, subtype, source_claim_id in label_payloads:
+            self._append_label(
+                labels, row["claim_id"], row["patient_id"], row["provider_id"],
+                "duplicate_billing", subtype, "FRD_DUP_001", "moderate",
+                float(row["total_points"]), "procedure duplicate row", "claim_procedures",
+                row["claim_procedure_id"], "absent", f"duplicate:{row['procedure_code']}",
+                source_claim_id=source_claim_id,
+            )
 
     def _inject_near_duplicate_claims(self, tables: dict[str, pd.DataFrame], labels: list[dict[str, object]]) -> None:
         if self._planned_count("duplicate_near_claim") <= 0:
@@ -843,6 +1144,17 @@ class FraudInjectionEngine:
                 date,
                 day_shift,
             )
+            if not self._date_within_observation_window(new_date):
+                self._record_candidate_skip(
+                    "duplicate_near_claim",
+                    old_claim_id,
+                    claim.patient_id,
+                    claim.provider_id,
+                    "claims",
+                    old_claim_id,
+                    "shifted_claim_date_outside_clean_observation_window",
+                )
+                continue
             self._set_claim_date_fields(new_claim, new_date, tables)
             new_claim["claim_sequence_in_episode"] = new_sequence
             prepared = self._prepare_near_duplicate_children(
@@ -1141,7 +1453,6 @@ class FraudInjectionEngine:
         source_claim_totals = getattr(self, "_clean_claim_totals", None)
         if source_claim_totals is None:
             source_claim_totals = self._relational_claim_totals(tables)
-        claims = tables["claims"]
         drug_master = self._drug_master()
         primary = tables["claim_diagnoses"]
         primary = primary[primary["diagnosis_role"].astype(str).str.upper() == "PRIMARY"][["claim_id", "icd10_code"]] if not primary.empty else pd.DataFrame(columns=["claim_id", "icd10_code"])
@@ -1161,10 +1472,10 @@ class FraudInjectionEngine:
             label_claim_id = row.claim_id
             evidence_key = row.claim_drug_id
             if subtype == "early_refill":
-                source_claim = claims[claims["claim_id"].astype(str) == str(row.claim_id)].head(1)
-                if source_claim.empty:
+                source_claim = self._claim_row_by_id(tables, row.claim_id)
+                if source_claim is None:
                     continue
-                new_claim = source_claim.iloc[0].copy()
+                new_claim = source_claim.copy(deep=True)
                 new_claim_id = self._next_claim_id(tables, new_claims)
                 refill_gap = max(1, min(int(row.days_supply) - 1, max(int(row.days_supply) // 2, 1)))
                 new_claim["claim_id"] = new_claim_id
@@ -1175,6 +1486,17 @@ class FraudInjectionEngine:
                     pd.Timestamp(row.prescription_date),
                     refill_gap,
                 )
+                if not self._date_within_observation_window(refill_date_ts):
+                    self._record_candidate_skip(
+                        "drug_overprescribing",
+                        row.claim_id,
+                        row.patient_id,
+                        row.provider_id,
+                        "claim_drugs",
+                        row.claim_drug_id,
+                        "early_refill_date_outside_clean_observation_window",
+                    )
+                    continue
                 refill_date = refill_date_ts.strftime("%Y-%m-%d")
                 self._set_claim_date_fields(new_claim, refill_date_ts, tables)
                 new_claim["claim_sequence_in_episode"] = new_sequence
@@ -1577,28 +1899,57 @@ class FraudInjectionEngine:
             return 2, float(getter("points_period_2", 0) or 0)
         return 3, float(getter("points_period_3", 0) or 0)
 
+    @staticmethod
+    def _select_phantom_procedure_template(
+        procedures: pd.DataFrame,
+    ) -> dict[str, object] | None:
+        """Snapshot only the deterministic clean row needed by phantom billing."""
+
+        if procedures.empty:
+            return None
+        categories = procedures.get(
+            "procedure_category",
+            pd.Series("", index=procedures.index),
+        ).astype(str)
+        template_pool = procedures[
+            categories.isin(["consultation", "management"])
+        ]
+        if template_pool.empty:
+            template_pool = procedures[categories.ne("inpatient_base")]
+        if template_pool.empty:
+            return None
+        return template_pool.iloc[0].to_dict()
+
     def _inject_phantom_billing(self, tables: dict[str, pd.DataFrame], labels: list[dict[str, object]]) -> None:
         if self._planned_count("phantom_billing") <= 0:
             return
         claims = tables["claims"]
         episodes = tables["episodes"]
         procedures = tables["claim_procedures"]
-        sample = self._sample(claims[claims["claim_type"].astype(str) != "dpc"], self._planned_count("phantom_billing"))
+        candidates = claims[claims["claim_type"].astype(str) != "dpc"].copy()
+        # Phantom claims inherit demographic and diagnosis context from their
+        # source. Restrict that source to an unmodified clean claim so the new
+        # phantom-only label cannot conceal an earlier or inserted mutation.
+        candidates = self._filter_pristine_copy_sources(candidates)
+        sample = self._sample(candidates, self._planned_count("phantom_billing"))
         if sample.empty:
             return
         new_claims = []
         new_episodes = []
         new_procs = []
         staged_children: dict[str, list[pd.DataFrame]] = {"claim_diagnoses": []}
-        episode_start = len(episodes) + 1
-        template_pool = procedures[
-            procedures.get("procedure_category", pd.Series("", index=procedures.index))
-            .astype(str)
-            .isin(["consultation", "management"])
-        ]
-        if template_pool.empty and not procedures.empty:
-            template_pool = procedures[procedures.get("procedure_category", pd.Series("", index=procedures.index)).astype(str) != "inpatient_base"]
-        template_proc = template_pool.iloc[0] if not template_pool.empty else None
+        template_values = getattr(
+            self,
+            "_clean_phantom_procedure_template",
+            None,
+        )
+        if template_values is None:
+            template_values = self._select_phantom_procedure_template(procedures)
+        template_proc = (
+            pd.Series(template_values, dtype=object)
+            if template_values is not None
+            else None
+        )
         provider_risk = pd.to_numeric(tables["providers"].get("provider_risk_score", 0), errors="coerce").fillna(0.0)
         fraud_provider_id = str(tables["providers"].assign(_risk=provider_risk).sort_values("_risk", ascending=False).iloc[0]["provider_id"])
         existing_pairs = set(map(tuple, claims[["patient_id", "provider_id"]].astype(str).to_numpy()))
@@ -1616,16 +1967,19 @@ class FraudInjectionEngine:
                 available_providers = tables["providers"][~tables["providers"]["provider_id"].astype(str).isin(patient_seen)]
                 if not available_providers.empty:
                     provider_id = str(available_providers.iloc[offset % len(available_providers)]["provider_id"])
-            new_episode_id = f"E{episode_start + offset:08d}"
+            new_episode_id = self._next_episode_id(tables)
             new_claim_id = self._next_claim_id(tables, new_claims)
             date = pd.Timestamp(claim.claim_date)
-            episode = episodes[episodes["episode_id"].astype(str) == str(claim.episode_id)].head(1)
-            ep = episode.iloc[0].copy() if not episode.empty else pd.Series(dtype=object)
+            source_episode = self._episode_row_by_id(tables, claim.episode_id)
+            ep = (
+                source_episode.copy(deep=True)
+                if source_episode is not None
+                else pd.Series(dtype=object)
+            )
             ep["episode_id"] = new_episode_id
             ep["patient_id"] = claim.patient_id
             ep["provider_id"] = provider_id
-            ep["episode_start_date"] = date.strftime("%Y-%m-%d")
-            ep["episode_end_date"] = date.strftime("%Y-%m-%d")
+            self._set_episode_date_fields(ep, date, date)
             ep["episode_type"] = "phantom_short_episode"
             ep["care_setting"] = getattr(claim, "care_setting", "outpatient")
             ep["expected_claim_count"] = 1
@@ -1846,6 +2200,17 @@ class FraudInjectionEngine:
                 pd.Timestamp(claim.claim_date),
                 window_days,
             )
+            if not self._date_within_observation_window(new_date):
+                self._record_candidate_skip(
+                    "provider_collusion",
+                    claim.claim_id,
+                    claim.patient_id,
+                    target_provider,
+                    "claims",
+                    claim.claim_id,
+                    "shifted_claim_date_outside_clean_observation_window",
+                )
+                continue
             self._set_claim_date_fields(new_claim, new_date, tables)
             new_claim["claim_sequence_in_episode"] = new_sequence
             new_date_text = new_date.strftime("%Y-%m-%d")
@@ -2417,6 +2782,13 @@ class FraudInjectionEngine:
         final_provider_count = int(fraud_tables.get("providers", pd.DataFrame()).get("provider_id", pd.Series(dtype=str)).nunique())
         target_rate = self.config.target_requested_mutation_event_rate
         denominator = int(self.config.requested_mutation_event_denominator or clean_claim_count)
+        observation_counts = self._observation_window_counts(fraud_tables)
+        final_claim_dates = pd.to_datetime(
+            fraud_tables.get("claims", pd.DataFrame()).get(
+                "claim_date", pd.Series(dtype=object)
+            ),
+            errors="coerce",
+        )
 
         def rate_payload(numerator: int, denominator_value: int) -> dict[str, object]:
             return {
@@ -2439,6 +2811,41 @@ class FraudInjectionEngine:
             "legacy_target_fraud_rate": None if target_rate is None else float(target_rate),
             "legacy_target_fraud_rate_semantics": "deprecated alias for target_requested_mutation_event_rate; not final claim prevalence",
             "fraud_difficulty_scenario": str(self.config.fraud_difficulty_scenario),
+            "observation_window_audit": {
+                "configured_start_date": pd.Timestamp(
+                    self._configured_observation_start
+                ).strftime("%Y-%m-%d"),
+                "configured_end_date": pd.Timestamp(
+                    self._configured_observation_end
+                ).strftime("%Y-%m-%d"),
+                "clean_observed_start_date": pd.Timestamp(
+                    self._clean_observed_start
+                ).strftime("%Y-%m-%d"),
+                "clean_observed_end_date": pd.Timestamp(
+                    self._clean_observed_end
+                ).strftime("%Y-%m-%d"),
+                "final_claim_date_min": (
+                    final_claim_dates.min().strftime("%Y-%m-%d")
+                    if not final_claim_dates.empty and final_claim_dates.notna().any()
+                    else ""
+                ),
+                "final_claim_date_max": (
+                    final_claim_dates.max().strftime("%Y-%m-%d")
+                    if not final_claim_dates.empty and final_claim_dates.notna().any()
+                    else ""
+                ),
+                "out_of_window_counts": observation_counts,
+                "status": (
+                    "PASS"
+                    if all(count == 0 for count in observation_counts.values())
+                    else "FAIL"
+                ),
+                "boundary_semantics": (
+                    "All injected claim and service dates remain within the configured "
+                    "generation window; manuscript runs additionally require clean claim "
+                    "support on the configured end date."
+                ),
+            },
             "fraud_difficulty_controls": {
                 "clinical_compatibility_enforced": self._clinical_compatibility_enforced(),
                 "upcoding_max_amount_multiplier": self._json_optional_number(
@@ -2762,12 +3169,52 @@ class FraudInjectionEngine:
     def _extend_episode_to_claim_date(self, tables: dict[str, pd.DataFrame], episode_id: str, new_date: pd.Timestamp) -> None:
         if "episodes" not in tables or tables["episodes"].empty:
             return
-        episode_mask = tables["episodes"]["episode_id"].astype(str) == str(episode_id)
-        if not episode_mask.any():
+        episode = self._episode_row_by_id(tables, episode_id)
+        if episode is None:
             return
-        current_end = pd.to_datetime(tables["episodes"].loc[episode_mask, "episode_end_date"], errors="coerce")
-        if (current_end < new_date).any():
-            tables["episodes"].loc[episode_mask, "episode_end_date"] = new_date.strftime("%Y-%m-%d")
+        row_index = episode.name
+        current_end = pd.to_datetime(
+            episode.get("episode_end_date"),
+            errors="coerce",
+        )
+        new_end = pd.Timestamp(new_date).normalize()
+        if pd.isna(current_end) or pd.Timestamp(current_end).normalize() >= new_end:
+            return
+        episodes = tables["episodes"]
+        new_end_text = new_end.strftime("%Y-%m-%d")
+        episodes.at[row_index, "episode_end_date"] = new_end_text
+        if "end_date" in episodes.columns:
+            episodes.at[row_index, "end_date"] = new_end_text
+        if "duration_days" in episodes.columns:
+            start = pd.to_datetime(
+                episode.get("episode_start_date"),
+                errors="coerce",
+            )
+            if pd.notna(start):
+                episodes.at[row_index, "duration_days"] = int(
+                    (new_end - pd.Timestamp(start).normalize()).days
+                )
+
+    @staticmethod
+    def _set_episode_date_fields(
+        episode: dict[str, object] | pd.Series,
+        start_date: pd.Timestamp,
+        end_date: pd.Timestamp,
+    ) -> None:
+        start = pd.Timestamp(start_date).normalize()
+        end = pd.Timestamp(end_date).normalize()
+        if end < start:
+            raise ValueError("episode_end_date must be on or after episode_start_date.")
+        start_text = start.strftime("%Y-%m-%d")
+        end_text = end.strftime("%Y-%m-%d")
+        episode["episode_start_date"] = start_text
+        episode["episode_end_date"] = end_text
+        if "start_date" in episode:
+            episode["start_date"] = start_text
+        if "end_date" in episode:
+            episode["end_date"] = end_text
+        if "duration_days" in episode:
+            episode["duration_days"] = int((end - start).days)
 
     def _set_claim_date_fields(
         self,
@@ -2931,6 +3378,27 @@ class FraudInjectionEngine:
         seq = max(max_seen + 1, len(existing) + 1)
         while True:
             candidate = f"CL{seq:010d}"
+            if candidate not in existing:
+                return candidate
+            seq += 1
+
+    def _next_episode_id(self, tables: dict[str, pd.DataFrame]) -> str:
+        allocated = getattr(self, "_allocated_episode_ids", None)
+        if allocated is not None and hasattr(self, "_episode_id_counter"):
+            while True:
+                self._episode_id_counter += 1
+                candidate = f"E{self._episode_id_counter:08d}"
+                if candidate not in allocated:
+                    allocated.add(candidate)
+                    return candidate
+
+        episodes = tables.get("episodes", pd.DataFrame())
+        existing = set(
+            episodes.get("episode_id", pd.Series(dtype=str)).dropna().astype(str)
+        )
+        seq = self._max_prefixed_id(existing, "E") + 1
+        while True:
+            candidate = f"E{seq:08d}"
             if candidate not in existing:
                 return candidate
             seq += 1
@@ -3493,11 +3961,9 @@ class FraudInjectionEngine:
         patient_id: object | None = None,
         provider_id: object | None = None,
     ) -> pd.DataFrame:
-        claims = tables.get("claims", pd.DataFrame())
-        source_claim = claims[claims["claim_id"].astype(str) == str(old_claim_id)].head(1) if "claim_id" in claims.columns else pd.DataFrame()
-        if source_claim.empty:
+        claim = self._claim_row_by_id(tables, old_claim_id)
+        if claim is None:
             return table.head(0).copy()
-        claim = source_claim.iloc[0]
         diagnosis_code = str(claim.get("primary_diagnosis_code", "") or "UNKNOWN")
         claim_date = str(claim.get("claim_date", "") or "")
         row = {column: "" for column in table.columns}
@@ -3555,6 +4021,278 @@ class FraudInjectionEngine:
             seq += 1
         return out
 
+    def _initialize_observation_window(
+        self,
+        tables: dict[str, pd.DataFrame],
+    ) -> None:
+        claims = tables.get("claims", pd.DataFrame())
+        if claims.empty or "claim_date" not in claims.columns:
+            raise ValueError(
+                "Fraud injection requires clean claims with claim_date to bind the observation window."
+            )
+        dates = pd.to_datetime(claims["claim_date"], errors="coerce").dt.normalize()
+        if dates.isna().any():
+            raise ValueError(
+                "Fraud injection requires valid clean claim_date values to bind the observation window."
+            )
+        observed_start = pd.Timestamp(dates.min())
+        observed_end = pd.Timestamp(dates.max())
+        configured_start = (
+            pd.Timestamp(self.config.observation_start_date)
+            if self.config.observation_start_date is not None
+            else observed_start
+        )
+        configured_end = (
+            pd.Timestamp(self.config.observation_end_date)
+            if self.config.observation_end_date is not None
+            else observed_end
+        )
+        if observed_start < configured_start or observed_end > configured_end:
+            raise ValueError(
+                "Clean claim dates fall outside the configured fraud-injection observation window."
+            )
+        if (
+            str(self.config.experiment_mode).lower() == "manuscript"
+            and observed_end != configured_end
+        ):
+            raise ValueError(
+                "Manuscript fraud injection requires clean claim support on the "
+                "configured observation end date."
+            )
+        self._configured_observation_start = configured_start
+        self._configured_observation_end = configured_end
+        self._clean_observed_start = observed_start
+        self._clean_observed_end = observed_end
+        self._observation_start = configured_start
+        self._observation_end = configured_end
+
+    def _date_within_observation_window(self, value: object) -> bool:
+        start = getattr(self, "_observation_start", None)
+        end = getattr(self, "_observation_end", None)
+        if start is None or end is None:
+            return True
+        date = pd.to_datetime(value, errors="coerce")
+        return bool(pd.notna(date) and pd.Timestamp(start) <= date <= pd.Timestamp(end))
+
+    @staticmethod
+    def _observation_date_specs() -> tuple[tuple[str, str, bool], ...]:
+        return (
+            ("claims", "claim_date", True),
+            ("episodes", "episode_start_date", True),
+            ("episodes", "episode_end_date", True),
+            ("episodes", "start_date", True),
+            ("episodes", "end_date", True),
+            ("claim_diagnoses", "onset_date", False),
+            ("claim_procedures", "service_date", True),
+            ("claim_drugs", "prescription_date", True),
+            ("claim_dpc", "admission_date", True),
+            ("claim_dpc", "discharge_date", True),
+        )
+
+    def _observation_window_counts(
+        self,
+        tables: dict[str, pd.DataFrame],
+    ) -> dict[str, int]:
+        start = pd.Timestamp(self._observation_start)
+        end = pd.Timestamp(self._observation_end)
+        counts: dict[str, int] = {}
+        for table_name, column, enforce_lower in self._observation_date_specs():
+            table = tables.get(table_name, pd.DataFrame())
+            if column not in table.columns:
+                continue
+            dates = pd.to_datetime(table[column], errors="coerce")
+            outside = dates.isna() | dates.gt(end)
+            if enforce_lower:
+                outside |= dates.lt(start)
+            counts[f"{table_name}.{column}"] = int(outside.sum())
+        return counts
+
+    def _validate_observation_window(
+        self,
+        tables: dict[str, pd.DataFrame],
+        *,
+        scope: str,
+    ) -> None:
+        counts = self._observation_window_counts(tables)
+        failures = {key: value for key, value in counts.items() if value > 0}
+        if failures:
+            details = "; ".join(
+                f"{key}={value}" for key, value in sorted(failures.items())
+            )
+            raise ValueError(
+                f"{scope} data contain dates outside the clean observation window "
+                f"{pd.Timestamp(self._observation_start).date()} through "
+                f"{pd.Timestamp(self._observation_end).date()}: {details}"
+            )
+
+    @staticmethod
+    def _validate_episode_date_consistency(
+        tables: dict[str, pd.DataFrame],
+        *,
+        scope: str,
+    ) -> None:
+        episodes = tables.get("episodes", pd.DataFrame())
+        required = {"episode_start_date", "episode_end_date"}
+        if episodes.empty or not required.issubset(episodes.columns):
+            raise ValueError(
+                f"{scope} data require episode_start_date and episode_end_date."
+            )
+        starts = pd.to_datetime(episodes["episode_start_date"], errors="coerce").dt.normalize()
+        ends = pd.to_datetime(episodes["episode_end_date"], errors="coerce").dt.normalize()
+        invalid = starts.isna() | ends.isna() | ends.lt(starts)
+        if invalid.any():
+            raise ValueError(
+                f"{scope} data contain invalid or reversed episode date boundaries."
+            )
+        for alias, canonical in (
+            ("start_date", starts),
+            ("end_date", ends),
+        ):
+            if alias not in episodes.columns:
+                continue
+            alias_dates = pd.to_datetime(episodes[alias], errors="coerce").dt.normalize()
+            if alias_dates.isna().any() or not alias_dates.eq(canonical).all():
+                raise ValueError(
+                    f"{scope} data contain an episode date alias inconsistent with "
+                    f"its canonical boundary: {alias}."
+                )
+        if "duration_days" in episodes.columns:
+            duration = pd.to_numeric(episodes["duration_days"], errors="coerce")
+            expected_duration = (ends - starts).dt.days.astype(int)
+            if (
+                duration.isna().any()
+                or (duration % 1 != 0).any()
+                or not duration.astype(int).eq(expected_duration).all()
+            ):
+                raise ValueError(
+                    f"{scope} data contain duration_days inconsistent with episode boundaries."
+                )
+
+    @staticmethod
+    def _validate_procedure_service_dates_within_episode(
+        tables: dict[str, pd.DataFrame],
+        *,
+        scope: str,
+    ) -> None:
+        procedures = tables.get("claim_procedures", pd.DataFrame())
+        if procedures.empty or "service_date" not in procedures.columns:
+            return
+        claims = tables.get("claims", pd.DataFrame())
+        episodes = tables.get("episodes", pd.DataFrame())
+        if not {"claim_id", "episode_id", "claim_date"}.issubset(claims.columns) or not {
+            "episode_id",
+            "episode_start_date",
+            "episode_end_date",
+        }.issubset(episodes.columns):
+            raise ValueError(
+                f"{scope} data cannot bind procedure service dates to episode boundaries."
+            )
+        claim_ids = claims["claim_id"].astype(str)
+        episode_ids = episodes["episode_id"].astype(str)
+        if claim_ids.duplicated().any() or episode_ids.duplicated().any():
+            raise ValueError(
+                f"{scope} data require unique claim_id and episode_id values for "
+                "procedure service-date validation."
+            )
+        claim_to_episode = pd.Series(
+            claims["episode_id"].astype(str).to_numpy(),
+            index=claim_ids,
+        )
+        claim_date_by_id = pd.Series(
+            claims["claim_date"].to_numpy(),
+            index=claim_ids,
+        )
+        episode_start_by_id = pd.Series(
+            episodes["episode_start_date"].to_numpy(),
+            index=episode_ids,
+        )
+        episode_end_by_id = pd.Series(
+            episodes["episode_end_date"].to_numpy(),
+            index=episode_ids,
+        )
+        procedure_episode_ids = procedures["claim_id"].astype(str).map(
+            claim_to_episode
+        )
+        service_dates = pd.to_datetime(
+            procedures["service_date"], errors="coerce"
+        ).dt.normalize()
+        parent_claim_dates = pd.to_datetime(
+            procedures["claim_id"].astype(str).map(claim_date_by_id),
+            errors="coerce",
+        ).dt.normalize()
+        episode_starts = pd.to_datetime(
+            procedure_episode_ids.map(episode_start_by_id), errors="coerce"
+        ).dt.normalize()
+        episode_ends = pd.to_datetime(
+            procedure_episode_ids.map(episode_end_by_id), errors="coerce"
+        ).dt.normalize()
+        invalid = (
+            service_dates.isna()
+            | episode_starts.isna()
+            | episode_ends.isna()
+            | service_dates.lt(episode_starts)
+            | service_dates.gt(episode_ends)
+        )
+        if invalid.any():
+            raise ValueError(
+                f"{scope} data contain claim_procedures.service_date values outside "
+                "their parent episode boundaries."
+            )
+        claim_date_mismatch = parent_claim_dates.isna() | service_dates.ne(
+            parent_claim_dates
+        )
+        if claim_date_mismatch.any():
+            raise ValueError(
+                f"{scope} data contain claim_procedures.service_date values different "
+                "from their parent claims.claim_date."
+            )
+
+    @staticmethod
+    def _validate_drug_prescription_dates_match_claims(
+        tables: dict[str, pd.DataFrame],
+        *,
+        scope: str,
+    ) -> None:
+        drugs = tables.get("claim_drugs", pd.DataFrame())
+        if drugs.empty:
+            return
+        if not {"claim_id", "prescription_date"}.issubset(drugs.columns):
+            raise ValueError(
+                f"{scope} data require claim_drugs.claim_id and prescription_date."
+            )
+        claims = tables.get("claims", pd.DataFrame())
+        if not {"claim_id", "claim_date"}.issubset(claims.columns):
+            raise ValueError(
+                f"{scope} data cannot bind drug prescription dates to parent claims."
+            )
+        claim_ids = claims["claim_id"].astype(str)
+        if claim_ids.duplicated().any():
+            raise ValueError(
+                f"{scope} data require unique claim_id values for drug date validation."
+            )
+        claim_date_by_id = pd.Series(
+            claims["claim_date"].to_numpy(),
+            index=claim_ids,
+        )
+        prescription_dates = pd.to_datetime(
+            drugs["prescription_date"],
+            errors="coerce",
+        ).dt.normalize()
+        parent_claim_dates = pd.to_datetime(
+            drugs["claim_id"].astype(str).map(claim_date_by_id),
+            errors="coerce",
+        ).dt.normalize()
+        invalid = (
+            prescription_dates.isna()
+            | parent_claim_dates.isna()
+            | prescription_dates.ne(parent_claim_dates)
+        )
+        if invalid.any():
+            raise ValueError(
+                f"{scope} data contain claim_drugs.prescription_date values different "
+                "from their parent claims.claim_date."
+            )
+
     def _validate_outputs(
         self,
         fraud_tables: dict[str, pd.DataFrame],
@@ -3564,6 +4302,19 @@ class FraudInjectionEngine:
         counterfactual_audit: pd.DataFrame | None = None,
         mechanism_reconciliation: pd.DataFrame | None = None,
     ) -> None:
+        self._validate_observation_window(fraud_tables, scope="fraud-injected")
+        self._validate_episode_date_consistency(
+            fraud_tables,
+            scope="fraud-injected",
+        )
+        self._validate_procedure_service_dates_within_episode(
+            fraud_tables,
+            scope="fraud-injected",
+        )
+        self._validate_drug_prescription_dates_match_claims(
+            fraud_tables,
+            scope="fraud-injected",
+        )
         self._validate_claim_age_consistency(fraud_tables)
         self._validate_all_diagnosis_age_compatibility(fraud_tables)
         if labels.empty:

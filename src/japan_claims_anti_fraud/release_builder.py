@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 from dataclasses import dataclass
+from datetime import date
 import hashlib
 import importlib.metadata
 import io
@@ -20,8 +21,10 @@ from uuid import uuid4
 import zipfile
 import zlib
 
+import pandas as pd
 from pypdf import PdfReader
 from pypdf.generic import IndirectObject
+import yaml
 
 
 FORBIDDEN_NAMES = {
@@ -376,6 +379,32 @@ CLEAN_COMPARATOR_SOURCE_TABLE_NAMES = {
     "claim_procedures.csv",
     "claim_drugs.csv",
     "claim_dpc.csv",
+}
+OBSERVATION_WINDOW_DATE_FIELDS = (
+    ("claims", "claim_date", True),
+    ("episodes", "episode_start_date", True),
+    ("episodes", "episode_end_date", True),
+    ("episodes", "start_date", True),
+    ("episodes", "end_date", True),
+    ("claim_diagnoses", "onset_date", False),
+    ("claim_procedures", "service_date", True),
+    ("claim_drugs", "prescription_date", True),
+    ("claim_dpc", "admission_date", True),
+    ("claim_dpc", "discharge_date", True),
+)
+OBSERVATION_WINDOW_AUDIT_KEYS = {
+    f"{table_name}.{column}"
+    for table_name, column, _enforce_lower in OBSERVATION_WINDOW_DATE_FIELDS
+}
+OBSERVATION_WINDOW_BOUNDARY_SEMANTICS = (
+    "All injected claim and service dates remain within the configured generation "
+    "window; manuscript runs additionally require clean claim support on the "
+    "configured end date."
+)
+OBSERVATION_WINDOW_READINESS_CHECKS = {
+    "observation_config_and_feature_mart_exist",
+    "feature_mart_dates_within_generation_window",
+    "fraud_observation_window_audit_reconciles",
 }
 REQUIRED_EXPERIMENT_DEPENDENCIES = {
     "numpy",
@@ -2723,6 +2752,15 @@ def _validate_public_registry_inventory_and_provenance(
         str(identity.get("fingerprint_sha256", "")),
         comparator_binding,
     )
+    public_generation_config = payloads.get(
+        "configs/manuscript_generation_v12.yaml"
+    )
+    if public_generation_config is None:
+        raise ValueError("Public release lacks the manuscript generation config")
+    configured_start, configured_end = _generation_window_from_yaml(
+        public_generation_config,
+        "configs/manuscript_generation_v12.yaml",
+    )
 
     required_stages = list(REVISION_STAGE_ORDER)
     for scenario_id in REQUIRED_V12_SCENARIO_IDS:
@@ -2780,6 +2818,18 @@ def _validate_public_registry_inventory_and_provenance(
                     f"Public stage checkpoint is invalid: {scenario_id}/{stage}"
                 )
             checkpoints[stage] = checkpoint
+        _validate_observation_window_evidence(
+            scenario_id=scenario_id,
+            configured_start=configured_start,
+            configured_end=configured_end,
+            prevalence=parse_json(
+                f"{scenario_prefix}/generate/fraud_injected/"
+                "fraud_prevalence_reconciliation.json"
+            ),
+            split=parse_json(f"{scenario_prefix}/model/split_manifest.json"),
+            model_checkpoint=checkpoints["model"],
+            readiness_checkpoint=checkpoints["readiness"],
+        )
         experiment_path = f"{scenario_prefix}/model/experiment_manifest.json"
         experiment = parse_json(experiment_path)
         final_access_path = f"{scenario_prefix}/model/final_test_access.json"
@@ -4829,6 +4879,412 @@ def _validate_execution_identity(
         )
 
 
+def _observation_iso_date(value: object, context: str) -> date:
+    if isinstance(value, date):
+        value = value.isoformat()
+    if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+        raise ValueError(f"Observation-window evidence has an invalid date: {context}")
+    try:
+        return date.fromisoformat(value)
+    except ValueError as exc:
+        raise ValueError(
+            f"Observation-window evidence has an invalid date: {context}"
+        ) from exc
+
+
+def _generation_window_from_yaml(payload: bytes, context: str) -> tuple[date, date]:
+    try:
+        parsed = yaml.safe_load(payload.decode("utf-8-sig"))
+    except (UnicodeDecodeError, yaml.YAMLError) as exc:
+        raise ValueError(
+            f"Observation-window generation config is unreadable: {context}"
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(
+            f"Observation-window generation config is not a mapping: {context}"
+        )
+    start = _observation_iso_date(parsed.get("start_date"), f"{context}.start_date")
+    end = _observation_iso_date(parsed.get("end_date"), f"{context}.end_date")
+    if start > end:
+        raise ValueError(
+            f"Observation-window generation bounds are reversed: {context}"
+        )
+    return start, end
+
+
+def _private_date_summaries(
+    path: Path,
+    specs: tuple[tuple[str, bool], ...],
+    *,
+    configured_start: pd.Timestamp | None = None,
+    configured_end: pd.Timestamp | None = None,
+) -> dict[str, dict[str, object]]:
+    if not path.is_file():
+        raise FileNotFoundError(str(path))
+    columns = tuple(column for column, _enforce_lower in specs)
+    if not columns or len(columns) != len(set(columns)):
+        raise ValueError(f"Observation-window source columns are invalid: {path}")
+    minima: dict[str, pd.Timestamp | None] = {column: None for column in columns}
+    maxima: dict[str, pd.Timestamp | None] = {column: None for column in columns}
+    invalid_counts = {column: 0 for column in columns}
+    outside_counts = {column: 0 for column in columns}
+    row_count = 0
+    try:
+        chunks = pd.read_csv(
+            path,
+            usecols=list(columns),
+            dtype={column: "string" for column in columns},
+            chunksize=50_000,
+            low_memory=False,
+        )
+        for frame in chunks:
+            row_count += int(len(frame))
+            for column, enforce_lower in specs:
+                values = pd.to_datetime(
+                    frame[column],
+                    format="%Y-%m-%d",
+                    errors="coerce",
+                ).dt.normalize()
+                invalid = values.isna()
+                invalid_counts[column] += int(invalid.sum())
+                valid = values.loc[~invalid]
+                if not valid.empty:
+                    chunk_min = pd.Timestamp(valid.min())
+                    chunk_max = pd.Timestamp(valid.max())
+                    if minima[column] is None or chunk_min < minima[column]:
+                        minima[column] = chunk_min
+                    if maxima[column] is None or chunk_max > maxima[column]:
+                        maxima[column] = chunk_max
+                if configured_start is not None and configured_end is not None:
+                    outside = invalid | values.gt(configured_end)
+                    if enforce_lower:
+                        outside |= values.lt(configured_start)
+                    outside_counts[column] += int(outside.sum())
+    except (OSError, ValueError) as exc:
+        raise ValueError(
+            f"Observation-window source columns are unreadable: {path}"
+        ) from exc
+    if row_count == 0:
+        raise ValueError(f"Observation-window source table is empty: {path}")
+    return {
+        column: {
+            "minimum": minima[column],
+            "maximum": maxima[column],
+            "invalid_count": invalid_counts[column],
+            "outside_count": outside_counts[column],
+        }
+        for column in columns
+    }
+
+
+def _private_date_bounds_from_summary(
+    path: Path,
+    column: str,
+    summary: dict[str, dict[str, object]],
+) -> tuple[str, str]:
+    values = summary[column]
+    minimum = values.get("minimum")
+    maximum = values.get("maximum")
+    if (
+        int(values.get("invalid_count", -1)) != 0
+        or minimum is None
+        or maximum is None
+    ):
+        raise ValueError(
+            f"Observation-window source contains invalid dates: {path}:{column}"
+        )
+    return (
+        pd.Timestamp(minimum).strftime("%Y-%m-%d"),
+        pd.Timestamp(maximum).strftime("%Y-%m-%d"),
+    )
+
+
+def _private_observation_projection(
+    scenario_dir: Path,
+    configured_start: date,
+    configured_end: date,
+) -> dict[str, object]:
+    generate = scenario_dir / "generate"
+    clean_claims_path = generate / "claims.csv"
+    clean_summary = _private_date_summaries(
+        clean_claims_path,
+        (("claim_date", True),),
+    )
+    clean_start, clean_end = _private_date_bounds_from_summary(
+        clean_claims_path,
+        "claim_date",
+        clean_summary,
+    )
+    feature_path = scenario_dir / "features" / "feature_mart_claim_level.csv"
+    feature_summary = _private_date_summaries(
+        feature_path,
+        (("claim_date", True),),
+    )
+    feature_start, feature_end = _private_date_bounds_from_summary(
+        feature_path,
+        "claim_date",
+        feature_summary,
+    )
+    start_timestamp = pd.Timestamp(configured_start)
+    end_timestamp = pd.Timestamp(configured_end)
+    outside_counts: dict[str, int] = {}
+    specs_by_table: dict[str, list[tuple[str, bool]]] = {}
+    for table_name, column, enforce_lower in OBSERVATION_WINDOW_DATE_FIELDS:
+        specs_by_table.setdefault(table_name, []).append((column, enforce_lower))
+    final_start = ""
+    final_end = ""
+    for table_name, raw_specs in specs_by_table.items():
+        table_path = generate / "fraud_injected" / f"{table_name}.csv"
+        specs = tuple(raw_specs)
+        summary = _private_date_summaries(
+            table_path,
+            specs,
+            configured_start=start_timestamp,
+            configured_end=end_timestamp,
+        )
+        for column, _enforce_lower in specs:
+            outside_counts[f"{table_name}.{column}"] = int(
+                summary[column]["outside_count"]
+            )
+        if table_name == "claims":
+            final_start, final_end = _private_date_bounds_from_summary(
+                table_path,
+                "claim_date",
+                summary,
+            )
+    if not final_start or not final_end:
+        raise AssertionError("Observation-window claim-date projection is missing")
+    return {
+        "clean_observed_start_date": clean_start,
+        "clean_observed_end_date": clean_end,
+        "final_claim_date_min": final_start,
+        "final_claim_date_max": final_end,
+        "feature_mart_start_date": feature_start,
+        "feature_mart_end_date": feature_end,
+        "out_of_window_counts": outside_counts,
+    }
+
+
+def _validate_observation_window_evidence(
+    *,
+    scenario_id: str,
+    configured_start: date,
+    configured_end: date,
+    prevalence: dict[str, object],
+    split: dict[str, object],
+    model_checkpoint: dict[str, object],
+    readiness_checkpoint: dict[str, object],
+    recomputed: dict[str, object] | None = None,
+) -> None:
+    def fail(detail: str) -> None:
+        raise ValueError(
+            f"Observation-window release evidence is invalid for {scenario_id}: {detail}"
+        )
+
+    audit = prevalence.get("observation_window_audit")
+    expected_audit_fields = {
+        "configured_start_date",
+        "configured_end_date",
+        "clean_observed_start_date",
+        "clean_observed_end_date",
+        "final_claim_date_min",
+        "final_claim_date_max",
+        "out_of_window_counts",
+        "status",
+        "boundary_semantics",
+    }
+    if not isinstance(audit, dict) or set(audit) != expected_audit_fields:
+        fail("prevalence observation audit schema")
+    assert isinstance(audit, dict)
+    configured_start_text = configured_start.isoformat()
+    configured_end_text = configured_end.isoformat()
+    clean_start = _observation_iso_date(
+        audit.get("clean_observed_start_date"),
+        f"{scenario_id}.clean_observed_start_date",
+    )
+    clean_end = _observation_iso_date(
+        audit.get("clean_observed_end_date"),
+        f"{scenario_id}.clean_observed_end_date",
+    )
+    final_start = _observation_iso_date(
+        audit.get("final_claim_date_min"),
+        f"{scenario_id}.final_claim_date_min",
+    )
+    final_end = _observation_iso_date(
+        audit.get("final_claim_date_max"),
+        f"{scenario_id}.final_claim_date_max",
+    )
+    counts = audit.get("out_of_window_counts")
+    if (
+        audit.get("configured_start_date") != configured_start_text
+        or audit.get("configured_end_date") != configured_end_text
+        or clean_start < configured_start
+        or clean_end != configured_end
+        or final_start != clean_start
+        or final_end != clean_end
+        or final_start > final_end
+        or audit.get("status") != "PASS"
+        or audit.get("boundary_semantics")
+        != OBSERVATION_WINDOW_BOUNDARY_SEMANTICS
+        or not isinstance(counts, dict)
+        or set(counts) != OBSERVATION_WINDOW_AUDIT_KEYS
+        or any(type(value) is not int or value != 0 for value in counts.values())
+    ):
+        fail("prevalence observation audit values")
+
+    boundaries = split.get("boundaries")
+    expected_boundaries = {
+        "train_end",
+        "calibration_start",
+        "calibration_end",
+        "final_test_start",
+        "final_test_end",
+    }
+    if not isinstance(boundaries, dict) or set(boundaries) != expected_boundaries:
+        fail("frozen split boundary schema")
+    assert isinstance(boundaries, dict)
+    ordered_boundaries = [
+        _observation_iso_date(
+            boundaries.get(name), f"{scenario_id}.split.{name}"
+        )
+        for name in (
+            "train_end",
+            "calibration_start",
+            "calibration_end",
+            "final_test_start",
+            "final_test_end",
+        )
+    ]
+    if (
+        not all(
+            earlier < later
+            for earlier, later in zip(ordered_boundaries, ordered_boundaries[1:])
+        )
+        or ordered_boundaries[0] < clean_start
+        or ordered_boundaries[-1] > configured_end
+    ):
+        fail("frozen split boundaries exceed or reverse the generation window")
+
+    model_result = model_checkpoint.get("result")
+    contract = (
+        model_result.get("observation_window_contract")
+        if isinstance(model_result, dict)
+        else None
+    )
+    required_contract_fields = {
+        "configured_start_date",
+        "configured_end_date",
+        "feature_mart_start_date",
+        "feature_mart_end_date",
+        "final_test_end_date",
+        "status",
+    }
+    if not isinstance(contract, dict) or set(contract) != required_contract_fields:
+        fail("model checkpoint observation contract schema")
+    assert isinstance(contract, dict)
+    feature_start = _observation_iso_date(
+        contract.get("feature_mart_start_date"),
+        f"{scenario_id}.feature_mart_start_date",
+    )
+    feature_end = _observation_iso_date(
+        contract.get("feature_mart_end_date"),
+        f"{scenario_id}.feature_mart_end_date",
+    )
+    contract_final_end = _observation_iso_date(
+        contract.get("final_test_end_date"),
+        f"{scenario_id}.final_test_end_date",
+    )
+    if (
+        contract.get("configured_start_date") != configured_start_text
+        or contract.get("configured_end_date") != configured_end_text
+        or contract.get("status") != "PASS"
+        or feature_start != clean_start
+        or feature_end != clean_end
+        or feature_end != configured_end
+        or feature_start < configured_start
+        or contract_final_end != ordered_boundaries[-1]
+        or contract_final_end != feature_end
+    ):
+        fail("model, split, feature, and prevalence bounds do not reconcile")
+
+    readiness_result = readiness_checkpoint.get("result")
+    if (
+        not isinstance(readiness_result, dict)
+        or readiness_result.get("readiness_status") != "PASS"
+        or readiness_result.get("mode") != "manuscript"
+        or not isinstance(readiness_result.get("checks"), list)
+    ):
+        fail("readiness checkpoint is not a manuscript PASS")
+    assert isinstance(readiness_result, dict)
+    checks = readiness_result["checks"]
+    targeted: dict[str, dict[str, object]] = {}
+    ml_checks: list[dict[str, object]] = []
+    for row in checks:
+        if not isinstance(row, dict):
+            fail("readiness checkpoint contains a malformed check")
+        name = str(row.get("check", ""))
+        if name in OBSERVATION_WINDOW_READINESS_CHECKS:
+            if name in targeted:
+                fail("readiness checkpoint repeats an observation check")
+            targeted[name] = row
+        if name.startswith("ml_final_test_within_observation_window:"):
+            ml_checks.append(row)
+    if set(targeted) != OBSERVATION_WINDOW_READINESS_CHECKS or len(ml_checks) != 1:
+        fail("readiness checkpoint lacks exact observation-check coverage")
+    for row in [*targeted.values(), *ml_checks]:
+        if (
+            row.get("status") != "PASS"
+            or row.get("severity") != "critical"
+            or type(row.get("rows_failed")) is not int
+            or row.get("rows_failed") != 0
+        ):
+            fail("readiness observation check did not pass exactly")
+
+    if recomputed is not None:
+        expected_projection = {
+            "clean_observed_start_date": clean_start.isoformat(),
+            "clean_observed_end_date": clean_end.isoformat(),
+            "final_claim_date_min": final_start.isoformat(),
+            "final_claim_date_max": final_end.isoformat(),
+            "feature_mart_start_date": feature_start.isoformat(),
+            "feature_mart_end_date": feature_end.isoformat(),
+            "out_of_window_counts": counts,
+        }
+        if recomputed != expected_projection:
+            fail("private row-level date recomputation disagrees with released evidence")
+
+
+def _validate_private_observation_window_evidence(scenario_dir: Path) -> None:
+    config_path = scenario_dir / "generate" / "generation_config.yaml"
+    if not config_path.is_file():
+        raise FileNotFoundError(str(config_path))
+    configured_start, configured_end = _generation_window_from_yaml(
+        config_path.read_bytes(), str(config_path)
+    )
+    recomputed = _private_observation_projection(
+        scenario_dir,
+        configured_start,
+        configured_end,
+    )
+    _validate_observation_window_evidence(
+        scenario_id=scenario_dir.name,
+        configured_start=configured_start,
+        configured_end=configured_end,
+        prevalence=_read_json(
+            scenario_dir
+            / "generate"
+            / "fraud_injected"
+            / "fraud_prevalence_reconciliation.json"
+        ),
+        split=_read_json(scenario_dir / "model" / "split_manifest.json"),
+        model_checkpoint=_read_json(scenario_dir / "checkpoints" / "model.json"),
+        readiness_checkpoint=_read_json(
+            scenario_dir / "checkpoints" / "readiness.json"
+        ),
+        recomputed=recomputed,
+    )
+
+
 def _validate_release_scenario(scenario_dir: Path) -> None:
     completion_path = scenario_dir / "scenario_completion.json"
     completion = _read_json(completion_path)
@@ -4869,6 +5325,7 @@ def _validate_release_scenario(scenario_dir: Path) -> None:
             raise ValueError(
                 f"Scenario stage tree hash mismatch: {scenario_dir.name}/{stage}"
             )
+    _validate_private_observation_window_evidence(scenario_dir)
     model_manifest_path = scenario_dir / "model" / "experiment_manifest.json"
     if not model_manifest_path.is_file():
         raise FileNotFoundError(str(model_manifest_path))

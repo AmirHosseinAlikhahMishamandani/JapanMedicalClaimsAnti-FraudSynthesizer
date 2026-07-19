@@ -295,6 +295,8 @@ def test_near_duplicate_claim_has_exactly_one_primary(synthetic_dir, tmp_path):
 def test_near_duplicate_dpc_claim_without_procedure_rows_copies_dpc_detail(synthetic_dir, tmp_path):
     _copy_clean(synthetic_dir, tmp_path)
     claims = pd.read_csv(tmp_path / "claims.csv", dtype={"claim_id": "string"})
+    observation_start = str(pd.to_datetime(claims["claim_date"]).min().date())
+    observation_end = str(pd.to_datetime(claims["claim_date"]).max().date())
     dpc = pd.read_csv(tmp_path / "claim_dpc.csv", dtype={"claim_id": "string"})
     if dpc.empty:
         return
@@ -310,6 +312,8 @@ def test_near_duplicate_dpc_claim_without_procedure_rows_copies_dpc_detail(synth
         tmp_path,
         config=FraudInjectionConfig(
             random_seed=333,
+            observation_start_date=observation_start,
+            observation_end_date=observation_end,
             duplicate_billing_count=0,
             duplicate_near_claim_count=1,
             upcoding_count=0,

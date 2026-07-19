@@ -35,6 +35,7 @@ from japan_claims_anti_fraud.release_builder import (
     _manuscript_compile_input_closure,
     _manuscript_compile_input_tree_sha256,
     _validate_public_manuscript_payloads,
+    _validate_release_scenario,
     _validate_aggregate_only_asset,
     _validate_test_evidence,
     build_manuscript_revision_release,
@@ -1237,6 +1238,120 @@ def test_manuscript_release_contract_requires_all_scenarios_and_registry_binding
 ):
     output_root = tmp_path / "revision_outputs"
     output_root.mkdir()
+    observation_start = "2024-04-01"
+    observation_end = "2025-03-31"
+    generation_config_text = (
+        "n_patients: 50000\n"
+        "n_episodes: 150000\n"
+        f'start_date: "{observation_start}"\n'
+        f'end_date: "{observation_end}"\n'
+    )
+    observation_tables = {
+        "patients.csv": "patient_id\nP1\n",
+        "providers.csv": "provider_id\nH1\n",
+        "provider_specialties.csv": (
+            "provider_id,specialty\nH1,internal_medicine\n"
+        ),
+        "episodes.csv": (
+            "episode_id,episode_start_date,episode_end_date,start_date,end_date\n"
+            f"E1,{observation_start},{observation_start},{observation_start},{observation_start}\n"
+            f"E2,{observation_end},{observation_end},{observation_end},{observation_end}\n"
+        ),
+        "claims.csv": (
+            "claim_id,claim_date\n"
+            f"CL1,{observation_start}\n"
+            f"CL2,{observation_end}\n"
+        ),
+        "claim_diagnoses.csv": (
+            "claim_diagnosis_id,onset_date\n"
+            f"CDX1,{observation_start}\n"
+            f"CDX2,{observation_end}\n"
+        ),
+        "claim_procedures.csv": (
+            "claim_procedure_id,service_date\n"
+            f"CPR1,{observation_start}\n"
+            f"CPR2,{observation_end}\n"
+        ),
+        "claim_drugs.csv": (
+            "claim_drug_id,prescription_date\n"
+            f"CDR1,{observation_start}\n"
+            f"CDR2,{observation_end}\n"
+        ),
+        "claim_dpc.csv": (
+            "claim_dpc_id,admission_date,discharge_date\n"
+            f"DPC1,{observation_start},{observation_start}\n"
+            f"DPC2,{observation_end},{observation_end}\n"
+        ),
+    }
+    observation_zero_counts = {
+        "claims.claim_date": 0,
+        "episodes.episode_start_date": 0,
+        "episodes.episode_end_date": 0,
+        "episodes.start_date": 0,
+        "episodes.end_date": 0,
+        "claim_diagnoses.onset_date": 0,
+        "claim_procedures.service_date": 0,
+        "claim_drugs.prescription_date": 0,
+        "claim_dpc.admission_date": 0,
+        "claim_dpc.discharge_date": 0,
+    }
+    observation_audit = {
+        "configured_start_date": observation_start,
+        "configured_end_date": observation_end,
+        "clean_observed_start_date": observation_start,
+        "clean_observed_end_date": observation_end,
+        "final_claim_date_min": observation_start,
+        "final_claim_date_max": observation_end,
+        "out_of_window_counts": observation_zero_counts,
+        "status": "PASS",
+        "boundary_semantics": (
+            "All injected claim and service dates remain within the configured "
+            "generation window; manuscript runs additionally require clean claim "
+            "support on the configured end date."
+        ),
+    }
+    split_boundaries = {
+        "train_end": "2024-09-30",
+        "calibration_start": "2024-10-02",
+        "calibration_end": "2024-12-31",
+        "final_test_start": "2025-01-02",
+        "final_test_end": observation_end,
+    }
+    observation_contract = {
+        "configured_start_date": observation_start,
+        "configured_end_date": observation_end,
+        "feature_mart_start_date": observation_start,
+        "feature_mart_end_date": observation_end,
+        "final_test_end_date": observation_end,
+        "status": "PASS",
+    }
+    readiness_observation_checks = [
+        {
+            "check": name,
+            "status": "PASS",
+            "severity": "critical",
+            "rows_failed": 0,
+            "details": "",
+        }
+        for name in [
+            "observation_config_and_feature_mart_exist",
+            "feature_mart_dates_within_generation_window",
+            "fraud_observation_window_audit_reconciles",
+            "ml_final_test_within_observation_window:ml",
+        ]
+    ]
+
+    def stage_result(stage):
+        if stage == "model":
+            return {"observation_window_contract": observation_contract}
+        if stage == "readiness":
+            return {
+                "readiness_status": "PASS",
+                "mode": "manuscript",
+                "checks": readiness_observation_checks,
+            }
+        return {}
+
     run_ids = {}
     completion_hashes = {}
     for index, scenario_id in enumerate(REQUIRED_V12_SCENARIO_IDS):
@@ -1258,19 +1373,12 @@ def test_manuscript_release_contract_requires_all_scenarios_and_registry_binding
         (generate / "manifest.json").write_text(
             json.dumps({"run_id": generation_run_id}), encoding="utf-8"
         )
-        if scenario_id == "primary_seed_202604":
-            for name in [
-                "patients.csv",
-                "providers.csv",
-                "provider_specialties.csv",
-                "episodes.csv",
-                "claims.csv",
-                "claim_diagnoses.csv",
-                "claim_procedures.csv",
-                "claim_drugs.csv",
-                "claim_dpc.csv",
-            ]:
-                (generate / name).write_text("id\n1\n", encoding="utf-8")
+        (generate / "generation_config.yaml").write_text(
+            generation_config_text,
+            encoding="utf-8",
+        )
+        for name, content in observation_tables.items():
+            (generate / name).write_text(content, encoding="utf-8")
         if scenario_id == "marginal_comparator_seed_202604":
             primary = output_root / "primary_seed_202604"
             primary_generation = primary / "generate"
@@ -1377,8 +1485,11 @@ def test_manuscript_release_contract_requires_all_scenarios_and_registry_binding
         fraud_dir = generate / "fraud_injected"
         fraud_dir.mkdir()
         (fraud_dir / "fraud_prevalence_reconciliation.json").write_text(
-            "{}", encoding="utf-8"
+            json.dumps({"observation_window_audit": observation_audit}),
+            encoding="utf-8",
         )
+        for name, content in observation_tables.items():
+            (fraud_dir / name).write_text(content, encoding="utf-8")
         (fraud_dir / "fraud_mechanism_reconciliation.csv").write_text(
             "metric,value\nx,0\n", encoding="utf-8"
         )
@@ -1404,7 +1515,16 @@ def test_manuscript_release_contract_requires_all_scenarios_and_registry_binding
         (features / "feature_lineage.csv").write_text(
             "feature,source\nx,test\n", encoding="utf-8"
         )
-        (model / "split_manifest.json").write_text("{}", encoding="utf-8")
+        (features / "feature_mart_claim_level.csv").write_text(
+            "claim_date\n"
+            f"{observation_start}\n"
+            f"{observation_end}\n",
+            encoding="utf-8",
+        )
+        (model / "split_manifest.json").write_text(
+            json.dumps({"boundaries": split_boundaries}),
+            encoding="utf-8",
+        )
         (model / "frozen_policy.json").write_text("{}", encoding="utf-8")
         (model / "resolved_ml_config.json").write_text("{}", encoding="utf-8")
         (model / "nested_cv_summary.csv").write_text(
@@ -1469,6 +1589,7 @@ def test_manuscript_release_contract_requires_all_scenarios_and_registry_binding
                         "status": "COMPLETE",
                         "input_fingerprint": "pending",
                         "output_hashes": _tree_hashes(scenario / stage),
+                        "result": stage_result(stage),
                     }
                 ),
                 encoding="utf-8",
@@ -1560,7 +1681,12 @@ def test_manuscript_release_contract_requires_all_scenarios_and_registry_binding
     configs = tmp_path / "configs"
     configs.mkdir()
     for name in REQUIRED_V12_CONFIG_NAMES:
-        (configs / name).write_text("version: v12\n", encoding="utf-8")
+        (configs / name).write_text(
+            generation_config_text
+            if name == "manuscript_generation_v12.yaml"
+            else "version: v12\n",
+            encoding="utf-8",
+        )
     (tmp_path / "README.md").write_text("# Release\n", encoding="utf-8")
     revision_work = tmp_path / "revision_work"
     revision_work.mkdir()
@@ -1639,6 +1765,7 @@ def test_manuscript_release_contract_requires_all_scenarios_and_registry_binding
                         "status": "COMPLETE",
                         "input_fingerprint": scenario_fingerprint,
                         "output_hashes": _tree_hashes(scenario / stage),
+                        "result": stage_result(stage),
                     }
                 ),
                 encoding="utf-8",
@@ -1872,7 +1999,12 @@ def test_manuscript_release_contract_requires_all_scenarios_and_registry_binding
                 }
             ):
                 source = configs / name
-                source.write_text("version: v12\n", encoding="utf-8")
+                source.write_text(
+                    generation_config_text
+                    if name == "manuscript_generation_v12.yaml"
+                    else "version: v12\n",
+                    encoding="utf-8",
+                )
                 artifacts.append(
                     {
                         "source_project_relative": source.relative_to(
@@ -2013,6 +2145,65 @@ def test_manuscript_release_contract_requires_all_scenarios_and_registry_binding
     with zipfile.ZipFile(tmp_path / "release.zip") as archive:
         public_payloads = {name: archive.read(name) for name in archive.namelist()}
     _validate_public_manuscript_payloads(public_payloads)
+
+    private_scenario = output_root / "primary_seed_202604"
+    private_model_checkpoint = private_scenario / "checkpoints" / "model.json"
+    private_completion = private_scenario / "scenario_completion.json"
+    original_model_checkpoint = private_model_checkpoint.read_bytes()
+    original_completion = private_completion.read_bytes()
+    tampered_model_checkpoint = json.loads(
+        original_model_checkpoint.decode("utf-8")
+    )
+    tampered_model_checkpoint["result"]["observation_window_contract"][
+        "final_test_end_date"
+    ] = "2025-04-01"
+    private_model_checkpoint.write_text(
+        json.dumps(tampered_model_checkpoint),
+        encoding="utf-8",
+    )
+    tampered_completion = json.loads(original_completion.decode("utf-8"))
+    tampered_completion["stage_checkpoint_sha256"]["model"] = _sha(
+        private_model_checkpoint
+    )
+    private_completion.write_text(json.dumps(tampered_completion), encoding="utf-8")
+    with pytest.raises(ValueError, match="Observation-window release evidence"):
+        _validate_release_scenario(private_scenario)
+    private_model_checkpoint.write_bytes(original_model_checkpoint)
+    private_completion.write_bytes(original_completion)
+
+    private_injected_claims = (
+        private_scenario / "generate" / "fraud_injected" / "claims.csv"
+    )
+    private_generate_checkpoint = private_scenario / "checkpoints" / "generate.json"
+    original_injected_claims = private_injected_claims.read_bytes()
+    original_generate_checkpoint = private_generate_checkpoint.read_bytes()
+    private_injected_claims.write_text(
+        "claim_id,claim_date\n"
+        f"CL1,{observation_start}\n"
+        "CL2,2025-04-01\n",
+        encoding="utf-8",
+    )
+    tampered_generate_checkpoint = json.loads(
+        original_generate_checkpoint.decode("utf-8")
+    )
+    tampered_generate_checkpoint["output_hashes"] = _tree_hashes(
+        private_scenario / "generate"
+    )
+    private_generate_checkpoint.write_text(
+        json.dumps(tampered_generate_checkpoint),
+        encoding="utf-8",
+    )
+    tampered_completion = json.loads(original_completion.decode("utf-8"))
+    tampered_completion["stage_checkpoint_sha256"]["generate"] = _sha(
+        private_generate_checkpoint
+    )
+    private_completion.write_text(json.dumps(tampered_completion), encoding="utf-8")
+    with pytest.raises(ValueError, match="Observation-window release evidence"):
+        _validate_release_scenario(private_scenario)
+    private_injected_claims.write_bytes(original_injected_claims)
+    private_generate_checkpoint.write_bytes(original_generate_checkpoint)
+    private_completion.write_bytes(original_completion)
+
     tampered_payloads = dict(public_payloads)
     public_assets = json.loads(
         tampered_payloads["manuscript_assets/manuscript_asset_manifest.json"].decode(
@@ -2032,6 +2223,110 @@ def test_manuscript_release_contract_requires_all_scenarios_and_registry_binding
         mutate(payload)
         forged[path] = json.dumps(payload).encode("utf-8")
         return forged
+
+    def tamper_public_shortened_tail():
+        forged = dict(public_payloads)
+        scenario_prefix = "scenarios/primary_seed_202604"
+        prevalence_path = (
+            f"{scenario_prefix}/generate/fraud_injected/"
+            "fraud_prevalence_reconciliation.json"
+        )
+        prevalence = json.loads(forged[prevalence_path].decode("utf-8"))
+        prevalence["observation_window_audit"]["final_claim_date_max"] = (
+            "2025-03-30"
+        )
+        forged[prevalence_path] = json.dumps(prevalence).encode("utf-8")
+        split_path = f"{scenario_prefix}/model/split_manifest.json"
+        split = json.loads(forged[split_path].decode("utf-8"))
+        split["boundaries"]["final_test_end"] = "2025-03-30"
+        forged[split_path] = json.dumps(split).encode("utf-8")
+        checkpoint_path = f"{scenario_prefix}/checkpoints/model.json"
+        checkpoint = json.loads(forged[checkpoint_path].decode("utf-8"))
+        contract = checkpoint["result"]["observation_window_contract"]
+        contract["feature_mart_end_date"] = "2025-03-30"
+        contract["final_test_end_date"] = "2025-03-30"
+        forged[checkpoint_path] = json.dumps(checkpoint).encode("utf-8")
+        return forged
+
+    def tamper_public_head_gap():
+        forged = dict(public_payloads)
+        scenario_prefix = "scenarios/primary_seed_202604"
+        prevalence_path = (
+            f"{scenario_prefix}/generate/fraud_injected/"
+            "fraud_prevalence_reconciliation.json"
+        )
+        prevalence = json.loads(forged[prevalence_path].decode("utf-8"))
+        audit = prevalence["observation_window_audit"]
+        audit["clean_observed_start_date"] = "2024-04-03"
+        audit["final_claim_date_min"] = "2024-04-03"
+        forged[prevalence_path] = json.dumps(prevalence).encode("utf-8")
+        split_path = f"{scenario_prefix}/model/split_manifest.json"
+        split = json.loads(forged[split_path].decode("utf-8"))
+        split["boundaries"]["train_end"] = "2024-04-02"
+        forged[split_path] = json.dumps(split).encode("utf-8")
+        checkpoint_path = f"{scenario_prefix}/checkpoints/model.json"
+        checkpoint = json.loads(forged[checkpoint_path].decode("utf-8"))
+        checkpoint["result"]["observation_window_contract"][
+            "feature_mart_start_date"
+        ] = "2024-04-03"
+        forged[checkpoint_path] = json.dumps(checkpoint).encode("utf-8")
+        return forged
+
+    with pytest.raises(ValueError, match="Observation-window release evidence"):
+        _validate_public_manuscript_payloads(tamper_public_shortened_tail())
+
+    with pytest.raises(ValueError, match="Observation-window release evidence"):
+        _validate_public_manuscript_payloads(tamper_public_head_gap())
+
+    with pytest.raises(ValueError, match="Observation-window release evidence"):
+        _validate_public_manuscript_payloads(
+            tamper_public_json(
+                "scenarios/primary_seed_202604/generate/fraud_injected/"
+                "fraud_prevalence_reconciliation.json",
+                lambda payload: payload["observation_window_audit"].update(
+                    {"boundary_semantics": "forged but nonempty semantics"}
+                ),
+            )
+        )
+
+    with pytest.raises(ValueError, match="Observation-window release evidence"):
+        _validate_public_manuscript_payloads(
+            tamper_public_json(
+                "scenarios/primary_seed_202604/checkpoints/model.json",
+                lambda payload: payload["result"][
+                    "observation_window_contract"
+                ].update({"unexpected_field": "forged"}),
+            )
+        )
+
+    with pytest.raises(ValueError, match="Observation-window release evidence"):
+        _validate_public_manuscript_payloads(
+            tamper_public_json(
+                "scenarios/primary_seed_202604/checkpoints/model.json",
+                lambda payload: payload["result"]["observation_window_contract"].update(
+                    {"final_test_end_date": "2025-04-01"}
+                ),
+            )
+        )
+    with pytest.raises(ValueError, match="Observation-window release evidence"):
+        _validate_public_manuscript_payloads(
+            tamper_public_json(
+                "scenarios/primary_seed_202604/generate/fraud_injected/"
+                "fraud_prevalence_reconciliation.json",
+                lambda payload: payload["observation_window_audit"][
+                    "out_of_window_counts"
+                ].pop("claim_dpc.discharge_date"),
+            )
+        )
+    with pytest.raises(ValueError, match="Observation-window release evidence"):
+        _validate_public_manuscript_payloads(
+            tamper_public_json(
+                "scenarios/primary_seed_202604/checkpoints/readiness.json",
+                lambda payload: payload["result"].update(
+                    {"readiness_status": "FAIL"}
+                ),
+            )
+        )
 
     with pytest.raises(ValueError, match="Public scenario identity is invalid"):
         _validate_public_manuscript_payloads(

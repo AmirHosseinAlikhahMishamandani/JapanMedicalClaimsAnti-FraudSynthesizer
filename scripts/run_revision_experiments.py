@@ -17,6 +17,8 @@ import subprocess
 import sys
 import time
 
+import pandas as pd
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
@@ -95,6 +97,217 @@ COMPARATOR_GENERATION_SEED_OFFSETS = {
     "fraud_injection": 8,
     "marginal_relation_permutation": 90,
 }
+OBSERVATION_WINDOW_AUDIT_KEYS = frozenset(
+    {
+        "claims.claim_date",
+        "episodes.episode_start_date",
+        "episodes.episode_end_date",
+        "episodes.start_date",
+        "episodes.end_date",
+        "claim_diagnoses.onset_date",
+        "claim_procedures.service_date",
+        "claim_drugs.prescription_date",
+        "claim_dpc.admission_date",
+        "claim_dpc.discharge_date",
+    }
+)
+OBSERVATION_WINDOW_AUDIT_FIELDS = frozenset(
+    {
+        "configured_start_date",
+        "configured_end_date",
+        "clean_observed_start_date",
+        "clean_observed_end_date",
+        "final_claim_date_min",
+        "final_claim_date_max",
+        "out_of_window_counts",
+        "status",
+        "boundary_semantics",
+    }
+)
+OBSERVATION_WINDOW_BOUNDARY_SEMANTICS = (
+    "All injected claim and service dates remain within the configured generation "
+    "window; manuscript runs additionally require clean claim support on the "
+    "configured end date."
+)
+FROZEN_SPLIT_BOUNDARY_NAMES = (
+    "train_end",
+    "calibration_start",
+    "calibration_end",
+    "final_test_start",
+    "final_test_end",
+)
+
+
+def _observation_contract_date(value: object, field: str) -> pd.Timestamp:
+    if not isinstance(value, str) or len(value) != 10:
+        raise RuntimeError(
+            f"Observation-window evidence has an invalid ISO date for {field}."
+        )
+    try:
+        parsed = pd.Timestamp(value)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError(
+            f"Observation-window evidence has an invalid ISO date for {field}."
+        ) from exc
+    if parsed.strftime("%Y-%m-%d") != value:
+        raise RuntimeError(
+            f"Observation-window evidence has an invalid ISO date for {field}."
+        )
+    return parsed.normalize()
+
+
+def _read_observation_json_mapping(path: Path, label: str) -> dict[str, object]:
+    if not path.is_file():
+        raise RuntimeError(f"Missing {label}: {path}")
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"The {label} is not valid JSON: {path}") from exc
+    if not isinstance(payload, dict):
+        raise RuntimeError(f"The {label} must contain a JSON object: {path}")
+    return payload
+
+
+def _validate_model_observation_contract(
+    feature_mart: Path,
+    generation_config_path: Path,
+    *,
+    prevalence_reconciliation_path: Path | None = None,
+    split_manifest_path: Path | None = None,
+) -> dict[str, str]:
+    """Bind generator, feature-mart, and frozen-split temporal evidence."""
+
+    try:
+        generation = GenerationConfig.from_yaml(generation_config_path)
+        frame = pd.read_csv(feature_mart, usecols=["claim_date"], low_memory=False)
+    except Exception as exc:
+        raise RuntimeError(
+            "The generation configuration and claim-level feature mart must be readable."
+        ) from exc
+    dates = pd.to_datetime(frame["claim_date"], errors="coerce").dt.normalize()
+    if frame.empty or dates.isna().any():
+        raise RuntimeError(
+            "The claim-level feature mart must contain valid claim_date values."
+        )
+    configured_start = pd.Timestamp(generation.start_date).normalize()
+    configured_end = pd.Timestamp(generation.end_date).normalize()
+    observed_start = pd.Timestamp(dates.min())
+    observed_end = pd.Timestamp(dates.max())
+    if observed_start < configured_start or observed_end > configured_end:
+        raise RuntimeError(
+            "The claim-level feature mart exceeds the configured generation observation window: "
+            f"observed={observed_start.date()}..{observed_end.date()}, "
+            f"configured={configured_start.date()}..{configured_end.date()}."
+        )
+    if observed_end != configured_end:
+        raise RuntimeError(
+            "The manuscript claim-level feature mart must support the configured "
+            f"generation end date {configured_end.date()}; observed end is "
+            f"{observed_end.date()}."
+        )
+
+    prevalence_path = prevalence_reconciliation_path or (
+        generation_config_path.parent
+        / "fraud_injected"
+        / "fraud_prevalence_reconciliation.json"
+    )
+    prevalence = _read_observation_json_mapping(
+        prevalence_path,
+        "fraud prevalence reconciliation",
+    )
+    audit = prevalence.get("observation_window_audit")
+    if not isinstance(audit, dict) or set(audit) != OBSERVATION_WINDOW_AUDIT_FIELDS:
+        raise RuntimeError(
+            "The fraud prevalence observation-window audit has an invalid schema."
+        )
+    if audit.get("status") != "PASS":
+        raise RuntimeError(
+            "The fraud prevalence observation-window audit must have PASS status."
+        )
+    if audit.get("boundary_semantics") != OBSERVATION_WINDOW_BOUNDARY_SEMANTICS:
+        raise RuntimeError(
+            "The fraud prevalence observation-window audit has unexpected boundary semantics."
+        )
+    counts = audit.get("out_of_window_counts")
+    if (
+        not isinstance(counts, dict)
+        or set(counts) != OBSERVATION_WINDOW_AUDIT_KEYS
+        or any(type(value) is not int or value != 0 for value in counts.values())
+    ):
+        raise RuntimeError(
+            "The fraud prevalence observation-window audit must contain the exact "
+            "ten zero out-of-window counts."
+        )
+    audit_dates = {
+        field: _observation_contract_date(audit.get(field), field)
+        for field in [
+            "configured_start_date",
+            "configured_end_date",
+            "clean_observed_start_date",
+            "clean_observed_end_date",
+            "final_claim_date_min",
+            "final_claim_date_max",
+        ]
+    }
+    if (
+        audit_dates["configured_start_date"] != configured_start
+        or audit_dates["configured_end_date"] != configured_end
+        or audit_dates["clean_observed_start_date"] < configured_start
+        or audit_dates["clean_observed_end_date"] != configured_end
+        or audit_dates["final_claim_date_min"]
+        != audit_dates["clean_observed_start_date"]
+        or audit_dates["final_claim_date_max"]
+        != audit_dates["clean_observed_end_date"]
+        or observed_start != audit_dates["final_claim_date_min"]
+        or observed_end != audit_dates["final_claim_date_max"]
+    ):
+        raise RuntimeError(
+            "The generation configuration, clean/final fraud audit, and feature-mart "
+            "observation bounds do not reconcile."
+        )
+    result = {
+        "configured_start_date": configured_start.strftime("%Y-%m-%d"),
+        "configured_end_date": configured_end.strftime("%Y-%m-%d"),
+        "feature_mart_start_date": observed_start.strftime("%Y-%m-%d"),
+        "feature_mart_end_date": observed_end.strftime("%Y-%m-%d"),
+        "status": "PASS",
+    }
+    if split_manifest_path is not None:
+        split = _read_observation_json_mapping(
+            split_manifest_path,
+            "frozen split manifest",
+        )
+        boundaries = split.get("boundaries")
+        if not isinstance(boundaries, dict) or set(boundaries) != set(
+            FROZEN_SPLIT_BOUNDARY_NAMES
+        ):
+            raise RuntimeError(
+                "The frozen split manifest must contain the exact five-boundary schema."
+            )
+        parsed_boundaries = [
+            _observation_contract_date(boundaries.get(name), f"split.{name}")
+            for name in FROZEN_SPLIT_BOUNDARY_NAMES
+        ]
+        final_end = parsed_boundaries[-1]
+        if (
+            not all(
+                earlier < later
+                for earlier, later in zip(
+                    parsed_boundaries,
+                    parsed_boundaries[1:],
+                )
+            )
+            or parsed_boundaries[0] < observed_start
+            or final_end != observed_end
+            or final_end > configured_end
+        ):
+            raise RuntimeError(
+                "The frozen split boundaries must be strictly ordered within the "
+                "feature-mart observation window, and the final-test interval must "
+                "end at the feature-mart maximum."
+            )
+        result["final_test_end_date"] = final_end.strftime("%Y-%m-%d")
+    return result
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -244,6 +457,13 @@ def _stage_specs(project_root: Path) -> list[StageSpec]:
         feature_mart = (
             context.completed_stage_dirs["features"] / "feature_mart_claim_level.csv"
         )
+        generation_config_path = (
+            context.completed_stage_dirs["generate"] / "generation_config.yaml"
+        )
+        _validate_model_observation_contract(
+            feature_mart,
+            generation_config_path,
+        )
         config = replace(ml_base, random_seed=context.scenario.seed)
         config.to_yaml(context.staging_dir / "resolved_ml_config.yaml")
         manifest = run_experiment(
@@ -254,8 +474,14 @@ def _stage_specs(project_root: Path) -> list[StageSpec]:
             / "checkpoints"
             / "final_test_access.json",
         )
+        temporal_contract = _validate_model_observation_contract(
+            feature_mart,
+            generation_config_path,
+            split_manifest_path=context.staging_dir / "split_manifest.json",
+        )
         return {
             "experiment_manifest": manifest,
+            "observation_window_contract": temporal_contract,
             "output_size_bytes": _directory_size(context.staging_dir),
         }
 
@@ -328,6 +554,31 @@ def _stage_specs(project_root: Path) -> list[StageSpec]:
     ]
 
 
+def _bound_comparator_generation_config(
+    project_root: Path,
+    primary_generation: Path,
+) -> GenerationConfig:
+    project_generation = GenerationConfig.from_yaml(
+        project_root / "configs" / "manuscript_generation_v12.yaml"
+    )
+    source_config_path = primary_generation / "generation_config.yaml"
+    try:
+        source_generation = GenerationConfig.from_yaml(source_config_path)
+    except Exception as exc:
+        raise RuntimeError(
+            "The cryptographically bound primary generation configuration is unreadable."
+        ) from exc
+    if (
+        source_generation.start_date != project_generation.start_date
+        or source_generation.end_date != project_generation.end_date
+    ):
+        raise RuntimeError(
+            "The bound primary generation observation window does not match the "
+            "project v12 manuscript generation configuration."
+        )
+    return source_generation
+
+
 def _comparator_stage_specs(project_root: Path, output_root: Path) -> list[StageSpec]:
     """Run the controlled marginal baseline through the identical fraud/ML protocol."""
 
@@ -341,6 +592,10 @@ def _comparator_stage_specs(project_root: Path, output_root: Path) -> list[Stage
         primary_binding,
     )
     primary_generation = output_root / "primary_seed_202604" / "generate"
+    generation_base = _bound_comparator_generation_config(
+        project_root,
+        primary_generation,
+    )
 
     def generate(context):
         if _validated_primary_source_binding(output_root) != primary_binding:
@@ -377,7 +632,12 @@ def _comparator_stage_specs(project_root: Path, output_root: Path) -> list[Stage
         )
         FraudInjectionEngine(
             context.staging_dir,
-            config=_fraud_injection_config_from_v2(fraud, n_claims),
+            config=_fraud_injection_config_from_v2(
+                fraud,
+                n_claims,
+                observation_start_date=generation_base.start_date,
+                observation_end_date=generation_base.end_date,
+            ),
         ).generate()
         target = context.staging_dir / "fraud_injected"
         clean_target = context.staging_dir / "clean"
@@ -487,9 +747,7 @@ def _comparator_stage_specs(project_root: Path, output_root: Path) -> list[Stage
             json.dumps(performance, ensure_ascii=False, indent=2), encoding="utf-8"
         )
         generation_config = replace(
-            GenerationConfig.from_yaml(
-                project_root / "configs" / "manuscript_generation_v12.yaml"
-            ),
+            generation_base,
             n_patients=context.scenario.n_patients,
             n_episodes=context.scenario.n_episodes,
             seed=context.scenario.seed,
@@ -530,6 +788,13 @@ def _comparator_stage_specs(project_root: Path, output_root: Path) -> list[Stage
         feature_mart = (
             context.completed_stage_dirs["features"] / "feature_mart_claim_level.csv"
         )
+        generation_config_path = (
+            context.completed_stage_dirs["generate"] / "generation_config.yaml"
+        )
+        _validate_model_observation_contract(
+            feature_mart,
+            generation_config_path,
+        )
         config = replace(ml_base, random_seed=context.scenario.seed)
         config.to_yaml(context.staging_dir / "resolved_ml_config.yaml")
         manifest = run_experiment(
@@ -540,8 +805,14 @@ def _comparator_stage_specs(project_root: Path, output_root: Path) -> list[Stage
             / "checkpoints"
             / "final_test_access.json",
         )
+        temporal_contract = _validate_model_observation_contract(
+            feature_mart,
+            generation_config_path,
+            split_manifest_path=context.staging_dir / "split_manifest.json",
+        )
         return {
             "experiment_manifest": manifest,
+            "observation_window_contract": temporal_contract,
             "output_size_bytes": _directory_size(context.staging_dir),
         }
 

@@ -37,11 +37,11 @@ def _write_minimal_clean_run(destination):
     diagnosis_rows = []
     procedure_rows = []
     patient_rows = []
-    for index in range(1, 5):
+    claim_dates = ["2026-01-01", "2026-04-01", "2026-07-01", "2026-12-01"]
+    for index, claim_date in enumerate(claim_dates, start=1):
         patient_id = f"P{index}"
         episode_id = f"E{index}"
         claim_id = f"CL{index:010d}"
-        claim_date = f"2026-01-{index:02d}"
         patient_rows.append({"patient_id": patient_id, "birth_year": 1990})
         episode_rows.append(
             {
@@ -183,6 +183,613 @@ def v12_excessive_run(tmp_path_factory):
     return run_dir
 
 
+@pytest.mark.parametrize(
+    (
+        "mechanism_counts",
+        "expected_mechanism",
+        "expected_subtype",
+        "expected_skip_reason",
+    ),
+    [
+        (
+            {"duplicate_billing_count": 3},
+            "duplicate_billing",
+            "adjacent_month_duplicate",
+            "adjacent_month_service_date_outside_clean_observation_window",
+        ),
+        (
+            {"duplicate_near_claim_count": 2},
+            "duplicate_near_claim",
+            "near_duplicate_claim",
+            "shifted_claim_date_outside_clean_observation_window",
+        ),
+        (
+            {"drug_overprescribing_count": 3},
+            "drug_overprescribing",
+            "early_refill",
+            "early_refill_date_outside_clean_observation_window",
+        ),
+        (
+            {"provider_collusion_count": 1},
+            "provider_collusion",
+            "shared_patient_cluster",
+            "shifted_claim_date_outside_clean_observation_window",
+        ),
+    ],
+)
+def test_shifted_fraud_events_stay_within_clean_observation_window(
+    tmp_path,
+    monkeypatch,
+    mechanism_counts,
+    expected_mechanism,
+    expected_subtype,
+    expected_skip_reason,
+):
+    _write_minimal_clean_run(tmp_path)
+    providers = pd.DataFrame(
+        [
+            {
+                "provider_id": provider_id,
+                "prefecture": "Tokyo",
+                "provider_risk_score": risk,
+            }
+            for provider_id, risk in [("H1", 0.5), ("H2", 0.4), ("H3", 0.3)]
+        ]
+    )
+    providers.to_csv(tmp_path / "providers.csv", index=False)
+    pd.DataFrame(
+        [
+            {"provider_id": provider_id, "specialty": "internal_medicine"}
+            for provider_id in providers["provider_id"]
+        ]
+    ).to_csv(tmp_path / "provider_specialties.csv", index=False)
+    episodes = pd.read_csv(tmp_path / "episodes.csv")
+    episodes["start_date"] = episodes["episode_start_date"]
+    episodes["end_date"] = episodes["episode_end_date"]
+    episodes["duration_days"] = 0
+    episodes.to_csv(tmp_path / "episodes.csv", index=False)
+
+    date_priority_by_mechanism = {
+        "duplicate_billing": {
+            "2026-01-01": 0,
+            "2026-04-01": 1,
+            "2026-12-01": 2,
+            "2026-07-01": 3,
+        },
+        "duplicate_near_claim": {
+            "2026-12-01": 0,
+            "2026-07-01": 1,
+            "2026-04-01": 2,
+            "2026-01-01": 3,
+        },
+        "drug_overprescribing": {
+            "2026-01-01": 0,
+            "2026-12-01": 1,
+            "2026-07-01": 2,
+            "2026-04-01": 3,
+        },
+    }
+
+    def sample_with_boundary_candidate(self, frame, n):
+        if frame.empty or int(n) <= 0:
+            return frame.head(0)
+        date_column = next(
+            (
+                column
+                for column in ("service_date", "claim_date", "prescription_date")
+                if column in frame.columns
+            ),
+            None,
+        )
+        priority = date_priority_by_mechanism.get(expected_mechanism, {})
+        if date_column is not None and priority:
+            ordered = frame.assign(
+                _test_priority=frame[date_column].astype(str).map(priority).fillna(99)
+            ).sort_values("_test_priority", kind="stable")
+            return ordered.drop(columns=["_test_priority"]).head(
+                min(int(n), len(ordered))
+            ).copy()
+        return frame.head(min(int(n), len(frame))).copy()
+
+    monkeypatch.setattr(FraudInjectionEngine, "_sample", sample_with_boundary_candidate)
+
+    if expected_mechanism == "provider_collusion":
+        claims = pd.read_csv(tmp_path / "claims.csv")
+        claims.sort_values("claim_date", ascending=False, kind="stable").to_csv(
+            tmp_path / "claims.csv",
+            index=False,
+        )
+    if expected_mechanism == "drug_overprescribing":
+        claims = pd.read_csv(tmp_path / "claims.csv")
+        claims["drug_points"] = 10.0
+        claims["total_points"] = 40.0
+        claims["total_cost_yen"] = 400
+        claims["total_yen"] = 400
+        claims.to_csv(tmp_path / "claims.csv", index=False)
+        pd.DataFrame(
+            [
+                {
+                    "claim_drug_id": f"CDR{index:012d}",
+                    "claim_id": row.claim_id,
+                    "patient_id": row.patient_id,
+                    "provider_id": row.provider_id,
+                    "drug_code": f"DRUG{index}",
+                    "drug_name_ja": "試験薬",
+                    "drug_name_en": "Test drug",
+                    "drug_class": "analgesic",
+                    "therapeutic_class": "pain",
+                    "route": "oral",
+                    "days_supply": 30,
+                    "quantity": 2,
+                    "points_per_unit": 5.0,
+                    "total_points": 10.0,
+                    "prescription_date": row.claim_date,
+                }
+                for index, row in enumerate(claims.itertuples(index=False), start=1)
+            ]
+        ).to_csv(tmp_path / "claim_drugs.csv", index=False)
+
+    FraudInjectionEngine(
+        tmp_path,
+        config=_only_mechanism(**mechanism_counts),
+    ).generate()
+
+    clean_claims = pd.read_csv(tmp_path / "clean" / "claims.csv")
+    start = pd.to_datetime(clean_claims["claim_date"]).min()
+    end = pd.to_datetime(clean_claims["claim_date"]).max()
+    date_columns = {
+        "claims": ["claim_date"],
+        "episodes": ["episode_start_date", "episode_end_date"],
+        "claim_procedures": ["service_date"],
+        "claim_drugs": ["prescription_date"],
+        "claim_dpc": ["admission_date", "discharge_date"],
+    }
+    for table_name, columns in date_columns.items():
+        table = pd.read_csv(tmp_path / "fraud_injected" / f"{table_name}.csv")
+        for column in columns:
+            if table.empty or column not in table.columns:
+                continue
+            dates = pd.to_datetime(table[column], errors="coerce")
+            assert dates.notna().all()
+            assert dates.between(start, end).all()
+
+    labels = pd.read_csv(tmp_path / "fraud_labels.csv")
+    assert labels["fraud_mechanism"].astype(str).eq(expected_mechanism).any()
+    assert labels["fraud_subtype"].astype(str).eq(expected_subtype).any()
+    candidate_audit = pd.read_csv(tmp_path / "fraud_candidate_audit.csv")
+    assert candidate_audit["skip_reason"].astype(str).eq(
+        expected_skip_reason
+    ).any()
+    if expected_mechanism == "duplicate_billing":
+        duplicate_labels = labels[
+            labels["fraud_mechanism"].astype(str).eq("duplicate_billing")
+        ]
+        assert len(duplicate_labels) == 3
+        assert duplicate_labels["fraud_subtype"].value_counts().to_dict() == {
+            "exact_duplicate": 1,
+            "same_family_duplicate": 1,
+            "adjacent_month_duplicate": 1,
+        }
+        adjacent = duplicate_labels[
+            duplicate_labels["fraud_subtype"]
+            .astype(str)
+            .eq("adjacent_month_duplicate")
+        ].iloc[0]
+        assert int(adjacent["inserted_claim_flag"]) == 1
+        assert adjacent["requested_unit_definition"] == (
+            "claim_procedure_mutation_event"
+        )
+        assert str(adjacent["source_claim_id"]) != str(adjacent["claim_id"])
+        procedures = pd.read_csv(
+            tmp_path / "fraud_injected" / "claim_procedures.csv"
+        )
+        claims = pd.read_csv(tmp_path / "fraud_injected" / "claims.csv")
+        episodes = pd.read_csv(tmp_path / "fraud_injected" / "episodes.csv")
+        procedure = procedures[
+            procedures["claim_procedure_id"].astype(str)
+            == str(adjacent["evidence_key"])
+        ].iloc[0]
+        parent = claims[
+            claims["claim_id"].astype(str) == str(procedure["claim_id"])
+        ].iloc[0]
+        assert str(parent["claim_id"]) == str(adjacent["claim_id"])
+        assert float(parent["base_points"]) == 0.0
+        assert float(adjacent["independently_recomputed_delta_points"]) == float(
+            procedure["total_points"]
+        )
+        assert float(adjacent["fraud_amount_points"]) == float(
+            procedure["total_points"]
+        )
+        assert pd.Timestamp(parent["claim_date"]) == pd.Timestamp(
+            procedure["service_date"]
+        )
+        inserted_procedures = procedures[
+            procedures["claim_id"].astype(str).eq(str(parent["claim_id"]))
+        ]
+        assert len(inserted_procedures) == 1
+        clean_procedures = pd.read_csv(
+            tmp_path / "clean" / "claim_procedures.csv"
+        )
+        source_procedure = clean_procedures[
+            clean_procedures["claim_id"].astype(str).eq(
+                str(adjacent["source_claim_id"])
+            )
+        ].iloc[0]
+        assert pd.Timestamp(procedure["service_date"]) == (
+            pd.Timestamp(source_procedure["service_date"])
+            + pd.DateOffset(months=1)
+        )
+        diagnoses = pd.read_csv(
+            tmp_path / "fraud_injected" / "claim_diagnoses.csv"
+        )
+        inserted_diagnoses = diagnoses[
+            diagnoses["claim_id"].astype(str).eq(str(parent["claim_id"]))
+        ]
+        assert not inserted_diagnoses.empty
+        assert int(
+            inserted_diagnoses["diagnosis_role"]
+            .astype(str)
+            .str.upper()
+            .eq("PRIMARY")
+            .sum()
+        ) == 1
+        episode = episodes[
+            episodes["episode_id"].astype(str) == str(parent["episode_id"])
+        ].iloc[0]
+        service_date = pd.Timestamp(procedure["service_date"])
+        assert pd.Timestamp(episode["episode_start_date"]) == service_date
+        assert pd.Timestamp(episode["episode_end_date"]) == service_date
+        assert episode["end_date"] == episode["episode_end_date"]
+        assert episode["start_date"] == episode["episode_start_date"]
+        assert int(episode["duration_days"]) == 0
+    prevalence = json.loads(
+        (tmp_path / "fraud_prevalence_reconciliation.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    audit = prevalence["observation_window_audit"]
+    assert audit["status"] == "PASS"
+    assert all(value == 0 for value in audit["out_of_window_counts"].values())
+    assert audit["final_claim_date_max"] == end.strftime("%Y-%m-%d")
+
+
+@pytest.mark.parametrize(
+    ("table_name", "column"),
+    [
+        ("claims", "claim_date"),
+        ("episodes", "episode_start_date"),
+        ("episodes", "episode_end_date"),
+        ("episodes", "start_date"),
+        ("episodes", "end_date"),
+        ("claim_diagnoses", "onset_date"),
+        ("claim_procedures", "service_date"),
+        ("claim_drugs", "prescription_date"),
+        ("claim_dpc", "admission_date"),
+        ("claim_dpc", "discharge_date"),
+    ],
+)
+def test_observation_window_validator_fails_closed_for_every_service_date(
+    table_name,
+    column,
+):
+    engine = FraudInjectionEngine.__new__(FraudInjectionEngine)
+    engine._observation_start = pd.Timestamp("2026-01-01")
+    engine._observation_end = pd.Timestamp("2026-12-01")
+    tables = {table_name: pd.DataFrame([{column: "2026-12-02"}])}
+
+    with pytest.raises(ValueError, match="outside the clean observation window"):
+        engine._validate_observation_window(tables, scope="test")
+
+
+def test_observation_window_counts_retain_empty_required_date_columns():
+    engine = FraudInjectionEngine.__new__(FraudInjectionEngine)
+    engine._observation_start = pd.Timestamp("2026-01-01")
+    engine._observation_end = pd.Timestamp("2026-12-01")
+    tables = {
+        "claims": pd.DataFrame(columns=["claim_date"]),
+        "episodes": pd.DataFrame(
+            columns=[
+                "episode_start_date",
+                "episode_end_date",
+                "start_date",
+                "end_date",
+            ]
+        ),
+        "claim_diagnoses": pd.DataFrame(columns=["onset_date"]),
+        "claim_procedures": pd.DataFrame(columns=["service_date"]),
+        "claim_drugs": pd.DataFrame(columns=["prescription_date"]),
+        "claim_dpc": pd.DataFrame(columns=["admission_date", "discharge_date"]),
+    }
+
+    counts = engine._observation_window_counts(tables)
+
+    assert set(counts) == {
+        f"{table_name}.{column}"
+        for table_name, column, _ in engine._observation_date_specs()
+    }
+    assert all(value == 0 for value in counts.values())
+
+
+def test_episode_alias_and_duration_consistency_fails_closed():
+    tables = {
+        "episodes": pd.DataFrame(
+            [
+                {
+                    "episode_start_date": "2026-01-01",
+                    "episode_end_date": "2026-01-10",
+                    "start_date": "2026-01-01",
+                    "end_date": "2026-01-09",
+                    "duration_days": 9,
+                }
+            ]
+        )
+    }
+
+    with pytest.raises(ValueError, match="episode date alias inconsistent"):
+        FraudInjectionEngine._validate_episode_date_consistency(
+            tables,
+            scope="test",
+        )
+
+
+def test_episode_duration_consistency_fails_closed_independently_of_aliases():
+    tables = {
+        "episodes": pd.DataFrame(
+            [
+                {
+                    "episode_start_date": "2026-01-01",
+                    "episode_end_date": "2026-01-10",
+                    "start_date": "2026-01-01",
+                    "end_date": "2026-01-10",
+                    "duration_days": 8,
+                }
+            ]
+        )
+    }
+
+    with pytest.raises(ValueError, match="duration_days inconsistent"):
+        FraudInjectionEngine._validate_episode_date_consistency(
+            tables,
+            scope="test",
+        )
+
+
+def test_procedure_service_date_must_fall_within_parent_episode():
+    tables = {
+        "claims": pd.DataFrame(
+            [
+                {
+                    "claim_id": "CL1",
+                    "episode_id": "E1",
+                    "claim_date": "2026-01-10",
+                }
+            ]
+        ),
+        "episodes": pd.DataFrame(
+            [
+                {
+                    "episode_id": "E1",
+                    "episode_start_date": "2026-01-01",
+                    "episode_end_date": "2026-01-10",
+                }
+            ]
+        ),
+        "claim_procedures": pd.DataFrame(
+            [{"claim_id": "CL1", "service_date": "2026-01-11"}]
+        ),
+    }
+
+    with pytest.raises(ValueError, match="outside their parent episode"):
+        FraudInjectionEngine._validate_procedure_service_dates_within_episode(
+            tables,
+            scope="test",
+        )
+
+
+def test_procedure_service_date_must_equal_parent_claim_date():
+    tables = {
+        "claims": pd.DataFrame(
+            [
+                {
+                    "claim_id": "CL1",
+                    "episode_id": "E1",
+                    "claim_date": "2026-01-05",
+                }
+            ]
+        ),
+        "episodes": pd.DataFrame(
+            [
+                {
+                    "episode_id": "E1",
+                    "episode_start_date": "2026-01-01",
+                    "episode_end_date": "2026-01-10",
+                }
+            ]
+        ),
+        "claim_procedures": pd.DataFrame(
+            [{"claim_id": "CL1", "service_date": "2026-01-06"}]
+        ),
+    }
+
+    with pytest.raises(ValueError, match="different from their parent claims.claim_date"):
+        FraudInjectionEngine._validate_procedure_service_dates_within_episode(
+            tables,
+            scope="test",
+        )
+
+
+def test_drug_prescription_date_must_equal_parent_claim_date():
+    tables = {
+        "claims": pd.DataFrame(
+            [{"claim_id": "CL1", "claim_date": "2026-01-05"}]
+        ),
+        "claim_drugs": pd.DataFrame(
+            [{"claim_id": "CL1", "prescription_date": "2026-01-06"}]
+        ),
+    }
+
+    with pytest.raises(ValueError, match="different from their parent claims.claim_date"):
+        FraudInjectionEngine._validate_drug_prescription_dates_match_claims(
+            tables,
+            scope="test",
+        )
+
+
+def test_temporal_row_indexes_support_constant_time_parent_extension():
+    engine = FraudInjectionEngine.__new__(FraudInjectionEngine)
+    tables = {
+        "claims": pd.DataFrame(
+            [
+                {
+                    "claim_id": "CL1",
+                    "episode_id": "E1",
+                    "claim_date": "2026-01-05",
+                }
+            ],
+            index=[17],
+        ),
+        "episodes": pd.DataFrame(
+            [
+                {
+                    "episode_id": "E1",
+                    "episode_start_date": "2026-01-01",
+                    "episode_end_date": "2026-01-05",
+                    "end_date": "2026-01-05",
+                    "duration_days": 4,
+                }
+            ],
+            index=[23],
+        ),
+    }
+
+    engine._initialize_temporal_row_indexes(tables)
+
+    assert engine._claim_row_index == {"CL1": 17}
+    assert engine._episode_row_index == {"E1": 23}
+    assert engine._claim_row_by_id(tables, "CL1")["episode_id"] == "E1"
+    engine._extend_episode_to_claim_date(tables, "E1", pd.Timestamp("2026-01-10"))
+    episode = tables["episodes"].loc[23]
+    assert episode["episode_end_date"] == "2026-01-10"
+    assert episode["end_date"] == "2026-01-10"
+    assert int(episode["duration_days"]) == 9
+
+
+def test_phantom_billing_uses_only_pristine_clean_sources(tmp_path, monkeypatch):
+    _write_minimal_clean_run(tmp_path)
+
+    def sample_newest_claim_first(self, frame, n):
+        ordered = (
+            frame.sort_values("claim_id", ascending=False)
+            if "claim_id" in frame.columns
+            else frame
+        )
+        return ordered.head(min(int(n), len(ordered))).copy()
+
+    monkeypatch.setattr(FraudInjectionEngine, "_sample", sample_newest_claim_first)
+    FraudInjectionEngine(
+        tmp_path,
+        config=_only_mechanism(
+            duplicate_near_claim_count=1,
+            phantom_billing_count=1,
+        ),
+    ).generate()
+
+    clean_ids = set(
+        pd.read_csv(tmp_path / "clean" / "claims.csv")["claim_id"].astype(str)
+    )
+    labels = pd.read_csv(tmp_path / "fraud_labels.csv")
+    phantom = labels[
+        labels["fraud_mechanism"].astype(str).eq("phantom_billing")
+    ]
+    assert len(phantom) == 1
+    phantom_source = str(phantom.iloc[0]["source_claim_id"])
+    assert phantom_source in clean_ids
+    assert phantom_source not in set(labels["claim_id"].astype(str))
+
+
+def test_phantom_uses_clean_procedure_snapshot_and_synchronizes_episode_dates(
+    tmp_path,
+    monkeypatch,
+):
+    _write_minimal_clean_run(tmp_path)
+    episodes = pd.read_csv(tmp_path / "episodes.csv")
+    episodes["start_date"] = episodes["episode_start_date"]
+    episodes["end_date"] = episodes["episode_end_date"]
+    episodes["duration_days"] = 0
+    source_episode = episodes["episode_id"].astype(str).eq("E2")
+    episodes.loc[source_episode, "episode_start_date"] = "2026-03-25"
+    episodes.loc[source_episode, "episode_end_date"] = "2026-04-10"
+    episodes.loc[source_episode, "start_date"] = "2026-03-25"
+    episodes.loc[source_episode, "end_date"] = "2026-04-10"
+    episodes.loc[source_episode, "duration_days"] = 16
+    episodes.to_csv(tmp_path / "episodes.csv", index=False)
+
+    replacement_master = pd.DataFrame(
+        [
+            {
+                "procedure_code": "UPGRADED_PROC",
+                "procedure_name_ja": "高額検査",
+                "procedure_name_en": "Upgraded laboratory test",
+                "procedure_category": "laboratory",
+                "procedure_family": "diagnostic_test",
+                "care_setting_compatibility": "both",
+                "points_per_unit": 40.0,
+            }
+        ]
+    )
+    monkeypatch.setattr(
+        FraudInjectionEngine,
+        "_procedure_master",
+        lambda self: replacement_master,
+    )
+    monkeypatch.setattr(
+        FraudInjectionEngine,
+        "_sample",
+        lambda self, frame, n: frame.head(min(int(n), len(frame))).copy(),
+    )
+
+    engine = FraudInjectionEngine(
+        tmp_path,
+        config=_only_mechanism(
+            upcoding_count=1,
+            phantom_billing_count=1,
+        ),
+    )
+    engine.generate()
+
+    assert isinstance(engine._clean_phantom_procedure_template, dict)
+    assert not hasattr(engine, "_clean_claim_procedure_templates")
+
+    labels = pd.read_csv(tmp_path / "fraud_labels.csv")
+    assert labels["fraud_mechanism"].astype(str).eq("upcoding").any()
+    phantom = labels[
+        labels["fraud_mechanism"].astype(str).eq("phantom_billing")
+    ].iloc[0]
+    procedures = pd.read_csv(
+        tmp_path / "fraud_injected" / "claim_procedures.csv"
+    )
+    phantom_procedure = procedures[
+        procedures["claim_id"].astype(str) == str(phantom["claim_id"])
+    ].iloc[0]
+    assert phantom_procedure["procedure_code"] == "PROC1"
+    assert phantom_procedure["procedure_code"] != "UPGRADED_PROC"
+
+    claims = pd.read_csv(tmp_path / "fraud_injected" / "claims.csv")
+    phantom_claim = claims[
+        claims["claim_id"].astype(str) == str(phantom["claim_id"])
+    ].iloc[0]
+    fraud_episodes = pd.read_csv(tmp_path / "fraud_injected" / "episodes.csv")
+    phantom_episode = fraud_episodes[
+        fraud_episodes["episode_id"].astype(str)
+        == str(phantom_claim["episode_id"])
+    ].iloc[0]
+    assert phantom_episode["episode_start_date"] == "2026-04-01"
+    assert phantom_episode["episode_end_date"] == "2026-04-01"
+    assert phantom_episode["start_date"] == "2026-04-01"
+    assert phantom_episode["end_date"] == "2026-04-01"
+    assert int(phantom_episode["duration_days"]) == 0
+
+
 def test_legacy_target_rate_maps_to_explicit_requested_event_rate():
     legacy = FraudConfig(target_fraud_rate=0.05, fraud_types=["duplicate_near_claim"])
     assert legacy.schema_version == "2.0"
@@ -193,6 +800,15 @@ def test_legacy_target_rate_maps_to_explicit_requested_event_rate():
     assert converted.target_requested_mutation_event_rate == 0.05
     assert converted.requested_mutation_event_denominator == 100
     assert converted.allocation_basis == "clean_claim_count"
+
+    bounded = _fraud_injection_config_from_v2(
+        legacy,
+        100,
+        observation_start_date="2024-04-01",
+        observation_end_date="2025-03-31",
+    )
+    assert bounded.observation_start_date == "2024-04-01"
+    assert bounded.observation_end_date == "2025-03-31"
 
     explicit = FraudConfig(
         target_fraud_rate=0.03,
@@ -805,7 +1421,7 @@ def test_duplicate_therapeutic_class_enforces_full_claim_bound(tmp_path, monkeyp
                 "quantity": 2,
                 "points_per_unit": 50.0,
                 "total_points": 100.0,
-                "prescription_date": f"2026-01-{index:02d}",
+                "prescription_date": str(claims.iloc[index - 1]["claim_date"]),
             }
             for index in range(1, 5)
         ]
@@ -844,6 +1460,7 @@ def test_duplicate_therapeutic_class_enforces_full_claim_bound(tmp_path, monkeyp
 
 def test_duplicate_therapeutic_label_points_to_inserted_drug_row(tmp_path, monkeypatch):
     _write_minimal_clean_run(tmp_path)
+    claims = pd.read_csv(tmp_path / "claims.csv")
     drugs = pd.DataFrame(
         [
             {
@@ -861,7 +1478,7 @@ def test_duplicate_therapeutic_label_points_to_inserted_drug_row(tmp_path, monke
                 "quantity": 2,
                 "points_per_unit": 5.0,
                 "total_points": 10.0,
-                "prescription_date": f"2026-01-{index:02d}",
+                "prescription_date": str(claims.iloc[index - 1]["claim_date"]),
             }
             for index in range(1, 5)
         ]

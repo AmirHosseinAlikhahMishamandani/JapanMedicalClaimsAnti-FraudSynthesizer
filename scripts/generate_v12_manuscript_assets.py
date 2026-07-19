@@ -3314,7 +3314,10 @@ def _tex_sensitivity(frame: pd.DataFrame) -> str:
         alignment="llrrlrrr",
         notes=(
             "Requested mutation-event rate and realized unique labeled-claim prevalence use different explicit "
-            "denominators. Each scenario is a fresh, isolated 50,000-patient/150,000-episode run."
+            "denominators. The nine ordinary scenarios are fresh, isolated "
+            "50,000-patient/150,000-episode runs; the marginal-independent comparator is a separately "
+            "executed permutation derived from and cryptographically bound to the primary-seed-202604 "
+            "clean source."
         ),
     )
 

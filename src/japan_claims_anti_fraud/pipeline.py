@@ -334,7 +334,12 @@ def run_pipeline(
         n_claims = _count_csv_rows(synthetic_dir / "claims.csv")
         FraudInjectionEngine(
             synthetic_dir,
-            config=_fraud_injection_config_from_v2(active_fraud_config, n_claims),
+            config=_fraud_injection_config_from_v2(
+                active_fraud_config,
+                n_claims,
+                observation_start_date=config.start_date,
+                observation_end_date=config.end_date,
+            ),
         ).generate()
         target_dir = synthetic_dir / "fraud_injected"
         _propagate_generation_sidecars(
@@ -589,7 +594,13 @@ def _largest_remainder_fraud_allocation(
     return allocations
 
 
-def _fraud_injection_config_from_v2(config: FraudConfig, n_claims: int) -> FraudInjectionConfig:
+def _fraud_injection_config_from_v2(
+    config: FraudConfig,
+    n_claims: int,
+    *,
+    observation_start_date: str | None = None,
+    observation_end_date: str | None = None,
+) -> FraudInjectionConfig:
     all_types = [
         "duplicate_billing",
         "duplicate_near_claim",
@@ -611,6 +622,8 @@ def _fraud_injection_config_from_v2(config: FraudConfig, n_claims: int) -> Fraud
         return FraudInjectionConfig(
             schema_version=config.schema_version,
             random_seed=config.seed,
+            observation_start_date=observation_start_date,
+            observation_end_date=observation_end_date,
             target_requested_mutation_event_rate=float(config.target_requested_mutation_event_rate),
             requested_mutation_event_denominator=int(n_claims),
             allocation_basis=config.allocation_basis,
@@ -669,6 +682,8 @@ def _fraud_injection_config_from_v2(config: FraudConfig, n_claims: int) -> Fraud
     return FraudInjectionConfig(
         schema_version=config.schema_version,
         random_seed=config.seed,
+        observation_start_date=observation_start_date,
+        observation_end_date=observation_end_date,
         target_requested_mutation_event_rate=float(config.target_requested_mutation_event_rate),
         requested_mutation_event_denominator=int(n_claims),
         allocation_basis=config.allocation_basis,

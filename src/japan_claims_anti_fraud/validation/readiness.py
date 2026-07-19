@@ -8,7 +8,7 @@ import math
 from pathlib import Path
 
 import pandas as pd
-from japan_claims_anti_fraud.config import FraudConfig, MLConfig, ValidationConfig
+from japan_claims_anti_fraud.config import FraudConfig, GenerationConfig, MLConfig, ValidationConfig
 from japan_claims_anti_fraud.features.leakage_scanner import feature_columns, scan_feature_columns
 from japan_claims_anti_fraud.ml.frozen_protocol import (
     CANONICAL_FRAUD_MECHANISMS,
@@ -32,6 +32,26 @@ MANUSCRIPT_KEY_FIDELITY_DIMENSIONS = {
     "length_of_stay_distribution_for_dpc",
     "dpc_mdc_distribution",
 }
+
+OBSERVATION_WINDOW_AUDIT_KEYS = frozenset(
+    {
+        "claims.claim_date",
+        "episodes.episode_start_date",
+        "episodes.episode_end_date",
+        "episodes.start_date",
+        "episodes.end_date",
+        "claim_diagnoses.onset_date",
+        "claim_procedures.service_date",
+        "claim_drugs.prescription_date",
+        "claim_dpc.admission_date",
+        "claim_dpc.discharge_date",
+    }
+)
+OBSERVATION_WINDOW_BOUNDARY_SEMANTICS = (
+    "All injected claim and service dates remain within the configured generation "
+    "window; manuscript runs additionally require clean claim support on the "
+    "configured end date."
+)
 
 
 def build_readiness_report(
@@ -64,6 +84,13 @@ def build_readiness_report(
     _feature_leakage_checks(run_dir, checks)
 
     ml_dirs = _candidate_ml_dirs(run_dir)
+    _observation_window_checks(
+        run_dir,
+        checks,
+        mode,
+        source_evidence_root=source_evidence_root,
+        ml_dirs=ml_dirs,
+    )
     for ml_dir in ml_dirs:
         result = model_beats_dummy_from_outputs(ml_dir)
         if result["status"] != "SKIP":
@@ -1144,6 +1171,198 @@ def _feature_leakage_checks(run_dir: Path, checks: list[dict[str, object]]) -> N
     feature_cols = feature_columns(mart)
     scan = scan_feature_columns(mart[feature_cols])
     checks.append(_check("feature_leakage_scanner_passes_actual_X", scan.passed, len(scan.blocked_columns) + len(scan.textual_leakage_columns), "high", details=",".join(scan.blocked_columns + scan.textual_leakage_columns)))
+
+
+def _observation_window_checks(
+    run_dir: Path,
+    checks: list[dict[str, object]],
+    mode: str,
+    *,
+    source_evidence_root: Path,
+    ml_dirs: list[Path],
+) -> None:
+    roots = [run_dir, source_evidence_root]
+    config_path = _first_existing_across_roots(roots, "generation_config.yaml")
+    mart_path = _first_existing_across_roots(
+        roots, "feature_mart_claim_level.csv"
+    )
+    required = mode == "manuscript"
+    checks.append(
+        _check(
+            "observation_config_and_feature_mart_exist",
+            bool(config_path and mart_path) or not required,
+            int(required and not bool(config_path and mart_path)),
+            "critical",
+        )
+    )
+    if config_path is None or mart_path is None:
+        return
+    try:
+        generation = GenerationConfig.from_yaml(config_path)
+        mart_dates = pd.to_datetime(
+            pd.read_csv(mart_path, usecols=["claim_date"], low_memory=False)[
+                "claim_date"
+            ],
+            errors="coerce",
+        ).dt.normalize()
+    except (OSError, TypeError, ValueError, KeyError) as exc:
+        checks.append(
+            _check(
+                "feature_mart_observation_window_is_readable",
+                False,
+                1,
+                "critical",
+                details=str(exc),
+            )
+        )
+        return
+    configured_start = pd.Timestamp(generation.start_date).normalize()
+    configured_end = pd.Timestamp(generation.end_date).normalize()
+    dates_valid = bool(not mart_dates.empty and not mart_dates.isna().any())
+    observed_start = pd.Timestamp(mart_dates.min()) if dates_valid else pd.NaT
+    observed_end = pd.Timestamp(mart_dates.max()) if dates_valid else pd.NaT
+    mart_in_bounds = bool(
+        dates_valid
+        and observed_start >= configured_start
+        and observed_end <= configured_end
+        and (not required or observed_end == configured_end)
+    )
+    checks.append(
+        _check(
+            "feature_mart_dates_within_generation_window",
+            mart_in_bounds,
+            0 if mart_in_bounds else 1,
+            "critical",
+            details=(
+                f"observed={observed_start}..{observed_end};"
+                f"configured={configured_start.date()}..{configured_end.date()}"
+            ),
+        )
+    )
+
+    prevalence_path = _first_existing_across_roots(
+        roots, "fraud_injected/fraud_prevalence_reconciliation.json"
+    )
+    prevalence = _read_json_mapping(prevalence_path) if prevalence_path else {}
+    audit = prevalence.get("observation_window_audit", {})
+    expected_audit_fields = {
+        "configured_start_date",
+        "configured_end_date",
+        "clean_observed_start_date",
+        "clean_observed_end_date",
+        "final_claim_date_min",
+        "final_claim_date_max",
+        "out_of_window_counts",
+        "status",
+        "boundary_semantics",
+    }
+    out_of_window = (
+        audit.get("out_of_window_counts", {}) if isinstance(audit, dict) else {}
+    )
+    audit_clean_start = pd.to_datetime(
+        audit.get("clean_observed_start_date")
+        if isinstance(audit, dict)
+        else None,
+        errors="coerce",
+    )
+    audit_clean_end = pd.to_datetime(
+        audit.get("clean_observed_end_date")
+        if isinstance(audit, dict)
+        else None,
+        errors="coerce",
+    )
+    audit_final_start = pd.to_datetime(
+        audit.get("final_claim_date_min") if isinstance(audit, dict) else None,
+        errors="coerce",
+    )
+    audit_final_end = pd.to_datetime(
+        audit.get("final_claim_date_max") if isinstance(audit, dict) else None,
+        errors="coerce",
+    )
+    count_values = (
+        [_strict_integer(value) for value in out_of_window.values()]
+        if isinstance(out_of_window, dict)
+        else []
+    )
+    audit_passes = bool(
+        prevalence_path
+        and isinstance(audit, dict)
+        and set(audit) == expected_audit_fields
+        and audit.get("status") == "PASS"
+        and audit.get("boundary_semantics")
+        == OBSERVATION_WINDOW_BOUNDARY_SEMANTICS
+        and isinstance(out_of_window, dict)
+        and set(out_of_window) == OBSERVATION_WINDOW_AUDIT_KEYS
+        and all(value == 0 for value in count_values)
+        and pd.notna(audit_clean_start)
+        and pd.notna(audit_clean_end)
+        and pd.notna(audit_final_start)
+        and pd.notna(audit_final_end)
+        and mart_in_bounds
+        and pd.Timestamp(audit_clean_start).normalize() == observed_start
+        and pd.Timestamp(audit_clean_end).normalize() == observed_end
+        and pd.Timestamp(audit_final_start).normalize() == observed_start
+        and pd.Timestamp(audit_final_end).normalize() == observed_end
+        and str(audit.get("configured_start_date", ""))
+        == configured_start.strftime("%Y-%m-%d")
+        and str(audit.get("configured_end_date", ""))
+        == configured_end.strftime("%Y-%m-%d")
+    )
+    checks.append(
+        _check(
+            "fraud_observation_window_audit_reconciles",
+            audit_passes or not required,
+            int(required and not audit_passes),
+            "critical",
+        )
+    )
+
+    for ml_dir in ml_dirs:
+        split = _read_json_mapping(ml_dir / "split_manifest.json")
+        boundaries = split.get("boundaries")
+        boundary_names = (
+            "train_end",
+            "calibration_start",
+            "calibration_end",
+            "final_test_start",
+            "final_test_end",
+        )
+        split_schema_valid = bool(
+            isinstance(boundaries, dict) and set(boundaries) == set(boundary_names)
+        )
+        boundary_dates = (
+            [pd.to_datetime(boundaries.get(name), errors="coerce") for name in boundary_names]
+            if isinstance(boundaries, dict)
+            else []
+        )
+        dates_ordered = bool(
+            len(boundary_dates) == len(boundary_names)
+            and all(pd.notna(value) for value in boundary_dates)
+            and all(
+                pd.Timestamp(earlier).normalize()
+                < pd.Timestamp(later).normalize()
+                for earlier, later in zip(boundary_dates, boundary_dates[1:])
+            )
+        )
+        final_end = boundary_dates[-1] if boundary_dates else pd.NaT
+        split_in_bounds = bool(
+            split
+            and split_schema_valid
+            and dates_ordered
+            and pd.notna(final_end)
+            and mart_in_bounds
+            and pd.Timestamp(boundary_dates[0]).normalize() >= observed_start
+            and pd.Timestamp(final_end).normalize() == observed_end
+            and pd.Timestamp(final_end).normalize() <= configured_end
+        )
+        checks.append(
+            _check(
+                f"ml_final_test_within_observation_window:{ml_dir.name}",
+                split_in_bounds,
+                0 if split_in_bounds else 1,
+                "critical",
+            )
+        )
 
 
 def _manuscript_privacy_violations(privacy: pd.DataFrame) -> list[str]:

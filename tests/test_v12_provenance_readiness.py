@@ -17,7 +17,10 @@ from japan_claims_anti_fraud.pipeline import (
     run_pipeline,
 )
 from japan_claims_anti_fraud.validation.readiness import (
+    OBSERVATION_WINDOW_AUDIT_KEYS,
+    OBSERVATION_WINDOW_BOUNDARY_SEMANTICS,
     _fraud_plan_checks,
+    _observation_window_checks,
     _validation_scope_checks,
     _write_dataset_card,
     model_beats_dummy_from_outputs,
@@ -29,6 +32,203 @@ from japan_claims_anti_fraud.validation.reference_fidelity_runner import (
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _write_observation_window_evidence(
+    root: Path,
+    *,
+    model_dir_name: str = "model",
+) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    GenerationConfig(
+        n_patients=10,
+        n_episodes=20,
+        start_date="2024-04-01",
+        end_date="2025-03-31",
+        output_dir=root / "published",
+    ).to_yaml(root / "generation_config.yaml")
+    pd.DataFrame(
+        {"claim_date": ["2024-04-01", "2024-10-01", "2025-03-31"]}
+    ).to_csv(root / "feature_mart_claim_level.csv", index=False)
+    fraud_dir = root / "fraud_injected"
+    fraud_dir.mkdir()
+    (fraud_dir / "fraud_prevalence_reconciliation.json").write_text(
+        json.dumps(
+            {
+                "observation_window_audit": {
+                    "configured_start_date": "2024-04-01",
+                    "configured_end_date": "2025-03-31",
+                    "clean_observed_start_date": "2024-04-01",
+                    "clean_observed_end_date": "2025-03-31",
+                    "final_claim_date_min": "2024-04-01",
+                    "final_claim_date_max": "2025-03-31",
+                    "out_of_window_counts": {
+                        key: 0 for key in OBSERVATION_WINDOW_AUDIT_KEYS
+                    },
+                    "status": "PASS",
+                    "boundary_semantics": OBSERVATION_WINDOW_BOUNDARY_SEMANTICS,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    model_dir = root / model_dir_name
+    model_dir.mkdir()
+    (model_dir / "split_manifest.json").write_text(
+        json.dumps(
+            {
+                "boundaries": {
+                    "train_end": "2024-09-30",
+                    "calibration_start": "2024-10-02",
+                    "calibration_end": "2024-12-31",
+                    "final_test_start": "2025-01-02",
+                    "final_test_end": "2025-03-31",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    return model_dir
+
+
+def _observation_check_statuses(
+    run_dir: Path,
+    source_root: Path,
+    model_dir: Path,
+) -> dict[str, str]:
+    checks: list[dict[str, object]] = []
+    _observation_window_checks(
+        run_dir,
+        checks,
+        "manuscript",
+        source_evidence_root=source_root,
+        ml_dirs=[model_dir],
+    )
+    return {str(row["check"]): str(row["status"]) for row in checks}
+
+
+@pytest.mark.parametrize(
+    "model_dir_name",
+    ["model", "marginal_generator_baseline"],
+)
+def test_manuscript_observation_window_evidence_reconciles_for_all_model_paths(
+    tmp_path,
+    model_dir_name,
+):
+    source = tmp_path / "source"
+    model_dir = _write_observation_window_evidence(
+        source,
+        model_dir_name=model_dir_name,
+    )
+    run_dir = source if model_dir_name == "model" else tmp_path / "comparator-readiness"
+    run_dir.mkdir(exist_ok=True)
+    statuses = _observation_check_statuses(run_dir, source, model_dir)
+
+    assert statuses["observation_config_and_feature_mart_exist"] == "PASS"
+    assert statuses["feature_mart_dates_within_generation_window"] == "PASS"
+    assert statuses["fraud_observation_window_audit_reconciles"] == "PASS"
+    assert (
+        statuses[f"ml_final_test_within_observation_window:{model_dir_name}"]
+        == "PASS"
+    )
+
+
+@pytest.mark.parametrize(
+    ("tamper", "expected_failed_check"),
+    [
+        ("missing_count_key", "fraud_observation_window_audit_reconciles"),
+        ("missing_boundary_semantics", "fraud_observation_window_audit_reconciles"),
+        ("wrong_boundary_semantics", "fraud_observation_window_audit_reconciles"),
+        ("clean_start_mismatch", "fraud_observation_window_audit_reconciles"),
+        ("final_max_mismatch", "fraud_observation_window_audit_reconciles"),
+        ("truncated_final_test", "ml_final_test_within_observation_window:model"),
+        ("incomplete_split", "ml_final_test_within_observation_window:model"),
+        ("reversed_split", "ml_final_test_within_observation_window:model"),
+        ("train_before_observed_start", "ml_final_test_within_observation_window:model"),
+    ],
+)
+def test_manuscript_observation_window_evidence_fails_closed(
+    tmp_path,
+    tamper,
+    expected_failed_check,
+):
+    model_dir = _write_observation_window_evidence(tmp_path)
+    prevalence_path = (
+        tmp_path
+        / "fraud_injected"
+        / "fraud_prevalence_reconciliation.json"
+    )
+    prevalence = json.loads(prevalence_path.read_text(encoding="utf-8"))
+    audit = prevalence["observation_window_audit"]
+    if tamper == "missing_count_key":
+        audit["out_of_window_counts"].pop("claims.claim_date")
+    elif tamper == "missing_boundary_semantics":
+        audit.pop("boundary_semantics")
+    elif tamper == "wrong_boundary_semantics":
+        audit["boundary_semantics"] = "Some other nonempty interpretation."
+    elif tamper == "clean_start_mismatch":
+        audit["clean_observed_start_date"] = "2024-04-02"
+    elif tamper == "final_max_mismatch":
+        audit["final_claim_date_max"] = "2025-03-30"
+    elif tamper == "truncated_final_test":
+        (model_dir / "split_manifest.json").write_text(
+            json.dumps(
+                {
+                    "boundaries": {
+                        "train_end": "2024-09-30",
+                        "calibration_start": "2024-10-02",
+                        "calibration_end": "2024-12-31",
+                        "final_test_start": "2025-01-02",
+                        "final_test_end": "2025-03-30",
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+    elif tamper == "incomplete_split":
+        (model_dir / "split_manifest.json").write_text(
+            json.dumps({"boundaries": {"final_test_end": "2025-03-31"}}),
+            encoding="utf-8",
+        )
+    elif tamper == "reversed_split":
+        (model_dir / "split_manifest.json").write_text(
+            json.dumps(
+                {
+                    "boundaries": {
+                        "train_end": "2024-09-30",
+                        "calibration_start": "2024-10-02",
+                        "calibration_end": "2025-01-10",
+                        "final_test_start": "2025-01-02",
+                        "final_test_end": "2025-03-31",
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+    else:
+        audit["clean_observed_start_date"] = "2024-04-10"
+        audit["final_claim_date_min"] = "2024-04-10"
+        pd.DataFrame(
+            {"claim_date": ["2024-04-10", "2024-10-01", "2025-03-31"]}
+        ).to_csv(tmp_path / "feature_mart_claim_level.csv", index=False)
+        (model_dir / "split_manifest.json").write_text(
+            json.dumps(
+                {
+                    "boundaries": {
+                        "train_end": "2024-04-05",
+                        "calibration_start": "2024-10-02",
+                        "calibration_end": "2024-12-31",
+                        "final_test_start": "2025-01-02",
+                        "final_test_end": "2025-03-31",
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+    prevalence_path.write_text(json.dumps(prevalence), encoding="utf-8")
+
+    statuses = _observation_check_statuses(tmp_path, tmp_path, model_dir)
+    assert statuses[expected_failed_check] == "FAIL"
 
 
 def test_pipeline_persists_resolved_configs_and_canonical_publication_path(tmp_path):
