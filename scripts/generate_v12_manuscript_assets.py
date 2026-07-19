@@ -238,6 +238,8 @@ EXPECTED_SOURCE_COLUMNS: dict[str, tuple[str, ...]] = {
         "status",
         "warning_count",
         "failure_count",
+        "expected_fraud_signal_count",
+        "unjustified_failure_count",
         "rows_failed",
         "interpretation",
         "directly_targeted",
@@ -333,13 +335,51 @@ EXPECTED_SOURCE_ROW_RANGES: dict[str, tuple[int, int]] = {
     "Fig8_ablation": (9, 9),
     "Table1_fraud_accounting": (9, 9),
     "Table2_scale_runtime_multiseed": (5, 5),
-    "Table3_quantitative_validation": (136, 136),
+    "Table3_quantitative_validation": (300, 300),
     "Table4_temporal_model_evaluation": (2, 10),
     "Table5_operational_thresholds": (7, 7),
     "Table6_mechanism_challenge": (35, 35),
     "Table7_sensitivity_comparator": (10, 10),
     "Table8_temporal_ablation": (9, 9),
 }
+VALIDATION_TABLE_DISPLAY_LIMIT = 24
+VALIDATION_TABLE_REPRESENTATIVES: tuple[tuple[str, str, str], ...] = (
+    (
+        "clean",
+        "internal_clinical_rule_consistency",
+        "age-diagnosis compatibility",
+    ),
+    (
+        "clean",
+        "directly_calibrated_external",
+        "patient_age_distribution: js_divergence",
+    ),
+    (
+        "fraud_injected",
+        "directly_calibrated_external",
+        "patient_age_distribution: js_divergence",
+    ),
+    (
+        "clean",
+        "indirectly_constrained_external",
+        "diagnosis_chapter_distribution: js_divergence",
+    ),
+    (
+        "fraud_injected",
+        "indirectly_constrained_external",
+        "diagnosis_chapter_distribution: js_divergence",
+    ),
+    (
+        "clean",
+        "synthetic_only_diagnostic",
+        "procedure_longitudinal_continuity: continuity_rate",
+    ),
+    (
+        "fraud_injected",
+        "synthetic_only_diagnostic",
+        "procedure_longitudinal_continuity: continuity_rate",
+    ),
+)
 
 
 @dataclass(frozen=True)
@@ -2029,57 +2069,231 @@ def _clean_optional_number(value: object) -> float | str:
     return number if math.isfinite(number) else ""
 
 
+def _clean_optional_text(value: object) -> str:
+    if value is None:
+        return ""
+    try:
+        if bool(pd.isna(value)):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    text = str(value).strip()
+    return "" if text.lower() in {"nan", "none", "null"} else text
+
+
+def _directly_targeted(value: object) -> bool:
+    normalized = _clean_optional_text(value).lower()
+    if normalized in {"true", "1", "yes"}:
+        return True
+    if normalized in {"false", "0", "no"}:
+        return False
+    raise ValueError(
+        "Quantitative validation directly_targeted values must be explicit booleans"
+    )
+
+
+def _validate_quantitative_validation_rows(frame: pd.DataFrame) -> None:
+    for _, row in frame.iterrows():
+        status = _clean_optional_text(row.get("status")).upper()
+        scope = _clean_optional_text(row.get("dataset_scope"))
+        evidence_class = _clean_optional_text(row.get("evidence_class"))
+        identity = f"{scope}/{_clean_optional_text(row.get('metric_or_check'))}"
+        directly_targeted = _directly_targeted(row.get("directly_targeted"))
+        if directly_targeted != (evidence_class == "directly_calibrated_external"):
+            raise ValueError(
+                "Quantitative validation evidence class/direct-targeting mismatch: "
+                f"{identity}"
+            )
+        if status == "WARN":
+            invalid_numeric = [
+                field
+                for field in ["numerator", "denominator", "value"]
+                if _clean_optional_number(row.get(field)) == ""
+            ]
+            denominator = _clean_optional_number(row.get("denominator"))
+            if denominator != "" and float(denominator) <= 0:
+                invalid_numeric.append("denominator")
+            if invalid_numeric:
+                raise ValueError(
+                    "WARN quantitative validation evidence lacks finite numeric "
+                    "semantics with a positive denominator: "
+                    f"{identity} ({sorted(set(invalid_numeric))})"
+                )
+            threshold = _clean_optional_text(row.get("configured_threshold"))
+            if threshold.lower() in {"", "nan", "none", "null"}:
+                raise ValueError(
+                    "WARN quantitative validation evidence lacks a configured "
+                    f"threshold: {identity}"
+                )
+        if status == "EXPECTED_FRAUD_SIGNAL":
+            numeric_fields = [
+                "numerator",
+                "denominator",
+                "value",
+                "rows_failed",
+                "expected_fraud_signal_count",
+                "unjustified_failure_count",
+            ]
+            numeric = {
+                field: _clean_optional_number(row.get(field))
+                for field in numeric_fields
+            }
+            invalid_fields = [field for field, value in numeric.items() if value == ""]
+            if invalid_fields:
+                raise ValueError(
+                    "EXPECTED_FRAUD_SIGNAL evidence lacks complete finite numeric "
+                    f"semantics: {identity} ({invalid_fields})"
+                )
+            threshold = _clean_optional_text(row.get("configured_threshold"))
+            if not threshold:
+                raise ValueError(
+                    "EXPECTED_FRAUD_SIGNAL evidence lacks a configured threshold: "
+                    f"{identity}"
+                )
+            expected_count = float(numeric["expected_fraud_signal_count"])
+            unjustified_count = float(numeric["unjustified_failure_count"])
+            rows_failed = float(numeric["rows_failed"])
+            denominator = float(numeric["denominator"])
+            if (
+                scope != "fraud_injected"
+                or denominator <= 0
+                or not expected_count.is_integer()
+                or expected_count <= 0
+                or expected_count > denominator
+                or not unjustified_count.is_integer()
+                or unjustified_count != 0
+                or not rows_failed.is_integer()
+                or rows_failed != 0
+            ):
+                raise ValueError(
+                    "EXPECTED_FRAUD_SIGNAL evidence must be fraud-injected, have "
+                    "a positive integer expected count, zero unjustified counts, "
+                    f"and zero failed rows: {identity}"
+                )
+
+
 def _build_validation_table_source(context: RunContext) -> pd.DataFrame:
     rows: list[dict[str, object]] = []
     for scope in ["clean", "fraud_injected"]:
-        relative = _primary_relative(
-            f"generate/validation_{'injected' if scope == 'fraud_injected' else 'clean'}/validation_report_v2.csv"
+        directory = f"validation_{'injected' if scope == 'fraud_injected' else 'clean'}"
+        validation_relative = _primary_relative(
+            f"generate/{directory}/validation_report_v2.csv"
         )
-        frame = _read_csv(
-            _path(context, relative),
+        validation = _read_csv(
+            _path(context, validation_relative),
             {"evidence_class", "status", "dataset_scope", "directly_targeted"},
         )
-        for _, raw in frame.iterrows():
-            status = str(raw.get("status", "")).strip().upper()
-            if status not in {"PASS", "WARN", "FAIL", "INFO", "EXPECTED_FRAUD_SIGNAL"}:
-                raise ValueError(
-                    f"Validation report contains unsupported status: {status!r}"
+        observed_scopes = {
+            _clean_optional_text(value) for value in validation["dataset_scope"]
+        }
+        if observed_scopes != {scope}:
+            raise ValueError(
+                "Validation report dataset scope does not match its declared file: "
+                f"expected {scope!r}, observed {sorted(observed_scopes)!r}"
+            )
+        fidelity_relative = _primary_relative(
+            f"generate/{directory}/reference_fidelity_report.csv"
+        )
+        fidelity = _read_csv(
+            _path(context, fidelity_relative),
+            {
+                "dimension",
+                "metric",
+                "metric_name",
+                "reference_source",
+                "value",
+                "numerator",
+                "denominator",
+                "evidence_class",
+                "directly_targeted",
+                "threshold",
+                "interpretation",
+                "status",
+            },
+        )
+        for source_kind, frame in [
+            ("validation_report", validation),
+            ("reference_fidelity", fidelity),
+        ]:
+            for _, raw in frame.iterrows():
+                status = _clean_optional_text(raw.get("status")).upper()
+                if status not in {
+                    "PASS",
+                    "WARN",
+                    "FAIL",
+                    "INFO",
+                    "EXPECTED_FRAUD_SIGNAL",
+                }:
+                    raise ValueError(
+                        "Quantitative validation evidence contains unsupported "
+                        f"status: {status!r}"
+                    )
+                if source_kind == "reference_fidelity":
+                    dimension = _clean_optional_text(raw.get("dimension"))
+                    metric = _clean_optional_text(
+                        raw.get("metric_name")
+                    ) or _clean_optional_text(raw.get("metric"))
+                    check = ": ".join(part for part in [dimension, metric] if part)
+                    metric_value = _clean_optional_number(raw.get("value"))
+                    rows_failed: float | str = ""
+                    expected_fraud_signal_count: float | str = ""
+                    unjustified_failure_count: float | str = ""
+                else:
+                    check = _clean_optional_text(
+                        raw.get("metric")
+                    ) or _clean_optional_text(raw.get("check"))
+                    metric_value = _clean_optional_number(raw.get("metric_value"))
+                    if metric_value == "":
+                        metric_value = _clean_optional_number(raw.get("value"))
+                    if metric_value == "":
+                        metric_value = _clean_optional_number(raw.get("rows_failed"))
+                    rows_failed = _clean_optional_number(raw.get("rows_failed"))
+                    expected_fraud_signal_count = _clean_optional_number(
+                        raw.get("expected_fraud_signal_rows")
+                    )
+                    unjustified_failure_count = _clean_optional_number(
+                        raw.get("unjustified_rows_failed")
+                    )
+                evidence_class = _clean_optional_text(raw.get("evidence_class"))
+                if not check or not evidence_class:
+                    raise ValueError(
+                        "Quantitative validation evidence contains an unnamed check or evidence class"
+                    )
+                reference_source = _clean_optional_text(raw.get("reference_source"))
+                if not reference_source:
+                    reference_source = (
+                        "generated relational tables and configured software rules"
+                    )
+                rows.append(
+                    {
+                        "evidence_class": evidence_class,
+                        "metric_or_check": check,
+                        "dataset_scope": scope,
+                        "numerator": _clean_optional_number(raw.get("numerator")),
+                        "denominator": _clean_optional_number(raw.get("denominator")),
+                        "value": metric_value,
+                        "reference_source": reference_source,
+                        "configured_threshold": _clean_optional_text(
+                            raw.get("threshold")
+                        ),
+                        "status": status,
+                        "warning_count": int(status == "WARN"),
+                        "failure_count": int(status == "FAIL"),
+                        "expected_fraud_signal_count": expected_fraud_signal_count,
+                        "unjustified_failure_count": unjustified_failure_count,
+                        "rows_failed": rows_failed,
+                        "interpretation": _clean_optional_text(
+                            raw.get("interpretation")
+                        ),
+                        "directly_targeted": _directly_targeted(
+                            raw.get("directly_targeted")
+                        ),
+                    }
                 )
-            check = (
-                str(raw.get("metric", "")).strip() or str(raw.get("check", "")).strip()
-            )
-            if not check:
-                raise ValueError("Validation report contains an unnamed check")
-            metric_value = _clean_optional_number(raw.get("metric_value"))
-            if metric_value == "":
-                metric_value = _clean_optional_number(raw.get("value"))
-            if metric_value == "":
-                metric_value = _clean_optional_number(raw.get("rows_failed"))
-            rows.append(
-                {
-                    "evidence_class": str(raw.get("evidence_class", "")).strip(),
-                    "metric_or_check": check,
-                    "dataset_scope": scope,
-                    "numerator": _clean_optional_number(raw.get("numerator")),
-                    "denominator": _clean_optional_number(raw.get("denominator")),
-                    "value": metric_value,
-                    "reference_source": str(raw.get("reference_source", "")).strip()
-                    or "generated relational tables and configured software rules",
-                    "configured_threshold": str(raw.get("threshold", "")).strip(),
-                    "status": status,
-                    "warning_count": int(status == "WARN"),
-                    "failure_count": int(status == "FAIL"),
-                    "rows_failed": _clean_optional_number(raw.get("rows_failed")),
-                    "interpretation": str(raw.get("interpretation", "")).strip(),
-                    "directly_targeted": str(raw.get("directly_targeted", ""))
-                    .strip()
-                    .lower()
-                    in {"true", "1", "yes"},
-                }
-            )
     result = pd.DataFrame(rows)
     if result.empty or not set(result["dataset_scope"]) == {"clean", "fraud_injected"}:
         raise ValueError("Validation table source lacks clean and injected scopes")
+    _validate_quantitative_validation_rows(result)
     return result.sort_values(
         ["dataset_scope", "evidence_class", "metric_or_check"], kind="stable"
     )
@@ -3007,6 +3221,9 @@ def _latex_escape(value: object) -> str:
         "}": r"\}",
         "~": r"\textasciitilde{}",
         "^": r"\textasciicircum{}",
+        "<": r"\textless{}",
+        ">": r"\textgreater{}",
+        "|": r"\textbar{}",
     }
     return "".join(replacements.get(character, character) for character in text)
 
@@ -3138,20 +3355,30 @@ def _tex_scale(frame: pd.DataFrame) -> str:
 
 
 def _validation_tex_selection(frame: pd.DataFrame) -> pd.DataFrame:
-    selected_indexes: list[int] = []
-    nonpass = frame.loc[frame["status"].isin(["WARN", "FAIL"])]
-    selected_indexes.extend(int(index) for index in nonpass.index)
-    for _, group in frame.groupby(["dataset_scope", "evidence_class"], sort=True):
-        remaining = group.loc[~group.index.isin(selected_indexes)]
-        if remaining.empty:
-            continue
-        quantitative = remaining.loc[remaining["value"].astype(str).ne("")]
-        candidate = (
-            quantitative.iloc[0] if not quantitative.empty else remaining.iloc[0]
+    priority = frame.loc[
+        frame["status"].isin(["WARN", "FAIL", "EXPECTED_FRAUD_SIGNAL"])
+    ]
+    selected_indexes = [int(index) for index in priority.index]
+    for scope, evidence_class, metric_or_check in VALIDATION_TABLE_REPRESENTATIVES:
+        representative = frame.loc[
+            frame["dataset_scope"].eq(scope)
+            & frame["evidence_class"].eq(evidence_class)
+            & frame["metric_or_check"].eq(metric_or_check)
+        ]
+        if len(representative) != 1:
+            raise ValueError(
+                "Validation table lacks exactly one predeclared representative: "
+                f"{(scope, evidence_class, metric_or_check)!r}"
+            )
+        index = int(representative.index[0])
+        if index not in selected_indexes:
+            selected_indexes.append(index)
+    if len(selected_indexes) > VALIDATION_TABLE_DISPLAY_LIMIT:
+        raise ValueError(
+            "Validation priority disclosures and predeclared representatives exceed "
+            f"the {VALIDATION_TABLE_DISPLAY_LIMIT}-row display limit"
         )
-        selected_indexes.append(int(candidate.name))
-    selected = frame.loc[list(dict.fromkeys(selected_indexes))]
-    return selected.head(24)
+    return frame.loc[selected_indexes]
 
 
 def _tex_validation(frame: pd.DataFrame) -> str:
@@ -3168,6 +3395,8 @@ def _tex_validation(frame: pd.DataFrame) -> str:
             _latex_escape(row["status"]),
             _fmt_number(row["warning_count"], digits=0),
             _fmt_number(row["failure_count"], digits=0),
+            _fmt_number(row["expected_fraud_signal_count"], digits=0),
+            _fmt_number(row["unjustified_failure_count"], digits=0),
             "yes" if row["directly_targeted"] else "no",
         ]
         for _, row in selected.iterrows()
@@ -3186,14 +3415,19 @@ def _tex_validation(frame: pd.DataFrame) -> str:
             "Status",
             "Warn",
             "Fail",
+            "Expected",
+            "Unjustified",
             "Targeted",
         ],
         rows=rows,
-        alignment="lllrrrrlrrl",
+        alignment="lllrrrrlrrrrl",
         notes=(
-            "The rendered table includes all warnings/failures plus a deterministic representative from each "
-            "evidence class and scope. The source CSV retains every check, its reference source, interpretation, "
-            "threshold, numerator, denominator, and targeting status."
+            "The rendered table includes every warning, failure, and expected fraud signal, followed by "
+            "predeclared clean/injected representatives for strict clinical consistency, directly calibrated "
+            "external aggregates, indirectly constrained external aggregates, and synthetic-only longitudinal "
+            "diagnostics. The complete source CSV retains all 300 rows with reference sources, interpretations, "
+            "thresholds, numerators, denominators, and targeting roles. INFO rows without thresholds are "
+            "descriptive; they are neither passes nor held-out validation."
         ),
     )
 
@@ -3458,7 +3692,13 @@ def _table_dependency_plan() -> dict[str, tuple[str, ...]]:
         "Table2_scale_runtime_multiseed": ("aggregate_primary/multi_seed_values.csv",),
         "Table3_quantitative_validation": (
             _primary_relative("generate/validation_clean/validation_report_v2.csv"),
+            _primary_relative(
+                "generate/validation_clean/reference_fidelity_report.csv"
+            ),
             _primary_relative("generate/validation_injected/validation_report_v2.csv"),
+            _primary_relative(
+                "generate/validation_injected/reference_fidelity_report.csv"
+            ),
         ),
         "Table4_temporal_model_evaluation": (
             _primary_relative("report/model_comparison.csv"),

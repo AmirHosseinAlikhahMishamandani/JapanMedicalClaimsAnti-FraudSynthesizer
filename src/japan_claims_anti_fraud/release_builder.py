@@ -9,6 +9,7 @@ import hashlib
 import importlib.metadata
 import io
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -585,12 +586,14 @@ CANONICAL_MANUSCRIPT_SOURCE_CSV_PROFILES = {
             "status",
             "warning_count",
             "failure_count",
+            "expected_fraud_signal_count",
+            "unjustified_failure_count",
             "rows_failed",
             "interpretation",
             "directly_targeted",
         ),
-        136,
-        136,
+        300,
+        300,
     ),
     "Table4_temporal_model_evaluation": (
         "table_source_data",
@@ -787,7 +790,9 @@ CANONICAL_MANUSCRIPT_ASSET_BINDINGS = {
         _PRIMARY_ASSET_SCENARIO,
         (
             "primary_seed_202604/generate/validation_clean/validation_report_v2.csv",
+            "primary_seed_202604/generate/validation_clean/reference_fidelity_report.csv",
             "primary_seed_202604/generate/validation_injected/validation_report_v2.csv",
+            "primary_seed_202604/generate/validation_injected/reference_fidelity_report.csv",
         ),
     ),
     "Table4_temporal_model_evaluation": (
@@ -2752,9 +2757,7 @@ def _validate_public_registry_inventory_and_provenance(
         str(identity.get("fingerprint_sha256", "")),
         comparator_binding,
     )
-    public_generation_config = payloads.get(
-        "configs/manuscript_generation_v12.yaml"
-    )
+    public_generation_config = payloads.get("configs/manuscript_generation_v12.yaml")
     if public_generation_config is None:
         raise ValueError("Public release lacks the manuscript generation config")
     configured_start, configured_end = _generation_window_from_yaml(
@@ -4985,11 +4988,7 @@ def _private_date_bounds_from_summary(
     values = summary[column]
     minimum = values.get("minimum")
     maximum = values.get("maximum")
-    if (
-        int(values.get("invalid_count", -1)) != 0
-        or minimum is None
-        or maximum is None
-    ):
+    if int(values.get("invalid_count", -1)) != 0 or minimum is None or maximum is None:
         raise ValueError(
             f"Observation-window source contains invalid dates: {path}:{column}"
         )
@@ -5124,8 +5123,7 @@ def _validate_observation_window_evidence(
         or final_end != clean_end
         or final_start > final_end
         or audit.get("status") != "PASS"
-        or audit.get("boundary_semantics")
-        != OBSERVATION_WINDOW_BOUNDARY_SEMANTICS
+        or audit.get("boundary_semantics") != OBSERVATION_WINDOW_BOUNDARY_SEMANTICS
         or not isinstance(counts, dict)
         or set(counts) != OBSERVATION_WINDOW_AUDIT_KEYS
         or any(type(value) is not int or value != 0 for value in counts.values())
@@ -5144,9 +5142,7 @@ def _validate_observation_window_evidence(
         fail("frozen split boundary schema")
     assert isinstance(boundaries, dict)
     ordered_boundaries = [
-        _observation_iso_date(
-            boundaries.get(name), f"{scenario_id}.split.{name}"
-        )
+        _observation_iso_date(boundaries.get(name), f"{scenario_id}.split.{name}")
         for name in (
             "train_end",
             "calibration_start",
@@ -5251,7 +5247,9 @@ def _validate_observation_window_evidence(
             "out_of_window_counts": counts,
         }
         if recomputed != expected_projection:
-            fail("private row-level date recomputation disagrees with released evidence")
+            fail(
+                "private row-level date recomputation disagrees with released evidence"
+            )
 
 
 def _validate_private_observation_window_evidence(scenario_dir: Path) -> None:
@@ -6460,6 +6458,144 @@ def _validate_canonical_manuscript_source_csv(
     ):
         raise ValueError(
             f"Manuscript asset manifest source schema/count mismatch: {identifier}"
+        )
+    if identifier == "Table3_quantitative_validation":
+        _validate_quantitative_validation_source_csv(source)
+
+
+def _validate_quantitative_validation_source_csv(source: Path) -> None:
+    allowed_statuses = {
+        "PASS",
+        "WARN",
+        "FAIL",
+        "INFO",
+        "EXPECTED_FRAUD_SIGNAL",
+    }
+    null_text = {"", "nan", "none", "null"}
+
+    def finite_number(row: dict[str, str], field: str) -> float | None:
+        try:
+            value = float(str(row.get(field, "")).strip())
+        except (TypeError, ValueError):
+            return None
+        return value if math.isfinite(value) else None
+
+    with source.open("r", encoding="utf-8-sig", newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    scopes: set[str] = set()
+    for row_number, row in enumerate(rows, start=2):
+        status = str(row.get("status", "")).strip().upper()
+        scope = str(row.get("dataset_scope", "")).strip()
+        check = str(row.get("metric_or_check", "")).strip()
+        evidence_class = str(row.get("evidence_class", "")).strip()
+        if status not in allowed_statuses:
+            raise ValueError(
+                "Quantitative validation source contains an unsupported status "
+                f"at CSV row {row_number}: {status!r}"
+            )
+        if (
+            scope not in {"clean", "fraud_injected"}
+            or check.lower() in null_text
+            or evidence_class.lower() in null_text
+        ):
+            raise ValueError(
+                "Quantitative validation source contains an invalid scope or "
+                f"unnamed evidence row at CSV row {row_number}"
+            )
+        targeted_text = str(row.get("directly_targeted", "")).strip().lower()
+        if targeted_text in {"true", "1", "yes"}:
+            directly_targeted = True
+        elif targeted_text in {"false", "0", "no"}:
+            directly_targeted = False
+        else:
+            raise ValueError(
+                "Quantitative validation source directly_targeted value is not "
+                f"an explicit boolean at CSV row {row_number}"
+            )
+        if directly_targeted != (evidence_class == "directly_calibrated_external"):
+            raise ValueError(
+                "Quantitative validation source evidence class/direct-targeting "
+                f"mismatch at CSV row {row_number}"
+            )
+        scopes.add(scope)
+        warning_count = finite_number(row, "warning_count")
+        failure_count = finite_number(row, "failure_count")
+        if warning_count != float(status == "WARN") or failure_count != float(
+            status == "FAIL"
+        ):
+            raise ValueError(
+                "Quantitative validation source status counts are inconsistent "
+                f"at CSV row {row_number}"
+            )
+        if status == "WARN":
+            numeric = {
+                field: finite_number(row, field)
+                for field in ["numerator", "denominator", "value"]
+            }
+            if any(value is None for value in numeric.values()) or (
+                numeric["denominator"] is not None and numeric["denominator"] <= 0
+            ):
+                raise ValueError(
+                    "WARN quantitative validation source lacks finite numeric "
+                    "semantics with a positive denominator at CSV row "
+                    f"{row_number}"
+                )
+            threshold = str(row.get("configured_threshold", "")).strip().lower()
+            if threshold in {"", "nan", "none", "null"}:
+                raise ValueError(
+                    "WARN quantitative validation source lacks a configured "
+                    f"threshold at CSV row {row_number}"
+                )
+        if status == "EXPECTED_FRAUD_SIGNAL":
+            numeric = {
+                field: finite_number(row, field)
+                for field in [
+                    "numerator",
+                    "denominator",
+                    "value",
+                    "rows_failed",
+                    "expected_fraud_signal_count",
+                    "unjustified_failure_count",
+                ]
+            }
+            if any(value is None for value in numeric.values()):
+                raise ValueError(
+                    "EXPECTED_FRAUD_SIGNAL source lacks complete finite numeric "
+                    f"semantics at CSV row {row_number}"
+                )
+            threshold = str(row.get("configured_threshold", "")).strip().lower()
+            if threshold in null_text:
+                raise ValueError(
+                    "EXPECTED_FRAUD_SIGNAL source lacks a configured threshold "
+                    f"at CSV row {row_number}"
+                )
+            expected_count = numeric["expected_fraud_signal_count"]
+            unjustified_count = numeric["unjustified_failure_count"]
+            rows_failed = numeric["rows_failed"]
+            denominator = numeric["denominator"]
+            assert expected_count is not None
+            assert unjustified_count is not None
+            assert rows_failed is not None
+            assert denominator is not None
+            if (
+                scope != "fraud_injected"
+                or denominator <= 0
+                or not expected_count.is_integer()
+                or expected_count <= 0
+                or expected_count > denominator
+                or not unjustified_count.is_integer()
+                or unjustified_count != 0
+                or not rows_failed.is_integer()
+                or rows_failed != 0
+            ):
+                raise ValueError(
+                    "EXPECTED_FRAUD_SIGNAL source must be fraud-injected, have a "
+                    "positive integer expected count, zero unjustified counts, "
+                    f"and zero failed rows at CSV row {row_number}"
+                )
+    if scopes != {"clean", "fraud_injected"}:
+        raise ValueError(
+            "Quantitative validation source lacks clean and fraud-injected scopes"
         )
 
 

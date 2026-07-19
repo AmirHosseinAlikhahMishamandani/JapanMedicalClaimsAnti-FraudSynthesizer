@@ -18,15 +18,23 @@ from japan_claims_anti_fraud.generators.provider_generator import (
     ProviderGenerator,
     ProviderGeneratorConfig,
 )
-from japan_claims_anti_fraud.validation.clinical_plausibility import validate_clinical_plausibility
-from japan_claims_anti_fraud.validation.privacy_validation import privacy_report, provider_linkage_diagnostics
+from japan_claims_anti_fraud.validation.clinical_plausibility import (
+    validate_clinical_plausibility,
+)
+from japan_claims_anti_fraud.validation.privacy_validation import (
+    privacy_report,
+    provider_linkage_diagnostics,
+)
 from japan_claims_anti_fraud.validation.readiness import _manuscript_privacy_violations
 from japan_claims_anti_fraud.validation.reference_fidelity_runner import (
     _apply_fidelity_thresholds,
     _longitudinal_fidelity_rows,
     _metric_row,
 )
-from japan_claims_anti_fraud.validation.validation_report import _resolve_provider_linkage_evidence
+from japan_claims_anti_fraud.validation.validation_report import (
+    _apply_evidence_hierarchy,
+    _resolve_provider_linkage_evidence,
+)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -166,7 +174,10 @@ def _clinical_inputs(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
             "expected_claim_count": [2, 2],
         }
     )
-    paths = [tmp_path / name for name in ["claims.csv", "diagnoses.csv", "patients.csv", "episodes.csv"]]
+    paths = [
+        tmp_path / name
+        for name in ["claims.csv", "diagnoses.csv", "patients.csv", "episodes.csv"]
+    ]
     for frame, path in zip([claims, diagnoses, patients, episodes], paths):
         frame.to_csv(path, index=False)
     return tuple(paths)
@@ -205,7 +216,11 @@ def test_procedure_history_context_is_deterministic_and_manifest_is_explicit(tmp
     }.issubset(first.columns)
     assert first["prior_patient_claim_count"].max() >= 1
     assert first["clinical_context_score"].nunique() > 1
-    diagnostic_counts = first.loc[first["procedure_family"].eq("diagnostic_test")].groupby("claim_id").size()
+    diagnostic_counts = (
+        first.loc[first["procedure_family"].eq("diagnostic_test")]
+        .groupby("claim_id")
+        .size()
+    )
     assert diagnostic_counts.max() <= 1
 
     partial_patients = tmp_path / "partial_patients.csv"
@@ -225,11 +240,15 @@ def test_procedure_history_context_is_deterministic_and_manifest_is_explicit(tmp
     assert p2_context.max() < 1.0
 
     manifest = tmp_path / "procedure_assumptions.json"
-    generator.generate_to_csv(tmp_path / "procedure_claims.csv", tmp_path / "procedures.csv", manifest)
+    generator.generate_to_csv(
+        tmp_path / "procedure_claims.csv", tmp_path / "procedures.csv", manifest
+    )
     payload = json.loads(manifest.read_text(encoding="utf-8"))
     assert payload["generator"] == "procedure_assignment"
     assert payload["assumptions"]
-    assert {row["source_type"] for row in payload["assumptions"]} == {"simulation_assumption"}
+    assert {row["source_type"] for row in payload["assumptions"]} == {
+        "simulation_assumption"
+    }
 
 
 def test_drug_history_records_continuity_and_manifest(tmp_path):
@@ -257,14 +276,20 @@ def test_drug_history_records_continuity_and_manifest(tmp_path):
         "legitimate_hard_negative_flag",
     }.issubset(drugs.columns)
     assert "continued" in set(drugs["medication_continuity_state"])
-    p1 = drugs[drugs["patient_id"].astype(str).eq("P1")].sort_values("prescription_date")
+    p1 = drugs[drugs["patient_id"].astype(str).eq("P1")].sort_values(
+        "prescription_date"
+    )
     assert p1["drug_code"].nunique() == 1
 
     manifest = tmp_path / "drug_assumptions.json"
-    generator.generate_to_csv(tmp_path / "drug_claims.csv", tmp_path / "drugs.csv", manifest)
+    generator.generate_to_csv(
+        tmp_path / "drug_claims.csv", tmp_path / "drugs.csv", manifest
+    )
     payload = json.loads(manifest.read_text(encoding="utf-8"))
     assert payload["generator"] == "drug_assignment"
-    assert any(row["assumption_id"] == "DRUG_CONTINUITY" for row in payload["assumptions"])
+    assert any(
+        row["assumption_id"] == "DRUG_CONTINUITY" for row in payload["assumptions"]
+    )
 
     switching = DrugAssignmentGenerator(
         claims,
@@ -297,7 +322,9 @@ def test_drug_discontinuation_clears_prior_medication_state(tmp_path):
     diagnoses_frame = pd.read_csv(diagnoses)
     third_diagnosis = diagnoses_frame.loc[diagnoses_frame["claim_id"].eq("CL2")].copy()
     third_diagnosis["claim_id"] = "CL5"
-    pd.concat([diagnoses_frame, third_diagnosis], ignore_index=True).to_csv(diagnoses, index=False)
+    pd.concat([diagnoses_frame, third_diagnosis], ignore_index=True).to_csv(
+        diagnoses, index=False
+    )
 
     drugs = DrugAssignmentGenerator(
         claims,
@@ -314,7 +341,9 @@ def test_drug_discontinuation_clears_prior_medication_state(tmp_path):
         patients_csv=patients,
         episodes_csv=episodes,
     ).generate()[1]
-    p1 = drugs.loc[drugs["patient_id"].astype(str).eq("P1")].sort_values("prescription_date")
+    p1 = drugs.loc[drugs["patient_id"].astype(str).eq("P1")].sort_values(
+        "prescription_date"
+    )
     assert p1["claim_id"].tolist() == ["CL1", "CL5"]
     assert p1["medication_continuity_state"].tolist() == ["initiated", "initiated"]
 
@@ -323,7 +352,14 @@ def test_provider_archetypes_have_no_exact_source_signature(tmp_path):
     source = pd.DataFrame(
         {
             "Provider_ID": [f"R{i}" for i in range(1, 7)],
-            "Provider_Name": ["病院A", "病院B", "病院C", "診療所D", "診療所E", "診療所F"],
+            "Provider_Name": [
+                "病院A",
+                "病院B",
+                "病院C",
+                "診療所D",
+                "診療所E",
+                "診療所F",
+            ],
             "Provider_Type": ["hospital"] * 3 + ["clinic"] * 3,
             "Provider_Prefecture": ["東京都"] * 3 + ["大阪府"] * 3,
             "Provider_City": ["千代田区", "港区", "新宿区", "大阪市", "堺市", "豊中市"],
@@ -342,10 +378,22 @@ def test_provider_archetypes_have_no_exact_source_signature(tmp_path):
     cities = pd.DataFrame(
         {
             "prefecture": ["東京都"] * 4 + ["大阪府"] * 4,
-            "city": ["千代田区", "港区", "新宿区", "文京区", "大阪市", "堺市", "豊中市", "吹田市"],
+            "city": [
+                "千代田区",
+                "港区",
+                "新宿区",
+                "文京区",
+                "大阪市",
+                "堺市",
+                "豊中市",
+                "吹田市",
+            ],
         }
     )
-    source_path, cities_path = tmp_path / "providers_source.csv", tmp_path / "cities.csv"
+    source_path, cities_path = (
+        tmp_path / "providers_source.csv",
+        tmp_path / "cities.csv",
+    )
     source.to_csv(source_path, index=False)
     cities.to_csv(cities_path, index=False)
     generator = ProviderGenerator(
@@ -353,18 +401,46 @@ def test_provider_archetypes_have_no_exact_source_signature(tmp_path):
         cities_path,
         config=ProviderGeneratorConfig(random_seed=91, minimum_archetype_pool_size=2),
     )
-    providers, specialties = generator.generate_to_csv(tmp_path / "providers.csv", tmp_path / "provider_specialties.csv")
-    assert set(providers["provider_generation_method"]) == {"aggregate_archetype_resample"}
+    providers, specialties = generator.generate_to_csv(
+        tmp_path / "providers.csv", tmp_path / "provider_specialties.csv"
+    )
+    assert set(providers["provider_generation_method"]) == {
+        "aggregate_archetype_resample"
+    }
     assert "provider_archetype_id" in providers.columns
-    expected_strata = pd.Series(
-        list(zip(source["Provider_Type"], source["Provider_Prefecture"], ["100-199"] * 3 + ["0"] * 3))
-    ).value_counts().sort_index()
-    actual_strata = pd.Series(
-        list(zip(providers["provider_type"], providers["prefecture"], providers["bed_count_band"]))
-    ).value_counts().sort_index()
+    expected_strata = (
+        pd.Series(
+            list(
+                zip(
+                    source["Provider_Type"],
+                    source["Provider_Prefecture"],
+                    ["100-199"] * 3 + ["0"] * 3,
+                )
+            )
+        )
+        .value_counts()
+        .sort_index()
+    )
+    actual_strata = (
+        pd.Series(
+            list(
+                zip(
+                    providers["provider_type"],
+                    providers["prefecture"],
+                    providers["bed_count_band"],
+                )
+            )
+        )
+        .value_counts()
+        .sort_index()
+    )
     pd.testing.assert_series_equal(actual_strata, expected_strata)
-    diagnostics = provider_linkage_diagnostics(providers, source, provider_specialties=specialties)
-    exact = diagnostics.loc[diagnostics["metric"].eq("provider_source_exact_match_count")].iloc[0]
+    diagnostics = provider_linkage_diagnostics(
+        providers, source, provider_specialties=specialties
+    )
+    exact = diagnostics.loc[
+        diagnostics["metric"].eq("provider_source_exact_match_count")
+    ].iloc[0]
     assert int(exact["value"]) == 0
     assert exact["status"] == "PASS"
     assert (tmp_path / "provider_linkage_diagnostics.csv").exists()
@@ -382,7 +458,13 @@ def test_provider_archetypes_have_no_exact_source_signature(tmp_path):
         adversarial_signatures,
         city_candidates=["大阪市"],
     )
-    assert ("clinic", "大阪府", city, bed_count, len(specialty_set)) not in adversarial_signatures
+    assert (
+        "clinic",
+        "大阪府",
+        city,
+        bed_count,
+        len(specialty_set),
+    ) not in adversarial_signatures
     assert "合成地域" in city
 
 
@@ -420,13 +502,11 @@ def _forced_high_bed_clinic_generator(tmp_path) -> ProviderGenerator:
     )
     generator._jitter_bed_count = lambda values, band, donor_value: 100
     generator._sample_city = lambda prefecture, donor_city, *, candidates=None: "札幌市"
-    generator._sample_specialty_summary = (
-        lambda summary, provider_type, bed_count: [
-            "respiratory_medicine",
-            "cardiology",
-            "internal_medicine",
-        ]
-    )
+    generator._sample_specialty_summary = lambda summary, provider_type, bed_count: [
+        "respiratory_medicine",
+        "cardiology",
+        "internal_medicine",
+    ]
     return generator
 
 
@@ -450,14 +530,11 @@ def test_provider_type_is_finalized_before_source_signature_avoidance(tmp_path):
 def test_release_safe_provider_generation_fails_closed_on_exact_source_match(tmp_path):
     generator = _forced_high_bed_clinic_generator(tmp_path)
     generator._avoid_exact_source_signature = (
-        lambda provider_type,
-        prefecture,
-        city,
-        bed_count,
-        specialties,
-        bed_band,
-        source_signatures,
-        city_candidates=None: (city, bed_count, specialties)
+        lambda provider_type, prefecture, city, bed_count, specialties, bed_band, source_signatures, city_candidates=None: (
+            city,
+            bed_count,
+            specialties,
+        )
     )
     with pytest.raises(ValueError, match="exact public-source signature"):
         generator.generate()
@@ -478,7 +555,10 @@ def test_max_provider_sample_does_not_narrow_linkage_reference(tmp_path):
     cities = pd.DataFrame(
         {"prefecture": ["東京都"] * 6, "city": [f"区{i}" for i in range(1, 7)]}
     )
-    source_path, cities_path = tmp_path / "providers_source.csv", tmp_path / "cities.csv"
+    source_path, cities_path = (
+        tmp_path / "providers_source.csv",
+        tmp_path / "cities.csv",
+    )
     source.to_csv(source_path, index=False)
     cities.to_csv(cities_path, index=False)
     generator = ProviderGenerator(
@@ -503,10 +583,16 @@ def test_max_provider_sample_does_not_narrow_linkage_reference(tmp_path):
         }
     )
     specialties = pd.DataFrame(
-        {"provider_id": ["H_TEST"], "specialty": ["internal_medicine"], "specialty_rank": [1]}
+        {
+            "provider_id": ["H_TEST"],
+            "specialty": ["internal_medicine"],
+            "specialty_rank": [1],
+        }
     )
     generator.generate = lambda: (providers, specialties)
-    generator.generate_to_csv(tmp_path / "providers.csv", tmp_path / "provider_specialties.csv")
+    generator.generate_to_csv(
+        tmp_path / "providers.csv", tmp_path / "provider_specialties.csv"
+    )
     diagnostics = pd.read_csv(tmp_path / "provider_linkage_diagnostics.csv")
     exact = diagnostics.loc[
         diagnostics["metric"].eq("provider_source_exact_match_count")
@@ -537,9 +623,12 @@ def test_provider_linkage_is_required_and_propagates_to_injected_validation(tmp_
         }
     )
     missing = privacy_report(patients, providers=providers)
-    linkage_gate = missing.loc[missing["metric"].eq("provider_source_linkage_not_assessed")].iloc[0]
+    linkage_gate = missing.loc[
+        missing["metric"].eq("provider_source_linkage_not_assessed")
+    ].iloc[0]
     assert linkage_gate["status"] == "FAIL"
     assert linkage_gate["metric_role"] == "privacy_hard_gate"
+    assert linkage_gate["threshold"] == "assessment_required"
 
     evidence = _write_provider_linkage_bundle(tmp_path)
     injected = tmp_path / "fraud_injected"
@@ -562,6 +651,116 @@ def test_provider_linkage_is_required_and_propagates_to_injected_validation(tmp_
     no_qi_k = no_qi.loc[no_qi["metric"].eq("k_anonymity_min")].iloc[0]
     assert int(no_qi_k["value"]) == 2
     assert int(no_qi_k["denominator"]) == 1
+
+
+def test_privacy_warning_rows_publish_their_configured_thresholds():
+    patients = pd.DataFrame(
+        {
+            "age": [20, 30, 40, 50, 60, 70],
+            "age_band": ["20", "30", "40", "50", "60", "70"],
+            "sex": ["F", "M", "F", "M", "F", "M"],
+            "prefecture": ["東京都"] * 6,
+            "city": [f"city-{index}" for index in range(6)],
+        }
+    )
+    providers = pd.DataFrame(
+        {
+            "provider_id": ["H1", "H2"],
+            "provider_type": ["hospital", "clinic"],
+            "prefecture": ["東京都", "東京都"],
+            "bed_band": ["100-199", "0"],
+            "is_dpc_hospital": [True, False],
+            "city": ["city-1", "city-2"],
+            "bed_count": [120, 0],
+        }
+    )
+    claims = pd.DataFrame(
+        {
+            "claim_month": ["2024-01", "2024-02"],
+            "care_setting": ["inpatient", "outpatient"],
+            "claim_type": ["dpc", "followup"],
+            "prefecture": ["東京都", "東京都"],
+            "total_points": [1000, 2000],
+        }
+    )
+
+    report = privacy_report(patients, providers=providers, claims=claims)
+    thresholds = report.set_index("metric")["threshold"].fillna("").astype(str)
+
+    assert thresholds["quasi_identifier_uniqueness"] == "warn>0.05"
+    assert thresholds["detailed_small_cell_count"] == "warn>0 cells;cell_size<5"
+    assert thresholds["city_suppression_small_cell_count"] == (
+        "warn>0 cells;cell_size<5"
+    )
+    assert thresholds["provider_small_cell_risk"] == "warn>0 cells;cell_size<5"
+    assert thresholds["claim_detailed_rare_combination_risk"] == (
+        "warn>0 singleton cells;cell_size=1"
+    )
+    warning_rows = report.loc[report["status"].eq("WARN")]
+    assert warning_rows["threshold"].fillna("").astype(str).ne("").all()
+    ungated_metrics = {
+        "k_anonymity_p05",
+        "k_anonymity_median",
+        "attribute_disclosure_proxy",
+        "suppression_recommendations",
+        "age_generalization_uniqueness",
+        "age_generalization_unique_ratio",
+        "nearest_neighbor_uniqueness_proxy",
+    }
+    ungated = report.loc[report["metric"].isin(ungated_metrics)]
+    assert set(ungated["metric"]) == ungated_metrics
+    assert set(ungated["status"]) == {"INFO"}
+    assert ungated["threshold"].fillna("").astype(str).str.strip().eq("").all()
+
+
+@pytest.mark.parametrize("threshold", [None, "   ", "nan"])
+def test_evidence_hierarchy_rejects_warning_without_configured_threshold(threshold):
+    frame = pd.DataFrame(
+        [
+            {
+                "family": "billing",
+                "check": "warning without a declared rule",
+                "status": "WARN",
+                "rows_failed": 1,
+                "numerator": 1,
+                "denominator": 10,
+                "metric_value": 0.1,
+                "threshold": threshold,
+            }
+        ]
+    )
+
+    with pytest.raises(ValueError, match="must declare their configured thresholds"):
+        _apply_evidence_hierarchy(frame)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("numerator", ""),
+        ("numerator", -1),
+        ("denominator", 0),
+        ("metric_value", float("inf")),
+    ],
+)
+def test_evidence_hierarchy_rejects_warning_without_finite_quantitative_semantics(
+    field,
+    value,
+):
+    row = {
+        "family": "billing",
+        "check": "warning with invalid quantitative semantics",
+        "status": "WARN",
+        "rows_failed": 1,
+        "numerator": 1,
+        "denominator": 10,
+        "metric_value": 0.1,
+        "threshold": "warn>0",
+    }
+    row[field] = value
+
+    with pytest.raises(ValueError, match="finite numerator"):
+        _apply_evidence_hierarchy(pd.DataFrame([row]))
 
 
 def test_provider_linkage_normalization_is_schema_safe():
@@ -598,7 +797,9 @@ def test_provider_linkage_normalization_is_schema_safe():
 def test_provider_linkage_rejects_truncated_stale_and_mismatched_evidence(tmp_path):
     valid = tmp_path / "valid"
     expected = _write_provider_linkage_bundle(valid)
-    pd.testing.assert_frame_equal(_resolve_provider_linkage_evidence(valid, {}), expected)
+    pd.testing.assert_frame_equal(
+        _resolve_provider_linkage_evidence(valid, {}), expected
+    )
 
     truncated = tmp_path / "truncated"
     shutil.copytree(valid, truncated)
@@ -664,7 +865,9 @@ def test_clinical_validation_is_strict_and_quantitative_by_default():
             "icd10_code": ["O800"],
         }
     )
-    empty_procedures = pd.DataFrame(columns=["claim_id", "procedure_category", "provider_specialty"])
+    empty_procedures = pd.DataFrame(
+        columns=["claim_id", "procedure_category", "provider_specialty"]
+    )
     empty_drugs = pd.DataFrame(columns=["claim_id", "drug_class"])
     empty_dpc = pd.DataFrame(columns=["claim_id", "mdc_code"])
     report = validate_clinical_plausibility(
@@ -741,4 +944,6 @@ def test_fidelity_hierarchy_and_longitudinal_metrics_are_explicit():
         row for row in rows if row["dimension"] == "medication_longitudinal_continuity"
     )
     assert procedure_continuity["numerator"] == procedure_continuity["denominator"] == 1
-    assert medication_continuity["numerator"] == medication_continuity["denominator"] == 1
+    assert (
+        medication_continuity["numerator"] == medication_continuity["denominator"] == 1
+    )

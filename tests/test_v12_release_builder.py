@@ -37,6 +37,7 @@ from japan_claims_anti_fraud.release_builder import (
     _validate_public_manuscript_payloads,
     _validate_release_scenario,
     _validate_aggregate_only_asset,
+    _validate_canonical_manuscript_source_csv,
     _validate_test_evidence,
     build_manuscript_revision_release,
     build_revision_release,
@@ -324,6 +325,125 @@ def test_aggregate_asset_rejects_identifiers_at_underscore_delimiters(
         _validate_aggregate_only_asset(source, "figure_source_csv")
 
 
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        (
+            {
+                "status": "WARN",
+                "warning_count": 1,
+                "configured_threshold": "   ",
+            },
+            "lacks a configured threshold",
+        ),
+        (
+            {"status": "WARN", "warning_count": 1, "numerator": ""},
+            "lacks finite numeric semantics",
+        ),
+        (
+            {"status": "WARN", "warning_count": 1, "denominator": 0},
+            "positive denominator",
+        ),
+        (
+            {
+                "status": "EXPECTED_FRAUD_SIGNAL",
+                "dataset_scope": "fraud_injected",
+                "expected_fraud_signal_count": "",
+                "unjustified_failure_count": 0,
+            },
+            "lacks complete finite numeric semantics",
+        ),
+        (
+            {
+                "status": "EXPECTED_FRAUD_SIGNAL",
+                "dataset_scope": "fraud_injected",
+                "expected_fraud_signal_count": 0,
+                "unjustified_failure_count": 0,
+            },
+            "positive integer expected count",
+        ),
+        (
+            {
+                "status": "EXPECTED_FRAUD_SIGNAL",
+                "dataset_scope": "fraud_injected",
+                "expected_fraud_signal_count": 1,
+                "unjustified_failure_count": 1,
+            },
+            "zero unjustified counts",
+        ),
+        (
+            {
+                "status": "EXPECTED_FRAUD_SIGNAL",
+                "dataset_scope": "fraud_injected",
+                "expected_fraud_signal_count": 1,
+                "unjustified_failure_count": 0,
+                "configured_threshold": "",
+            },
+            "lacks a configured threshold",
+        ),
+        (
+            {"metric_or_check": "nan"},
+            "unnamed evidence row",
+        ),
+        (
+            {
+                "evidence_class": "directly_calibrated_external",
+                "directly_targeted": False,
+            },
+            "class/direct-targeting mismatch",
+        ),
+        (
+            {"directly_targeted": "maybe"},
+            "not an explicit boolean",
+        ),
+    ],
+)
+def test_release_rejects_incomplete_quantitative_validation_semantics(
+    tmp_path,
+    overrides,
+    message,
+):
+    identifier = "Table3_quantitative_validation"
+    kind, columns, _, row_count = CANONICAL_MANUSCRIPT_SOURCE_CSV_PROFILES[identifier]
+    source = tmp_path / "Table3_quantitative_validation_source.csv"
+    with source.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=columns, lineterminator="\n")
+        writer.writeheader()
+        for row_number in range(row_count):
+            row = {
+                "evidence_class": "internal_structural_integrity",
+                "metric_or_check": f"validation_check_{row_number}",
+                "dataset_scope": (
+                    "clean" if row_number < row_count // 2 else "fraud_injected"
+                ),
+                "numerator": 1,
+                "denominator": 1,
+                "value": 1,
+                "reference_source": "configured software rules",
+                "configured_threshold": 1,
+                "status": "PASS",
+                "warning_count": 0,
+                "failure_count": 0,
+                "expected_fraud_signal_count": "",
+                "unjustified_failure_count": "",
+                "rows_failed": 0,
+                "interpretation": "Verified validation fixture.",
+                "directly_targeted": False,
+            }
+            if row_number == 0:
+                row.update(overrides)
+            writer.writerow(row)
+
+    entry = {"source_columns": list(columns), "source_row_count": row_count}
+    with pytest.raises(ValueError, match=message):
+        _validate_canonical_manuscript_source_csv(
+            source,
+            kind,
+            identifier,
+            entry,
+        )
+
+
 def _sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -430,7 +550,32 @@ def _write_release_asset_fixture(tmp_path, output_root, identity, run_ids):
             writer = csv.writer(handle, lineterminator="\n")
             writer.writerow(columns)
             for row_number in range(maximum_rows):
-                writer.writerow([f"aggregate_{row_number}" for _ in columns])
+                if identifier == "Table3_quantitative_validation":
+                    values = {
+                        "evidence_class": "internal_structural_integrity",
+                        "metric_or_check": f"validation_check_{row_number}",
+                        "dataset_scope": (
+                            "clean"
+                            if row_number < maximum_rows // 2
+                            else "fraud_injected"
+                        ),
+                        "numerator": 1,
+                        "denominator": 1,
+                        "value": 1,
+                        "reference_source": "configured software rules",
+                        "configured_threshold": 1,
+                        "status": "PASS",
+                        "warning_count": 0,
+                        "failure_count": 0,
+                        "expected_fraud_signal_count": "",
+                        "unjustified_failure_count": "",
+                        "rows_failed": 0,
+                        "interpretation": "Verified validation fixture.",
+                        "directly_targeted": False,
+                    }
+                    writer.writerow([values[column] for column in columns])
+                else:
+                    writer.writerow([f"aggregate_{row_number}" for _ in columns])
 
     figure_assets = []
     for identifier in figure_ids:
@@ -1249,18 +1394,14 @@ def test_manuscript_release_contract_requires_all_scenarios_and_registry_binding
     observation_tables = {
         "patients.csv": "patient_id\nP1\n",
         "providers.csv": "provider_id\nH1\n",
-        "provider_specialties.csv": (
-            "provider_id,specialty\nH1,internal_medicine\n"
-        ),
+        "provider_specialties.csv": ("provider_id,specialty\nH1,internal_medicine\n"),
         "episodes.csv": (
             "episode_id,episode_start_date,episode_end_date,start_date,end_date\n"
             f"E1,{observation_start},{observation_start},{observation_start},{observation_start}\n"
             f"E2,{observation_end},{observation_end},{observation_end},{observation_end}\n"
         ),
         "claims.csv": (
-            "claim_id,claim_date\n"
-            f"CL1,{observation_start}\n"
-            f"CL2,{observation_end}\n"
+            f"claim_id,claim_date\nCL1,{observation_start}\nCL2,{observation_end}\n"
         ),
         "claim_diagnoses.csv": (
             "claim_diagnosis_id,onset_date\n"
@@ -1516,9 +1657,7 @@ def test_manuscript_release_contract_requires_all_scenarios_and_registry_binding
             "feature,source\nx,test\n", encoding="utf-8"
         )
         (features / "feature_mart_claim_level.csv").write_text(
-            "claim_date\n"
-            f"{observation_start}\n"
-            f"{observation_end}\n",
+            f"claim_date\n{observation_start}\n{observation_end}\n",
             encoding="utf-8",
         )
         (model / "split_manifest.json").write_text(
@@ -2151,9 +2290,7 @@ def test_manuscript_release_contract_requires_all_scenarios_and_registry_binding
     private_completion = private_scenario / "scenario_completion.json"
     original_model_checkpoint = private_model_checkpoint.read_bytes()
     original_completion = private_completion.read_bytes()
-    tampered_model_checkpoint = json.loads(
-        original_model_checkpoint.decode("utf-8")
-    )
+    tampered_model_checkpoint = json.loads(original_model_checkpoint.decode("utf-8"))
     tampered_model_checkpoint["result"]["observation_window_contract"][
         "final_test_end_date"
     ] = "2025-04-01"
@@ -2178,9 +2315,7 @@ def test_manuscript_release_contract_requires_all_scenarios_and_registry_binding
     original_injected_claims = private_injected_claims.read_bytes()
     original_generate_checkpoint = private_generate_checkpoint.read_bytes()
     private_injected_claims.write_text(
-        "claim_id,claim_date\n"
-        f"CL1,{observation_start}\n"
-        "CL2,2025-04-01\n",
+        f"claim_id,claim_date\nCL1,{observation_start}\nCL2,2025-04-01\n",
         encoding="utf-8",
     )
     tampered_generate_checkpoint = json.loads(
@@ -2232,9 +2367,7 @@ def test_manuscript_release_contract_requires_all_scenarios_and_registry_binding
             "fraud_prevalence_reconciliation.json"
         )
         prevalence = json.loads(forged[prevalence_path].decode("utf-8"))
-        prevalence["observation_window_audit"]["final_claim_date_max"] = (
-            "2025-03-30"
-        )
+        prevalence["observation_window_audit"]["final_claim_date_max"] = "2025-03-30"
         forged[prevalence_path] = json.dumps(prevalence).encode("utf-8")
         split_path = f"{scenario_prefix}/model/split_manifest.json"
         split = json.loads(forged[split_path].decode("utf-8"))
@@ -2293,9 +2426,9 @@ def test_manuscript_release_contract_requires_all_scenarios_and_registry_binding
         _validate_public_manuscript_payloads(
             tamper_public_json(
                 "scenarios/primary_seed_202604/checkpoints/model.json",
-                lambda payload: payload["result"][
-                    "observation_window_contract"
-                ].update({"unexpected_field": "forged"}),
+                lambda payload: payload["result"]["observation_window_contract"].update(
+                    {"unexpected_field": "forged"}
+                ),
             )
         )
 
@@ -2322,9 +2455,7 @@ def test_manuscript_release_contract_requires_all_scenarios_and_registry_binding
         _validate_public_manuscript_payloads(
             tamper_public_json(
                 "scenarios/primary_seed_202604/checkpoints/readiness.json",
-                lambda payload: payload["result"].update(
-                    {"readiness_status": "FAIL"}
-                ),
+                lambda payload: payload["result"].update({"readiness_status": "FAIL"}),
             )
         )
 

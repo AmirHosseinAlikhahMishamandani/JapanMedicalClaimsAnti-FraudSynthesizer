@@ -106,6 +106,22 @@ def test_static_figure_bytes_are_deterministic_and_metadata_free() -> None:
     assert forbidden.isdisjoint({kind for kind, _ in module._png_chunks(first[0])})
 
 
+def test_latex_escape_preserves_comparison_and_bar_symbols() -> None:
+    module = _module()
+
+    assert module._latex_escape("|z|>6; cell_size<5") == (
+        r"\textbar{}z\textbar{}\textgreater{}6; "
+        r"cell\_size\textless{}5"
+    )
+
+
+@pytest.mark.parametrize("value", ["nan", " NONE ", "null"])
+def test_optional_text_normalizes_literal_null_sentinels(value) -> None:
+    module = _module()
+
+    assert module._clean_optional_text(value) == ""
+
+
 def test_scenario_validation_accepts_only_bound_marginal_fingerprint(
     tmp_path: Path,
 ) -> None:
@@ -199,16 +215,22 @@ def test_scenario_validation_accepts_only_bound_marginal_fingerprint(
         bound_fingerprint,
     )
 
-    assert module._validate_scenario(
-        tmp_path,
-        "primary_seed_202604",
-        base_fingerprint,
-    )["generation_run_id"] == "run-primary_seed_202604"
-    assert module._validate_scenario(
-        tmp_path,
-        module.MARGINAL_COMPARATOR_SCENARIO_ID,
-        base_fingerprint,
-    )["generation_run_id"] == "run-marginal_comparator_seed_202604"
+    assert (
+        module._validate_scenario(
+            tmp_path,
+            "primary_seed_202604",
+            base_fingerprint,
+        )["generation_run_id"]
+        == "run-primary_seed_202604"
+    )
+    assert (
+        module._validate_scenario(
+            tmp_path,
+            module.MARGINAL_COMPARATOR_SCENARIO_ID,
+            base_fingerprint,
+        )["generation_run_id"]
+        == "run-marginal_comparator_seed_202604"
+    )
 
     manifest_path = comparator / "scenario_manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -708,3 +730,310 @@ def test_feature_importance_source_rejects_unknown_method(monkeypatch) -> None:
         match="unsupported fitted-model method",
     ):
         module._build_feature_importance_source(None)
+
+
+def test_validation_table_source_includes_reference_fidelity_without_nan_labels(
+    monkeypatch,
+) -> None:
+    module = _module()
+    validation = pd.DataFrame(
+        [
+            {
+                "evidence_class": "internal_structural_integrity",
+                "status": "PASS",
+                "dataset_scope": "",
+                "directly_targeted": False,
+                "metric": float("nan"),
+                "check": "claims.claim_id unique",
+                "metric_value": float("nan"),
+                "value": float("nan"),
+                "rows_failed": 0,
+                "numerator": 0,
+                "denominator": 10,
+                "reference_source": float("nan"),
+                "threshold": float("nan"),
+                "interpretation": "Internal software check.",
+            },
+            {
+                "evidence_class": "privacy_release_governance",
+                "status": "WARN",
+                "dataset_scope": "",
+                "directly_targeted": False,
+                "metric": "small_cell_fraction",
+                "check": float("nan"),
+                "metric_value": 0.25,
+                "value": float("nan"),
+                "rows_failed": float("nan"),
+                "numerator": 5,
+                "denominator": 20,
+                "reference_source": "Synthetic quasi-identifiers",
+                "threshold": "warn>0.1",
+                "interpretation": "Release-governance diagnostic.",
+            },
+        ]
+    )
+    fidelity = pd.DataFrame(
+        [
+            {
+                "dimension": "diagnosis_procedure_joint",
+                "metric": "js_divergence",
+                "metric_name": "js_divergence",
+                "reference_source": "synthetic-only longitudinal diagnostic",
+                "value": 0.12,
+                "numerator": 100,
+                "denominator": 100,
+                "evidence_class": "synthetic_only_diagnostic",
+                "directly_targeted": False,
+                "threshold": float("nan"),
+                "interpretation": "Not held-out external validation.",
+                "status": "INFO",
+            }
+        ]
+    )
+
+    monkeypatch.setattr(module, "_path", lambda _context, relative: Path(relative))
+
+    def fake_read_csv(path: Path, _required) -> pd.DataFrame:
+        if path.name == "reference_fidelity_report.csv":
+            return fidelity.copy()
+        frame = validation.copy()
+        frame["dataset_scope"] = (
+            "fraud_injected" if "validation_injected" in path.parts else "clean"
+        )
+        if "validation_injected" in path.parts:
+            frame = pd.concat(
+                [
+                    frame,
+                    pd.DataFrame(
+                        [
+                            {
+                                "evidence_class": "internal_clinical_rule_consistency",
+                                "status": "EXPECTED_FRAUD_SIGNAL",
+                                "dataset_scope": "fraud_injected",
+                                "directly_targeted": False,
+                                "metric": float("nan"),
+                                "check": "diagnosis-drug compatibility",
+                                "metric_value": 1.0,
+                                "value": 1.0,
+                                "rows_failed": 0,
+                                "expected_fraud_signal_rows": 166,
+                                "unjustified_rows_failed": 0,
+                                "numerator": 62133,
+                                "denominator": 62133,
+                                "reference_source": (
+                                    "generated relational tables and configured "
+                                    "software rules"
+                                ),
+                                "threshold": 1.0,
+                                "interpretation": "Expected injected signal only.",
+                            }
+                        ]
+                    ),
+                ],
+                ignore_index=True,
+            )
+        return frame
+
+    monkeypatch.setattr(module, "_read_csv", fake_read_csv)
+
+    result = module._build_validation_table_source(None)
+
+    assert len(result) == 7
+    assert set(result["dataset_scope"]) == {"clean", "fraud_injected"}
+    assert set(result["metric_or_check"]) == {
+        "claims.claim_id unique",
+        "small_cell_fraction",
+        "diagnosis_procedure_joint: js_divergence",
+        "diagnosis-drug compatibility",
+    }
+    claim_check_sources = result.loc[
+        result["metric_or_check"].eq("claims.claim_id unique"), "reference_source"
+    ]
+    assert set(claim_check_sources) == {
+        "generated relational tables and configured software rules"
+    }
+    for column in [
+        "evidence_class",
+        "metric_or_check",
+        "reference_source",
+        "configured_threshold",
+        "interpretation",
+    ]:
+        assert "nan" not in {str(value).lower() for value in result[column]}
+    expected = result.loc[
+        result["metric_or_check"].eq("diagnosis-drug compatibility")
+    ].iloc[0]
+    assert expected["expected_fraud_signal_count"] == 166
+    assert expected["unjustified_failure_count"] == 0
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        (
+            {"status": "WARN", "configured_threshold": "   "},
+            "lacks a configured threshold",
+        ),
+        (
+            {"status": "WARN", "numerator": ""},
+            "lacks finite numeric semantics",
+        ),
+        (
+            {"status": "WARN", "denominator": 0},
+            "positive denominator",
+        ),
+        (
+            {
+                "status": "EXPECTED_FRAUD_SIGNAL",
+                "dataset_scope": "fraud_injected",
+                "expected_fraud_signal_count": "",
+            },
+            "lacks complete finite numeric semantics",
+        ),
+        (
+            {
+                "status": "EXPECTED_FRAUD_SIGNAL",
+                "dataset_scope": "fraud_injected",
+                "expected_fraud_signal_count": 0,
+            },
+            "positive integer expected count",
+        ),
+        (
+            {
+                "status": "EXPECTED_FRAUD_SIGNAL",
+                "dataset_scope": "fraud_injected",
+                "unjustified_failure_count": 1,
+            },
+            "zero unjustified counts",
+        ),
+        (
+            {
+                "status": "EXPECTED_FRAUD_SIGNAL",
+                "dataset_scope": "fraud_injected",
+                "configured_threshold": "",
+            },
+            "lacks a configured threshold",
+        ),
+        (
+            {
+                "evidence_class": "directly_calibrated_external",
+                "directly_targeted": False,
+            },
+            "class/direct-targeting mismatch",
+        ),
+        (
+            {"directly_targeted": "maybe"},
+            "must be explicit booleans",
+        ),
+    ],
+)
+def test_validation_table_rejects_incomplete_quantitative_semantics(
+    overrides,
+    message,
+) -> None:
+    module = _module()
+    row = {
+        "evidence_class": "privacy_release_governance",
+        "metric_or_check": "small_cell_fraction",
+        "dataset_scope": "clean",
+        "numerator": 5,
+        "denominator": 20,
+        "value": 0.25,
+        "configured_threshold": "warn>0.1",
+        "status": "WARN",
+        "rows_failed": 0,
+        "expected_fraud_signal_count": 1,
+        "unjustified_failure_count": 0,
+        "directly_targeted": False,
+    }
+    row.update(overrides)
+
+    with pytest.raises(ValueError, match=message):
+        module._validate_quantitative_validation_rows(pd.DataFrame([row]))
+
+
+def test_validation_table_dependencies_bind_both_fidelity_reports() -> None:
+    module = _module()
+
+    dependencies = set(
+        module._table_dependency_plan()["Table3_quantitative_validation"]
+    )
+
+    assert dependencies == {
+        "primary_seed_202604/generate/validation_clean/validation_report_v2.csv",
+        "primary_seed_202604/generate/validation_clean/reference_fidelity_report.csv",
+        "primary_seed_202604/generate/validation_injected/validation_report_v2.csv",
+        "primary_seed_202604/generate/validation_injected/reference_fidelity_report.csv",
+    }
+
+
+def test_validation_table_contract_matches_release_validator() -> None:
+    module = _module()
+    from japan_claims_anti_fraud import release_builder
+
+    kind, columns, minimum_rows, maximum_rows = (
+        release_builder.CANONICAL_MANUSCRIPT_SOURCE_CSV_PROFILES[
+            "Table3_quantitative_validation"
+        ]
+    )
+    label, scenarios, dependencies = (
+        release_builder.CANONICAL_MANUSCRIPT_ASSET_BINDINGS[
+            "Table3_quantitative_validation"
+        ]
+    )
+
+    assert kind == "table_source_data"
+    assert columns == module.EXPECTED_SOURCE_COLUMNS["Table3_quantitative_validation"]
+    assert (minimum_rows, maximum_rows) == module.EXPECTED_SOURCE_ROW_RANGES[
+        "Table3_quantitative_validation"
+    ]
+    assert label == "tab:validation"
+    assert scenarios == ("primary_seed_202604",)
+    assert (
+        dependencies
+        == module._table_dependency_plan()["Table3_quantitative_validation"]
+    )
+
+
+def test_validation_tex_selection_keeps_priority_and_predeclared_representatives() -> (
+    None
+):
+    module = _module()
+    rows = [
+        {
+            "status": status,
+            "dataset_scope": "fraud_injected",
+            "evidence_class": "privacy_release_governance",
+            "metric_or_check": f"priority_{status.lower()}",
+        }
+        for status in ["WARN", "FAIL", "EXPECTED_FRAUD_SIGNAL"]
+    ]
+    rows.extend(
+        {
+            "status": "PASS" if "directly_calibrated" in evidence_class else "INFO",
+            "dataset_scope": scope,
+            "evidence_class": evidence_class,
+            "metric_or_check": metric_or_check,
+        }
+        for scope, evidence_class, metric_or_check in module.VALIDATION_TABLE_REPRESENTATIVES
+    )
+    rows.append(
+        {
+            "status": "INFO",
+            "dataset_scope": "clean",
+            "evidence_class": "synthetic_only_diagnostic",
+            "metric_or_check": "unselected_extra_diagnostic",
+        }
+    )
+    frame = pd.DataFrame(rows)
+
+    selected = module._validation_tex_selection(frame)
+
+    assert {"WARN", "FAIL", "EXPECTED_FRAUD_SIGNAL"}.issubset(set(selected["status"]))
+    selected_keys = set(
+        selected[["dataset_scope", "evidence_class", "metric_or_check"]].itertuples(
+            index=False, name=None
+        )
+    )
+    assert set(module.VALIDATION_TABLE_REPRESENTATIVES).issubset(selected_keys)
+    assert "unselected_extra_diagnostic" not in set(selected["metric_or_check"])

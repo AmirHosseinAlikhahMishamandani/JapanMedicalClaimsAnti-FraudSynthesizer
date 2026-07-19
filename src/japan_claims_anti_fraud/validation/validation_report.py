@@ -435,6 +435,38 @@ def _apply_evidence_hierarchy(report: pd.DataFrame) -> pd.DataFrame:
         out["numerator"] = pd.NA
     if "denominator" not in out.columns:
         out["denominator"] = pd.NA
+    explicit_numerator = pd.to_numeric(out["numerator"], errors="coerce")
+    explicit_denominator = pd.to_numeric(out["denominator"], errors="coerce")
+    explicit_value = pd.to_numeric(
+        out.get("metric_value", pd.Series(pd.NA, index=out.index)),
+        errors="coerce",
+    )
+    if "value" in out.columns:
+        explicit_value = explicit_value.where(
+            explicit_value.notna(), pd.to_numeric(out["value"], errors="coerce")
+        )
+    warning = out["status"].astype(str).eq("WARN")
+    finite_numerator = explicit_numerator.map(
+        lambda value: pd.notna(value) and math.isfinite(float(value))
+    )
+    finite_denominator = explicit_denominator.map(
+        lambda value: pd.notna(value) and math.isfinite(float(value))
+    )
+    finite_value = explicit_value.map(
+        lambda value: pd.notna(value) and math.isfinite(float(value))
+    )
+    warning_without_quantitative_semantics = warning & (
+        ~finite_numerator
+        | explicit_numerator.lt(0)
+        | ~finite_denominator
+        | explicit_denominator.le(0)
+        | ~finite_value
+    )
+    if warning_without_quantitative_semantics.any():
+        raise ValueError(
+            "WARN validation rows must declare a finite numerator (non-negative), "
+            "positive finite denominator, and finite metric value"
+        )
     failed = pd.to_numeric(
         out.get("rows_failed", pd.Series(0, index=out.index)),
         errors="coerce",
@@ -457,7 +489,24 @@ def _apply_evidence_hierarchy(report: pd.DataFrame) -> pd.DataFrame:
     if "threshold" not in out.columns:
         out["threshold"] = ""
     out["threshold"] = out["threshold"].fillna("")
-    internal_threshold = out["threshold"].astype(str).eq("") & out[
+    normalized_threshold = out["threshold"].astype(str).str.strip().str.lower()
+    warning_without_threshold = out["status"].astype(str).eq(
+        "WARN"
+    ) & normalized_threshold.isin({"", "nan", "none", "null"})
+    if warning_without_threshold.any():
+        missing_checks = sorted(
+            out.loc[warning_without_threshold]
+            .get("check", out.loc[warning_without_threshold].get("metric"))
+            .fillna("unnamed warning")
+            .astype(str)
+            .unique()
+            .tolist()
+        )
+        raise ValueError(
+            "WARN validation rows must declare their configured thresholds: "
+            f"{missing_checks}"
+        )
+    internal_threshold = out["threshold"].astype(str).str.strip().eq("") & out[
         "evidence_class"
     ].str.startswith(("internal_", "fraud_plan_"))
     out.loc[internal_threshold, "threshold"] = 1.0
