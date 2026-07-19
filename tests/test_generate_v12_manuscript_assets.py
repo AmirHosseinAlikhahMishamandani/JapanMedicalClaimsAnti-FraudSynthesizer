@@ -638,3 +638,73 @@ def test_public_builder_projects_away_unexpected_identifier_columns(
 
     assert result.columns.tolist() == ["feature", "importance", "method", "status"]
     assert "claim_id" not in result.columns
+
+
+@pytest.mark.parametrize(
+    "method", ["native_feature_importance", "absolute_model_coefficient"]
+)
+def test_feature_importance_source_accepts_supported_fitted_model_methods(
+    monkeypatch, method: str
+) -> None:
+    module = _module()
+    upstream = pd.DataFrame(
+        {
+            "feature": ["num__claim_count", "cat__provider_type_clinic"],
+            "importance": [0.5, 0.25],
+            "method": [method, method],
+            "status": ["AVAILABLE", "AVAILABLE"],
+        }
+    )
+    monkeypatch.setattr(module, "_path", lambda *_args: Path("unused.csv"))
+    monkeypatch.setattr(module, "_read_csv", lambda *_args: upstream.copy())
+
+    result = module._build_feature_importance_source(None)
+
+    assert set(result["method"]) == {method}
+    assert result["feature"].tolist() == [
+        "num__claim_count",
+        "cat__provider_type_clinic",
+    ]
+
+
+def test_feature_importance_source_rejects_mixed_methods(monkeypatch) -> None:
+    module = _module()
+    upstream = pd.DataFrame(
+        {
+            "feature": ["num__claim_count", "cat__provider_type_clinic"],
+            "importance": [0.5, 0.25],
+            "method": [
+                "native_feature_importance",
+                "absolute_model_coefficient",
+            ],
+            "status": ["AVAILABLE", "AVAILABLE"],
+        }
+    )
+    monkeypatch.setattr(module, "_path", lambda *_args: Path("unused.csv"))
+    monkeypatch.setattr(module, "_read_csv", lambda *_args: upstream.copy())
+
+    with pytest.raises(
+        ValueError,
+        match="mixes fitted-model methods",
+    ):
+        module._build_feature_importance_source(None)
+
+
+def test_feature_importance_source_rejects_unknown_method(monkeypatch) -> None:
+    module = _module()
+    upstream = pd.DataFrame(
+        {
+            "feature": ["num__claim_count"],
+            "importance": [0.5],
+            "method": ["shap_value"],
+            "status": ["AVAILABLE"],
+        }
+    )
+    monkeypatch.setattr(module, "_path", lambda *_args: Path("unused.csv"))
+    monkeypatch.setattr(module, "_read_csv", lambda *_args: upstream.copy())
+
+    with pytest.raises(
+        ValueError,
+        match="unsupported fitted-model method",
+    ):
+        module._build_feature_importance_source(None)

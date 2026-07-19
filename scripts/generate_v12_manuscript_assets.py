@@ -1669,13 +1669,18 @@ def _build_feature_importance_source(context: RunContext) -> pd.DataFrame:
     frame = frame.loc[frame["status"].astype(str).eq("AVAILABLE")]
     frame["importance"] = _numeric_column(frame, "importance", "feature importance")
     if frame.empty or (frame["importance"] < 0).any():
-        raise ValueError("Native feature importance is empty or negative")
-    if set(frame["method"].astype(str)) != {"native_feature_importance"}:
-        raise ValueError(
-            "Feature importance is not the declared fitted-model native method"
-        )
+        raise ValueError("Fitted-model feature attribution is empty or negative")
+    methods = set(frame["method"].astype(str))
+    supported_methods = {
+        "native_feature_importance",
+        "absolute_model_coefficient",
+    }
+    if len(methods) != 1:
+        raise ValueError("Feature attribution mixes fitted-model methods")
+    if not methods.issubset(supported_methods):
+        raise ValueError("Feature attribution uses an unsupported fitted-model method")
     if frame["feature"].astype(str).duplicated().any():
-        raise ValueError("Native feature importance repeats transformed feature names")
+        raise ValueError("Feature attribution repeats transformed feature names")
     return frame.sort_values(
         ["importance", "feature"], ascending=[False, True], kind="stable"
     ).head(15)
@@ -2706,18 +2711,50 @@ def _feature_label(value: object) -> str:
     return label.replace("_", " ")
 
 
+def _feature_importance_presentation(
+    frame: pd.DataFrame,
+) -> tuple[str, str, str, str]:
+    method = str(frame["method"].iloc[0])
+    if method == "absolute_model_coefficient":
+        return (
+            "Selected-model transformed-feature coefficients",
+            "Top 15 absolute coefficients on the preprocessed design matrix",
+            "Absolute fitted coefficient magnitude",
+            (
+                "Top transformed predictors ranked by absolute fitted coefficient magnitude for the selected "
+                "linear model. Numeric predictors were median-imputed and standardized; categorical predictors "
+                "were most-frequent-imputed and one-hot encoded. Absolute values omit coefficient direction and "
+                "are model-scale associations, not SHAP values or causal effects."
+            ),
+        )
+    if method == "native_feature_importance":
+        return (
+            "Selected-model transformed-feature importance",
+            "Top 15 estimator-reported values on the preprocessed design matrix",
+            "Estimator-native feature importance",
+            (
+                "Top transformed predictors ranked by the selected tree model's estimator-reported feature "
+                "importance. Feature names are those emitted by the preprocessing pipeline. Values are "
+                "estimator-specific and are not directly comparable across model families; they are not "
+                "permutation importance, SHAP values, or causal effects."
+            ),
+        )
+    raise ValueError(f"Unsupported feature-attribution method: {method}")
+
+
 def _render_feature_importance(frame: pd.DataFrame) -> Figure:
     work = frame.sort_values("importance", ascending=True, kind="stable")
+    title, subtitle, axis_label, _ = _feature_importance_presentation(work)
     fig, ax = plt.subplots(figsize=(8.4, 6.2))
     y = np.arange(len(work))
     ax.barh(y, work["importance"], color=BLUE, edgecolor=INK, linewidth=0.45)
     ax.set_yticks(y, [_feature_label(value) for value in work["feature"]])
-    ax.set_xlabel("Native transformed-feature importance", color=INK)
+    ax.set_xlabel(axis_label, color=INK)
     _style_axis(ax)
     _title(
         fig,
-        "Selected-model transformed-feature importance",
-        "Top 15 fitted-model importances; names come from the preprocessing pipeline",
+        title,
+        subtitle,
     )
     fig.subplots_adjust(left=0.39, right=0.96, bottom=0.12, top=0.88)
     return fig
@@ -3498,6 +3535,10 @@ def _canonical_run_context_dependency_paths() -> tuple[str, ...]:
 def _figure_builds(context: RunContext) -> list[FigureBuild]:
     primary = (PRIMARY_SCENARIO_ID,)
     dependencies = _figure_dependency_plan()
+    feature_importance = _build_feature_importance_source(context)
+    feature_title, _, _, feature_caption = _feature_importance_presentation(
+        feature_importance
+    )
     return [
         FigureBuild(
             "Fig1_pipeline_flow",
@@ -3545,12 +3586,9 @@ def _figure_builds(context: RunContext) -> list[FigureBuild]:
             "Fig4_feature_importance",
             "fig:feature_importance",
             "Fig4_feature_importance",
-            "Selected-model transformed-feature importance",
-            (
-                "Top fitted-model importances mapped to the exact transformed feature names emitted by the "
-                "preprocessing pipeline. Values are native model importances, not SHAP values."
-            ),
-            _build_feature_importance_source(context),
+            feature_title,
+            feature_caption,
+            feature_importance,
             primary,
             dependencies["Fig4_feature_importance"],
             _render_feature_importance,
