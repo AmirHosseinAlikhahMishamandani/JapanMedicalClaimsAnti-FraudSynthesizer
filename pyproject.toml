@@ -63,3 +63,7 @@ markers = [
   "slow: manuscript-scale acceptance tests that are not suitable for routine CI",
   "medium: medium-size deterministic acceptance tests",
 ]
+
+[tool.ruff.lint.per-file-ignores]
+# The legacy checkout entry point bootstraps ``src`` before importing the package.
+"main.py" = ["E402"]
