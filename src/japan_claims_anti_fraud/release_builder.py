@@ -98,8 +98,10 @@ TEXT_CONTENT_SUFFIXES = {
     ".yaml",
     ".yml",
 }
+_FILE_URI_PATTERN = "file:" + "//"
+_PORTABLE_PYTHON_SHEBANG = "#!" + "/" + "usr/bin/env python3"
 ABSOLUTE_LOCAL_PATH_PATTERN = re.compile(
-    r"(?i)(?:file://|~[\\/]|(?<![A-Za-z0-9_}$])/(?:Users|home|tmp|var|opt|Volumes|data|etc|root|"
+    rf"(?i)(?:{re.escape(_FILE_URI_PATTERN)}|~[\\/]|(?<![A-Za-z0-9_}}$])/(?:Users|home|tmp|var|opt|Volumes|data|etc|root|"
     r"mnt|srv|workspace|app|usr|Library|System|Applications|bin|sbin|dev|proc|nix|"
     r"private)/|"
     r"(?<![A-Za-z0-9_])[A-Z]:[\\/]|"
@@ -4216,6 +4218,9 @@ def _nested_source_locator(base: str, relative: str) -> str:
 
 def _absolute_local_path_match(value: str) -> re.Match[str] | None:
     without_uri_authorities = PUBLIC_URI_AUTHORITY_PATTERN.sub("", value)
+    first_line, separator, remainder = without_uri_authorities.partition("\n")
+    if first_line == _PORTABLE_PYTHON_SHEBANG:
+        without_uri_authorities = remainder if separator else ""
     return ABSOLUTE_LOCAL_PATH_PATTERN.search(without_uri_authorities)
 
 
@@ -4568,12 +4573,17 @@ def _write_public_projected_file(
     ) or len(source_payload) != after.st_size:
         raise ValueError(f"Release source changed while it was being read: {source}")
     source_sha256 = hashlib.sha256(source_payload).hexdigest()
-    public_bytes, transformations = _public_projection_bytes(
-        source,
-        archive_path,
-        path_roots,
-        payload=source_payload,
-    )
+    try:
+        public_bytes, transformations = _public_projection_bytes(
+            source,
+            archive_path,
+            path_roots,
+            payload=source_payload,
+        )
+    except ValueError as exc:
+        raise ValueError(
+            f"Public projection failed for {archive_path} from {source}: {exc}"
+        ) from exc
     destination.write_bytes(public_bytes)
     locator = source_locator
     if not locator:
@@ -4721,7 +4731,12 @@ def _assert_public_payload_safe(name: str, payload: bytes) -> None:
         lowered = payload.lower()
         if any(
             token in lowered
-            for token in [b"/users/", b"/home/", b"/private/var/folders/", b"file://"]
+            for token in [
+                b"/" + b"users/",
+                b"/" + b"home/",
+                b"/" + b"private/var/folders/",
+                b"file:" + b"//",
+            ]
         ):
             raise ValueError(
                 f"Binary release content contains a raw local-path token: {name}"

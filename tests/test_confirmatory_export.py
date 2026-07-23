@@ -24,15 +24,12 @@ def _sha(path: Path) -> str:
 
 
 def _canonical_sha(payload: object) -> str:
-    content = (
-        json.dumps(
-            payload,
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-            allow_nan=False,
-        )
-        + "\n"
+    content = json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
     ).encode()
     return hashlib.sha256(content).hexdigest()
 
@@ -227,10 +224,14 @@ def _fixture(tmp_path: Path) -> tuple[Path, Path]:
                 "reviewed_claims": 10,
                 "precision_at_k": 0.8,
                 "recall_at_k": 0.4,
+                "f1_at_k": 0.53,
+                "lift_at_k": 8.0,
                 "false_positives_at_k": 2,
                 "fraud_amount_recovered_at_k": 1000.0,
+                "expected_investigation_value_at_k": 950.0,
                 "cost_sensitive_utility_at_k": 900.0,
                 "evaluation_scope": scope,
+                "claim_id": "CLM-PRIVATE-MUST-BE-DROPPED",
             }
         ]
     ).to_csv(model / "top_k_metrics.csv", index=False)
@@ -240,9 +241,15 @@ def _fixture(tmp_path: Path) -> tuple[Path, Path]:
                 "threshold_strategy": "cost_sensitive",
                 "threshold": 0.25,
                 "selected_for_operation": True,
+                "derived_on": "pre_final_calibration_interval",
+                "investigation_cost_yen": 1000.0,
+                "false_positive_penalty_yen": 500.0,
+                "true_positives": 30,
                 "precision": 0.5,
                 "recall": 0.75,
                 "false_positives": 20,
+                "true_negatives": 900,
+                "false_negatives": 10,
                 "fraud_amount_recovered_yen": 1200.0,
                 "evaluation_scope": scope,
             }
@@ -252,7 +259,13 @@ def _fixture(tmp_path: Path) -> tuple[Path, Path]:
         [
             {
                 "model": "LogisticRegression",
+                "selection_metric": "fraud_amount_recovered_at_1pct",
                 "selection_mean": 100.0,
+                "selection_std": 5.0,
+                "outer_folds": 5,
+                "mean_pr_auc": 0.8,
+                "std_pr_auc": 0.02,
+                "selection_objective_requested": "fraud_amount_recovered_at_1pct",
                 "evaluation_scope": "development_nested_temporal_cv",
             }
         ]
@@ -300,6 +313,10 @@ def test_export_confirmatory_evidence_validates_and_projects(tmp_path):
     assert set(
         pd.read_csv(destination / "confirmatory_top_k_curve.csv")["evaluation_scope"]
     ) == {"precommitted_new_seed_single_access_final_interval"}
+    assert (
+        "claim_id"
+        not in pd.read_csv(destination / "confirmatory_top_k_curve.csv").columns
+    )
 
 
 def test_export_confirmatory_evidence_rejects_protocol_or_ledger_tampering(tmp_path):

@@ -339,10 +339,14 @@ def _table4_tex(frame: pd.DataFrame) -> str:
     return (
         "\\begin{table*}[t]\n\\centering\n"
         "\\caption{Precommitted seed-202609 development selection and separate single-access confirmatory result.}"
-        "\\label{tab:model_comparison}\n\\small\n\\setlength{\\tabcolsep}{3.5pt}\n"
+        "\\label{tab:model_comparison}\n"
+        "\\small\n"
+        "\\setlength{\\tabcolsep}{3.5pt}\n"
         "\\resizebox{\\textwidth}{!}{%\n\\begin{tabular}{llrrrrrrr}\n\\hline\n"
         "Evaluation phase & Model & Folds & Selection mean & Selection SD & PR AUC & PR AUC SD & ROC AUC & Amount @1\\% \\\\\n\\hline\n"
-        f"{body}\n\\hline\n\\end{{tabular}}%\n}}\n"
+        f"{body}\n"
+        "\\hline\n"
+        "\\end{tabular}%\n}\n"
         "\\begin{minipage}{0.98\\textwidth}\\footnotesize Development rows use only pre-final nested temporal folds. The final row reports the newly generated, precommitted seed-202609 interval after model, calibration, and threshold freeze; PR AUC is accompanied by a predeclared percentile-bootstrap interval in the source CSV. The confirmatory seed is not pooled into the five-seed r12 mean.\\end{minipage}\n"
         "\\end{table*}\n"
     )
@@ -377,10 +381,14 @@ def _table5_tex(frame: pd.DataFrame) -> str:
     return (
         "\\begin{table*}[t]\n\\centering\n"
         "\\caption{Frozen threshold and predeclared review budgets in the seed-202609 confirmation.}"
-        "\\label{tab:top1}\n\\small\n\\setlength{\\tabcolsep}{3.5pt}\n"
+        "\\label{tab:top1}\n"
+        "\\small\n"
+        "\\setlength{\\tabcolsep}{3.5pt}\n"
         "\\resizebox{\\textwidth}{!}{%\n\\begin{tabular}{llrrrrrr}\n\\hline\n"
         "Row type & Strategy & Review budget & Threshold & Precision & Recall & False positives & Recovered JPY \\\\\n\\hline\n"
-        f"{body}\n\\hline\n\\end{{tabular}}%\n}}\n"
+        f"{body}\n"
+        "\\hline\n"
+        "\\end{tabular}%\n}\n"
         "\\begin{minipage}{0.98\\textwidth}\\footnotesize The operating threshold was derived only on the pre-final calibration interval. Review budgets were fixed before access and are reported on the new-seed, single-access confirmatory interval with deterministic score ties. Values are synthetic benchmark quantities, not real recoveries or enforcement thresholds.\\end{minipage}\n"
         "\\end{table*}\n"
     )

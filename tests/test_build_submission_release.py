@@ -34,6 +34,15 @@ def _fixture(tmp_path: Path):
         path = project / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8")
+    release_builder_source = (
+        Path(__file__).resolve().parents[1]
+        / "src"
+        / "japan_claims_anti_fraud"
+        / "release_builder.py"
+    )
+    (project / "src" / "release_builder_copy.py").write_text(
+        release_builder_source.read_text(encoding="utf-8"), encoding="utf-8"
+    )
     historical = tmp_path / "historical"
     historical_identity = {
         "git_commit": "1" * 40,
@@ -41,18 +50,20 @@ def _fixture(tmp_path: Path):
         "fingerprint_sha256": "3" * 64,
     }
     _json(historical / "execution_identity.json", historical_identity)
-    _json(
-        historical / "manuscript_assets" / "manuscript_asset_manifest.json",
-        {"safe": True},
-    )
-    _json(historical / "aggregate_primary" / "multi_seed_manifest.json", {"safe": True})
+    for name in release.HISTORICAL_AGGREGATE_FILES:
+        path = historical / "aggregate_primary" / name
+        if path.suffix == ".json":
+            _json(path, {"safe": True})
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            pd.DataFrame([{"metric": "pr_auc", "value": 0.5}]).to_csv(path, index=False)
     for scenario_id in release.HISTORICAL_SCENARIOS:
         scenario = historical / scenario_id
         _json(scenario / "scenario_manifest.json", {"scenario_id": scenario_id})
         _json(scenario / "scenario_completion.json", {"status": "COMPLETE"})
         (scenario / "report").mkdir(parents=True)
-        pd.DataFrame([{"metric": "pr_auc", "value": 0.5}]).to_csv(
-            scenario / "report" / "summary.csv", index=False
+        (scenario / "report" / "private_claim_ids.csv").write_text(
+            "claim_id\nCLM-PRIVATE\n", encoding="utf-8"
         )
     confirmatory = tmp_path / "confirmatory"
     confirmatory_identity = {
@@ -105,19 +116,19 @@ def _fixture(tmp_path: Path):
             "code_commit": confirmatory_identity["git_commit"],
         },
     )
-    manuscript = tmp_path / "manuscript"
-    _json(manuscript / "confirmatory_asset_manifest.json", {"safe": True})
-    (manuscript / "manuscript.tex").write_text("safe manuscript\n", encoding="utf-8")
-    response = tmp_path / "response"
-    response.mkdir()
-    (response / "response.tex").write_text("safe response\n", encoding="utf-8")
-    return project, historical, confirmatory, evidence, manuscript, response
+    for name in release.CONFIRMATORY_EVIDENCE_FILES:
+        path = evidence / name
+        if path.exists():
+            continue
+        if path.suffix == ".json":
+            _json(path, {"safe": True})
+        else:
+            pd.DataFrame([{"metric": "safe", "value": 1.0}]).to_csv(path, index=False)
+    return project, historical, confirmatory, evidence
 
 
 def test_build_submission_release_is_compact_public_safe_and_double_built(tmp_path):
-    project, historical, confirmatory, evidence, manuscript, response = _fixture(
-        tmp_path
-    )
+    project, historical, confirmatory, evidence = _fixture(tmp_path)
     release_dir = tmp_path / "release"
     release_zip = tmp_path / "release.zip"
 
@@ -126,8 +137,6 @@ def test_build_submission_release_is_compact_public_safe_and_double_built(tmp_pa
         historical,
         confirmatory,
         evidence,
-        manuscript,
-        response,
         release_dir,
         release_zip,
         release_id="test-submission-v1",
@@ -140,3 +149,7 @@ def test_build_submission_release_is_compact_public_safe_and_double_built(tmp_pa
     assert "README.md" in names
     assert "provenance/dual_provenance_manifest.json" in names
     assert not any(name.startswith("data/") or "/data/" in name for name in names)
+    assert not any(name.startswith("manuscript/") for name in names)
+    assert not any(name.startswith("reviewer_response/") for name in names)
+    assert not any(Path(name).suffix.lower() in {".docx", ".pdf", ".tex"} for name in names)
+    assert not any("claim_ids" in name.lower() for name in names)

@@ -40,6 +40,28 @@ HISTORICAL_SCENARIOS = (
     "marginal_comparator_seed_202604",
 )
 CONFIRMATORY_SCENARIO = "confirmatory_seed_202609"
+HISTORICAL_AGGREGATE_FILES = (
+    "multi_seed_summary.csv",
+    "multi_seed_values.csv",
+    "multi_seed_exclusions.csv",
+    "multi_seed_fidelity_summary.csv",
+    "multi_seed_fidelity_values.csv",
+    "multi_seed_fraud_mechanism_summary.csv",
+    "multi_seed_fraud_mechanism_values.csv",
+    "multi_seed_fraud_subtype_summary.csv",
+    "multi_seed_fraud_subtype_values.csv",
+    "multi_seed_per_mechanism_summary.csv",
+    "multi_seed_per_mechanism_values.csv",
+    "multi_seed_manifest.json",
+)
+CONFIRMATORY_EVIDENCE_FILES = (
+    "confirmatory_calibration_curve.csv",
+    "confirmatory_development_model_comparison.csv",
+    "confirmatory_evidence_manifest.json",
+    "confirmatory_result.csv",
+    "confirmatory_threshold_metrics.csv",
+    "confirmatory_top_k_curve.csv",
+)
 PUBLIC_MODEL_FILES = (
     "experiment_manifest.json",
     "frozen_policy.json",
@@ -73,22 +95,18 @@ def build_submission_release(
     historical_output_root: str | Path,
     confirmatory_output_root: str | Path,
     confirmatory_evidence_dir: str | Path,
-    manuscript_dir: str | Path,
-    response_dir: str | Path,
     release_dir: str | Path,
     release_zip: str | Path,
     *,
     release_id: str,
-    verification_dir: str | Path | None = None,
 ) -> dict[str, object]:
     project_root = Path(project_root).resolve()
     historical_root = Path(historical_output_root).resolve()
     confirmatory_root = Path(confirmatory_output_root).resolve()
     confirmatory_evidence = Path(confirmatory_evidence_dir).resolve()
-    manuscript_dir = Path(manuscript_dir).resolve()
-    response_dir = Path(response_dir).resolve()
     release_dir = Path(release_dir).resolve()
     release_zip = Path(release_zip).resolve()
+    _validate_confirmatory_evidence_allowlist(confirmatory_evidence)
 
     historical_identity = _read_json(historical_root / "execution_identity.json")
     confirmatory_identity = _read_json(confirmatory_root / "execution_identity.json")
@@ -110,15 +128,6 @@ def build_submission_release(
         raise ValueError(
             "Confirmatory export identity or non-pooling contract is invalid."
         )
-    historical_assets = (
-        historical_root / "manuscript_assets" / "manuscript_asset_manifest.json"
-    )
-    if not historical_assets.is_file():
-        raise FileNotFoundError(historical_assets)
-    confirmatory_assets = manuscript_dir / "confirmatory_asset_manifest.json"
-    if not confirmatory_assets.is_file():
-        raise FileNotFoundError(confirmatory_assets)
-
     work = Path(tempfile.mkdtemp(prefix="submission-release-inputs-"))
     try:
         overview = work / "README.md"
@@ -145,7 +154,6 @@ def build_submission_release(
                             "fingerprint_sha256"
                         ],
                         "scenario_ids": list(HISTORICAL_SCENARIOS),
-                        "manuscript_asset_manifest_sha256": _sha256(historical_assets),
                     },
                     "confirmatory": {
                         "evidence_role": "independent_precommitted_confirmatory",
@@ -165,13 +173,11 @@ def build_submission_release(
                             confirmatory_evidence
                             / "confirmatory_evidence_manifest.json"
                         ),
-                        "manuscript_asset_manifest_sha256": _sha256(
-                            confirmatory_assets
-                        ),
                     },
                     "confidential_or_real_claim_data_included": False,
                     "row_level_synthetic_data_included": False,
                     "rights_unresolved_reference_data_included": False,
+                    "manuscript_or_reviewer_response_included": False,
                 }
             )
         )
@@ -180,11 +186,8 @@ def build_submission_release(
             historical_root,
             confirmatory_root,
             confirmatory_evidence,
-            manuscript_dir,
-            response_dir,
             overview,
             provenance,
-            Path(verification_dir).resolve() if verification_dir else None,
         )
         metadata = {
             "release_id": release_id,
@@ -197,6 +200,7 @@ def build_submission_release(
             "confidential_or_real_claim_data_included": False,
             "row_level_synthetic_data_included": False,
             "rights_unresolved_reference_data_included": False,
+            "manuscript_or_reviewer_response_included": False,
         }
         first = build_revision_release(
             release_dir,
@@ -268,11 +272,8 @@ def _release_items(
     historical: Path,
     confirmatory: Path,
     confirmatory_evidence: Path,
-    manuscript: Path,
-    response: Path,
     overview: Path,
     provenance: Path,
-    verification: Path | None,
 ) -> list[ReleaseItem]:
     items = [
         ReleaseItem(overview, "README.md", "release_readme"),
@@ -289,19 +290,9 @@ def _release_items(
         ReleaseItem(project / "configs", "code/configs"),
         ReleaseItem(project / "scripts", "code/scripts"),
         ReleaseItem(project / "docs", "code/docs"),
-        ReleaseItem(manuscript, "manuscript"),
-        ReleaseItem(response, "reviewer_response"),
         ReleaseItem(
             historical / "execution_identity.json",
             "historical_r12/provenance/execution_identity.json",
-        ),
-        ReleaseItem(
-            historical / "aggregate_primary",
-            "historical_r12/aggregate_primary",
-        ),
-        ReleaseItem(
-            historical / "manuscript_assets" / "manuscript_asset_manifest.json",
-            "historical_r12/provenance/manuscript_asset_manifest.json",
         ),
         ReleaseItem(
             confirmatory_evidence,
@@ -324,8 +315,11 @@ def _release_items(
             "confirmatory/provenance/orchestration_completion.json",
         ),
     ]
-    if verification is not None:
-        items.append(ReleaseItem(verification, "verification"))
+    for name in HISTORICAL_AGGREGATE_FILES:
+        source = historical / "aggregate_primary" / name
+        if not source.is_file():
+            raise FileNotFoundError(source)
+        items.append(ReleaseItem(source, f"historical_r12/aggregate_primary/{name}"))
     for scenario_id in HISTORICAL_SCENARIOS:
         scenario = historical / scenario_id
         items.extend(
@@ -337,10 +331,6 @@ def _release_items(
                 ReleaseItem(
                     scenario / "scenario_completion.json",
                     f"historical_r12/scenarios/{scenario_id}/scenario_completion.json",
-                ),
-                ReleaseItem(
-                    scenario / "report",
-                    f"historical_r12/scenarios/{scenario_id}/report",
                 ),
             ]
         )
@@ -408,7 +398,7 @@ The confirmatory final result was PR AUC {float(result["pr_auc"]):.6f} (95% perc
 
 ## Data boundary
 
-No confidential, employer-held, insurer-held, or other real claim-level data are included. No generated patient-, provider-, episode-, claim-, feature-, score-, prediction-, fold-, or identifier-level tables are included. Rights-unresolved third-party reference tables under the local `data/` directory are also excluded. The archive contains code/configuration, documents, aggregate evidence, hashes, and verification records only.
+No confidential, employer-held, insurer-held, or other real claim-level data are included. No generated patient-, provider-, episode-, claim-, feature-, score-, prediction-, fold-, or identifier-level tables are included. Rights-unresolved third-party reference tables under the local `data/` directory are also excluded. Manuscript/article text and the reviewer response are excluded and are delivered only through the journal submission system. The archive contains code/configuration, public-safe documentation, aggregate evidence, sanitized provenance, and hashes only.
 
 The findings are internal to a designed synthetic benchmark. They are not estimates of Japanese fraud prevalence, real-world detection performance, collectible savings, provider misconduct, or deployment readiness.
 """
@@ -419,6 +409,18 @@ def _read_json(path: Path) -> dict[str, object]:
     if not isinstance(payload, dict):
         raise ValueError(f"Expected JSON object: {path}")
     return payload
+
+
+def _validate_confirmatory_evidence_allowlist(root: Path) -> None:
+    actual = {
+        path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file()
+    }
+    expected = set(CONFIRMATORY_EVIDENCE_FILES)
+    if actual != expected:
+        raise ValueError(
+            "Confirmatory evidence directory differs from the public allowlist: "
+            f"missing={sorted(expected - actual)} extra={sorted(actual - expected)}"
+        )
 
 
 def _json_bytes(payload: object) -> bytes:
@@ -452,9 +454,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--historical-output-root", required=True)
     parser.add_argument("--confirmatory-output-root", required=True)
     parser.add_argument("--confirmatory-evidence-dir", required=True)
-    parser.add_argument("--manuscript-dir", required=True)
-    parser.add_argument("--response-dir", required=True)
-    parser.add_argument("--verification-dir")
     parser.add_argument("--release-dir", required=True)
     parser.add_argument("--release-zip", required=True)
     parser.add_argument("--release-id", required=True)
@@ -464,12 +463,9 @@ def main(argv: list[str] | None = None) -> int:
         args.historical_output_root,
         args.confirmatory_output_root,
         args.confirmatory_evidence_dir,
-        args.manuscript_dir,
-        args.response_dir,
         args.release_dir,
         args.release_zip,
         release_id=args.release_id,
-        verification_dir=args.verification_dir,
     )
     print(
         f"release_id={result['release_id']} "

@@ -19,6 +19,54 @@ EVIDENCE_ROLE = "independent_precommitted_confirmatory"
 POOLING_POLICY = "excluded_from_primary_multiseed_aggregate"
 PUBLIC_FINAL_SCOPE = "precommitted_new_seed_single_access_final_interval"
 STAGE_ORDER = ("generate", "features", "model", "report", "readiness")
+MODEL_COMPARISON_COLUMNS = (
+    "model",
+    "selection_metric",
+    "selection_mean",
+    "selection_std",
+    "outer_folds",
+    "mean_pr_auc",
+    "std_pr_auc",
+    "selection_objective_requested",
+    "evaluation_scope",
+)
+TOP_K_COLUMNS = (
+    "model",
+    "k",
+    "reviewed_claims",
+    "precision_at_k",
+    "recall_at_k",
+    "f1_at_k",
+    "lift_at_k",
+    "fraud_amount_recovered_at_k",
+    "false_positives_at_k",
+    "expected_investigation_value_at_k",
+    "cost_sensitive_utility_at_k",
+    "evaluation_scope",
+)
+THRESHOLD_COLUMNS = (
+    "threshold_strategy",
+    "threshold",
+    "selected_for_operation",
+    "derived_on",
+    "investigation_cost_yen",
+    "false_positive_penalty_yen",
+    "evaluation_scope",
+    "true_positives",
+    "false_positives",
+    "true_negatives",
+    "false_negatives",
+    "precision",
+    "recall",
+    "fraud_amount_recovered_yen",
+)
+CALIBRATION_COLUMNS = (
+    "bin",
+    "mean_predicted_probability",
+    "observed_fraction",
+    "count",
+    "evaluation_scope",
+)
 
 
 class ConfirmatoryEvidenceError(ValueError):
@@ -233,24 +281,28 @@ def export_confirmatory_evidence(
             staging / "confirmatory_development_model_comparison.csv",
             expected_scope="development_nested_temporal_cv",
             public_scope="confirmatory_development_nested_temporal_cv",
+            public_columns=MODEL_COMPARISON_COLUMNS,
         )
         _write_public_csv(
             top_k_path,
             staging / "confirmatory_top_k_curve.csv",
             expected_scope=raw_scope,
             public_scope=PUBLIC_FINAL_SCOPE,
+            public_columns=TOP_K_COLUMNS,
         )
         _write_public_csv(
             threshold_path,
             staging / "confirmatory_threshold_metrics.csv",
             expected_scope=raw_scope,
             public_scope=PUBLIC_FINAL_SCOPE,
+            public_columns=THRESHOLD_COLUMNS,
         )
         _write_public_csv(
             calibration_curve_path,
             staging / "confirmatory_calibration_curve.csv",
             expected_scope=raw_scope,
             public_scope=PUBLIC_FINAL_SCOPE,
+            public_columns=CALIBRATION_COLUMNS,
         )
         source_paths = {
             "execution_identity.json": output_root / "execution_identity.json",
@@ -479,6 +531,7 @@ def _write_public_csv(
     *,
     expected_scope: str,
     public_scope: str,
+    public_columns: tuple[str, ...],
 ) -> None:
     frame = pd.read_csv(source)
     if frame.empty or "evaluation_scope" not in frame.columns:
@@ -489,6 +542,12 @@ def _write_public_csv(
         raise ConfirmatoryEvidenceError(
             f"Unexpected evaluation scope in {source.name}."
         )
+    missing = set(public_columns) - set(frame.columns)
+    if missing:
+        raise ConfirmatoryEvidenceError(
+            f"Missing aggregate columns in {source.name}: {sorted(missing)}"
+        )
+    frame = frame.loc[:, list(public_columns)].copy()
     frame["evaluation_scope"] = public_scope
     frame.to_csv(destination, index=False, lineterminator="\n")
 
@@ -563,4 +622,14 @@ def _canonical_json_bytes(payload: object) -> bytes:
 
 
 def _canonical_sha256(payload: object) -> str:
-    return hashlib.sha256(_canonical_json_bytes(payload)).hexdigest()
+    # The frozen-protocol layer hashes canonical JSON without a trailing newline.
+    # Keep the persisted manifest serializer newline-terminated, but reproduce the
+    # exact frozen binding convention when reconciling protocol evidence.
+    canonical = json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()

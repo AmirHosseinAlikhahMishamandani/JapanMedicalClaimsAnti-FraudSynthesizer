@@ -32,6 +32,7 @@ from japan_claims_anti_fraud.release_builder import (
     REVISION_STAGE_ORDER,
     SCENARIO_COVERAGE_ARTIFACT_KINDS,
     ReleaseItem,
+    _absolute_local_path_match,
     _manuscript_compile_input_closure,
     _manuscript_compile_input_tree_sha256,
     _validate_public_manuscript_payloads,
@@ -62,6 +63,19 @@ def _write_test_png(path):
     payload += chunk(b"IDAT", zlib.compress(b"\x00\x00\x00\x00"))
     payload += chunk(b"IEND", b"")
     path.write_bytes(payload)
+
+
+def test_absolute_local_path_scanner_allows_only_first_line_shebang():
+    assert _absolute_local_path_match("#!/usr/bin/env python3\nprint('ok')\n") is None
+    assert _absolute_local_path_match("#!/usr/bin/env python3") is None
+    assert _absolute_local_path_match("#!/Users/private/python3\n") is not None
+    assert _absolute_local_path_match("print('/usr/local/private')\n") is not None
+    assert (
+        _absolute_local_path_match(
+            "#!/usr/bin/env python3\nprint('/usr/local/private')\n"
+        )
+        is not None
+    )
 
 
 def test_release_builder_uses_explicit_allowlist_and_clean_deterministic_zip(tmp_path):

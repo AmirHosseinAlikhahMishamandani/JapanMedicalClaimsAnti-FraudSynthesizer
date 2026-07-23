@@ -29,6 +29,7 @@ The corrected workflow is built around these invariants:
 - Historical features use strictly earlier dates. Claims on the same date do not update one another’s history.
 - Graph features are derived from prior-only bipartite and projected graphs. PageRank, betweenness, clustering, connected-component identifiers, and component density are calculated graph quantities; the bridge/collusion score remains explicitly described as a heuristic.
 - Within each r12 execution, the final temporal interval is isolated before candidate training. Development nested cross-validation selects the model and hyperparameters; a preceding interval fits calibration and thresholds; the frozen policy is written before one audited post-freeze access. Deterministic versions of the same seeded intervals were examined in earlier diagnostic campaigns, so this is run-scoped isolation, not a campaign-wide never-seen holdout.
+- The five-seed and ten-scenario r12 campaign is therefore diagnostic/supporting evidence. A separate seed-202609 confirmatory scenario is generated only after a committed protocol and pre-access attestation, uses a fresh output root and a one-access ledger, and is never pooled into either historical aggregate. These controls document the committed process; they are not cryptographic proof of human blinding.
 - The primary estimand permits recurring providers across time but excludes raw entity IDs from predictors; provider and patient overlap is measured without target labels and is not used for model selection.
 - Ties in claim ranking are resolved with stable claim IDs.
 - Generalization challenges and feature ablations are development-only. They do not influence the r12 final evaluation within the isolated execution.
@@ -444,7 +445,21 @@ Generated artifacts belong under `outputs/` or an isolated revision-run director
 
 ## Public-safe release workflow
 
-`build_revision_release` accepts an explicit allowlist, refuses overwrite, publishes through a staging directory, hashes released files, filters common runtime artifacts, and validates ZIP paths. Never allowlist the repository root or a broad raw output directory. Select only reviewed code and reviewed manuscript/result files, and map result files to a neutral release path such as `results/`.
+`build_revision_release` accepts an explicit allowlist, refuses overwrite, publishes through a staging directory, hashes released files, filters common runtime artifacts, and validates ZIP paths. Never allowlist the repository root or a broad raw output directory. The manuscript and reviewer response are journal-portal artifacts and must not be placed in the public code/evidence archive.
+
+The submission companion uses a stricter positive allowlist for code, public-safe documentation, historical aggregate diagnostics, sanitized provenance, and the independently validated confirmatory export:
+
+```bash
+python scripts/build_submission_release.py \
+  --historical-output-root outputs/revision_runs/jdsa-404d6841-v12-20260720-r12 \
+  --confirmatory-output-root outputs/revision_runs/jdsa-404d6841-confirmatory-202609-20260723 \
+  --confirmatory-evidence-dir outputs/revision_runs/jdsa-404d6841-confirmatory-202609-20260723/confirmatory_public_evidence \
+  --release-dir revision_release/jdsa-confirmatory-public \
+  --release-zip revision_release/jdsa-confirmatory-public.zip \
+  --release-id jdsa-confirmatory-public
+```
+
+That builder rejects unexpected files in the confirmatory export and excludes manuscript/article text, the reviewer response, row-level synthetic data, scores, predictions, fold assignments, identifiers, real claims, and rights-unresolved third-party reference tables.
 
 ```python
 from pathlib import Path
