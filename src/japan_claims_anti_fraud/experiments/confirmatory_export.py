@@ -1,4 +1,4 @@
-"""Validate and export aggregate-only evidence for the preregistered confirmation."""
+"""Validate and export aggregate-only evidence for the precommitted confirmation."""
 
 from __future__ import annotations
 
@@ -11,17 +11,27 @@ import shutil
 import tempfile
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
+from japan_claims_anti_fraud.ml.metric_contract import (
+    MetricResolutionError,
+    metric_unit,
+    resolve_metric_column,
+    validate_selection_metric_frame,
+)
 
-SCENARIO_ID = "confirmatory_seed_202609"
+
+SCENARIO_ID = "confirmatory_seed_202610"
 EVIDENCE_ROLE = "independent_precommitted_confirmatory"
 POOLING_POLICY = "excluded_from_primary_multiseed_aggregate"
 PUBLIC_FINAL_SCOPE = "precommitted_new_seed_single_access_final_interval"
+PR_AUC_DEFINITION = "sklearn_average_precision_score_non_interpolated"
 STAGE_ORDER = ("generate", "features", "model", "report", "readiness")
 MODEL_COMPARISON_COLUMNS = (
     "model",
     "selection_metric",
+    "selection_metric_unit",
     "selection_mean",
     "selection_std",
     "outer_folds",
@@ -29,6 +39,7 @@ MODEL_COMPARISON_COLUMNS = (
     "std_pr_auc",
     "selection_objective_requested",
     "evaluation_scope",
+    "fraud_amount_recovered_at_1pct",
 )
 TOP_K_COLUMNS = (
     "model",
@@ -67,6 +78,28 @@ CALIBRATION_COLUMNS = (
     "count",
     "evaluation_scope",
 )
+FOLD_METRIC_COLUMNS = (
+    "outer_fold",
+    "model",
+    "best_params",
+    "inner_best_value",
+    "roc_auc",
+    "pr_auc",
+    "brier_score",
+    "ece",
+    "fraud_amount_recovered_at_1pct",
+    "precision_at_1pct",
+    "train_rows",
+    "validation_rows",
+    "train_start_date",
+    "train_end_date",
+    "validation_start_date",
+    "validation_end_date",
+    "provider_train_validation_overlap",
+    "patient_train_validation_overlap",
+    "provider_disjoint_guard_applied",
+    "evaluation_scope",
+)
 
 
 class ConfirmatoryEvidenceError(ValueError):
@@ -85,7 +118,7 @@ def export_confirmatory_evidence(
     project_root = Path(project_root).resolve()
     output_root = Path(output_root).resolve()
     destination = Path(destination).resolve()
-    protocol_path = project_root / "configs" / "confirmatory_protocol_202609.yaml"
+    protocol_path = project_root / "configs" / "confirmatory_protocol_202610.yaml"
     scenario_dir = output_root / SCENARIO_ID
 
     identity = _read_json(output_root / "execution_identity.json")
@@ -118,6 +151,7 @@ def export_confirmatory_evidence(
     )
 
     model_dir = scenario_dir / "model"
+    generation_manifest_path = scenario_dir / "generate" / "manifest.json"
     freeze_path = model_dir / "frozen_policy.json"
     mirror_path = model_dir / "final_test_access.json"
     ledger_path = scenario_dir / "checkpoints" / "final_test_access.json"
@@ -126,6 +160,14 @@ def export_confirmatory_evidence(
     mirror = _read_json(mirror_path)
     ledger = _read_json(ledger_path)
     experiment = _read_json(experiment_path)
+    generation_manifest = _read_json(generation_manifest_path)
+    generation_run_id = str(generation_manifest.get("run_id", "")).strip()
+    model_experiment_id = str(experiment.get("experiment_id", "")).strip()
+    if not generation_run_id or not model_experiment_id:
+        raise ConfirmatoryEvidenceError(
+            "Confirmatory generation/model run IDs are incomplete."
+        )
+    combined_run_id = f"{generation_run_id}:{model_experiment_id}"
     binding = _validate_freeze_and_access(
         identity,
         attestation_path,
@@ -137,6 +179,14 @@ def export_confirmatory_evidence(
         ledger_path,
         ledger,
         experiment,
+    )
+    selection_metric, selection_metric_unit = (
+        _validate_metric_and_feature_contract(
+            model_dir,
+            freeze=freeze,
+            ledger=ledger,
+            experiment=experiment,
+        )
     )
 
     metrics_path = model_dir / "metrics_summary.csv"
@@ -196,7 +246,10 @@ def export_confirmatory_evidence(
         "scenario_id": SCENARIO_ID,
         "evidence_role": EVIDENCE_ROLE,
         "pooling_policy": POOLING_POLICY,
-        "scenario_seed": 202609,
+        "scenario_seed": 202610,
+        "generation_run_id": generation_run_id,
+        "model_experiment_id": model_experiment_id,
+        "combined_run_id": combined_run_id,
         "n_patients": 50_000,
         "n_episodes": 150_000,
         "requested_mutation_event_rate": 0.03,
@@ -208,7 +261,8 @@ def export_confirmatory_evidence(
         "freeze_sha256": _sha256(freeze_path),
         "final_test_access_ledger_sha256": _sha256(ledger_path),
         "selected_model": freeze["selected_model"],
-        "selection_metric": freeze["selection_metric"],
+        "selection_metric": selection_metric,
+        "selection_metric_unit": selection_metric_unit,
         "selection_value_development_nested_cv": freeze[
             "selection_value_development_nested_cv"
         ],
@@ -217,6 +271,7 @@ def export_confirmatory_evidence(
         "final_test_rows": int(final_partition["rows"]),
         "final_test_positives": int(final_partition["positives"]),
         "final_test_prevalence": float(final_partition["prevalence"]),
+        "pr_auc_definition": PR_AUC_DEFINITION,
         "pr_auc": _finite_float(metrics["pr_auc"], "pr_auc"),
         "pr_auc_ci_low": _finite_float(bootstrap["ci_low"], "pr_auc_ci_low"),
         "pr_auc_ci_high": _finite_float(bootstrap["ci_high"], "pr_auc_ci_high"),
@@ -304,11 +359,54 @@ def export_confirmatory_evidence(
             public_scope=PUBLIC_FINAL_SCOPE,
             public_columns=CALIBRATION_COLUMNS,
         )
+        _write_public_fold_metrics(
+            model_dir / "fold_metrics.csv",
+            staging / "confirmatory_development_fold_metrics.csv",
+            selection_metric=selection_metric,
+            selection_metric_unit=selection_metric_unit,
+            run_id=combined_run_id,
+        )
+        _write_public_ablation_summary(
+            model_dir / "ablation_metrics.csv",
+            staging / "confirmatory_development_ablation_summary.csv",
+            freeze=freeze,
+            selection_metric=selection_metric,
+            selection_metric_unit=selection_metric_unit,
+            run_id=combined_run_id,
+        )
+        selected_hyperparameters = freeze.get("selected_hyperparameters")
+        if not isinstance(selected_hyperparameters, dict):
+            raise ConfirmatoryEvidenceError(
+                "Frozen policy lacks selected hyperparameters."
+            )
+        _write_json_bytes(
+            staging / "confirmatory_selected_hyperparameters.json",
+            {
+                "schema_version": (
+                    "confirmatory-selected-hyperparameters-v1"
+                ),
+                "scenario_id": SCENARIO_ID,
+                "scenario_seed": 202610,
+                "run_id": combined_run_id,
+                "generation_run_id": generation_run_id,
+                "model_experiment_id": model_experiment_id,
+                "selected_model": freeze["selected_model"],
+                "selected_hyperparameters": selected_hyperparameters,
+                "selection_metric": selection_metric,
+                "selection_metric_unit": selection_metric_unit,
+                "selection_scope": (
+                    "development_only_final_inner_temporal_cv"
+                ),
+                "metric_fallback_permitted": False,
+                "final_interval_used_for_selection": False,
+            },
+        )
         source_paths = {
             "execution_identity.json": output_root / "execution_identity.json",
             "confirmatory_preaccess_attestation.json": attestation_path,
             "scenario_manifest.json": scenario_dir / "scenario_manifest.json",
             "scenario_completion.json": scenario_dir / "scenario_completion.json",
+            "generation_manifest.json": generation_manifest_path,
             "frozen_policy.json": freeze_path,
             "final_test_access.json": mirror_path,
             "durable_final_test_access.json": ledger_path,
@@ -318,8 +416,33 @@ def export_confirmatory_evidence(
             "top_k_metrics.csv": top_k_path,
             "threshold_metrics.csv": threshold_path,
             "model_comparison.csv": model_comparison_path,
+            "fold_metrics.csv": model_dir / "fold_metrics.csv",
+            "inner_cv_trials.csv": model_dir / "inner_cv_trials.csv",
+            "final_model_inner_cv_trials.csv": model_dir
+            / "final_model_inner_cv_trials.csv",
             "calibration_curve.csv": calibration_curve_path,
+            "ablation_metrics.csv": model_dir / "ablation_metrics.csv",
+            "ablation_delta_vs_baseline.csv": model_dir
+            / "ablation_delta_vs_baseline.csv",
+            "resolved_ml_config.json": model_dir / "resolved_ml_config.json",
+            "frozen_feature_list.json": model_dir / "frozen_feature_list.json",
             "final_test_partition_evidence.json": final_partition_path,
+            "final_feature_contract_audit.json": model_dir
+            / "final_feature_contract_audit.json",
+            "model_categorical_value_provenance.csv": model_dir
+            / "model_categorical_value_provenance.csv",
+            "clean_vs_injected_categorical_vocabulary.csv": model_dir
+            / "clean_vs_injected_categorical_vocabulary.csv",
+            "fraud_created_model_value_audit.csv": model_dir
+            / "fraud_created_model_value_audit.csv",
+            "episode_semantics_remediation_audit.csv": model_dir
+            / "episode_semantics_remediation_audit.csv",
+            "episode_semantics_remediation_summary.json": model_dir
+            / "episode_semantics_remediation_summary.json",
+            "fitted_transformed_feature_audit.csv": model_dir
+            / "fitted_transformed_feature_audit.csv",
+            "fitted_transformed_feature_contract.json": model_dir
+            / "fitted_transformed_feature_contract.json",
         }
         exported_files = {
             path.name: {
@@ -330,11 +453,17 @@ def export_confirmatory_evidence(
             if path.is_file()
         }
         manifest = {
-            "schema_version": "confirmatory-evidence-export-v1",
+            "schema_version": "confirmatory-evidence-export-v2",
             "scenario_id": SCENARIO_ID,
             "evidence_role": EVIDENCE_ROLE,
             "pooling_policy": POOLING_POLICY,
             "public_final_scope": PUBLIC_FINAL_SCOPE,
+            "pr_auc_definition": PR_AUC_DEFINITION,
+            "run_ids": {
+                "generation_run_id": generation_run_id,
+                "model_experiment_id": model_experiment_id,
+                "combined_run_id": combined_run_id,
+            },
             "code_commit": identity["git_commit"],
             "execution_fingerprint_sha256": identity["fingerprint_sha256"],
             "protocol_sha256": binding["protocol_sha256"],
@@ -373,7 +502,7 @@ def _validate_root_contract(
     if (
         attestation.get("schema_version") != "confirmatory-preaccess-attestation-v1"
         or attestation.get("scenario_id") != SCENARIO_ID
-        or attestation.get("scenario_seed") != 202609
+        or attestation.get("scenario_seed") != 202610
         or attestation.get("evidence_role") != EVIDENCE_ROLE
         or attestation.get("pooling_policy") != POOLING_POLICY
         or attestation.get("output_root_was_absent_before_launch") is not True
@@ -407,7 +536,7 @@ def _validate_root_contract(
         raise ConfirmatoryEvidenceError("Scenario manifest lacks a scenario mapping.")
     expected = {
         "scenario_id": SCENARIO_ID,
-        "seed": 202609,
+        "seed": 202610,
         "n_patients": 50_000,
         "n_episodes": 150_000,
         "requested_mutation_event_rate": 0.03,
@@ -444,16 +573,49 @@ def _validate_checkpoints(
     if stage_fingerprints != {stage: execution_fingerprint for stage in STAGE_ORDER}:
         raise ConfirmatoryEvidenceError("Scenario stage fingerprints are stale.")
     declared_hashes = scenario_completion.get("stage_checkpoint_sha256")
-    if not isinstance(declared_hashes, dict):
+    if (
+        not isinstance(declared_hashes, dict)
+        or scenario_completion.get("stage_count") != len(STAGE_ORDER)
+    ):
         raise ConfirmatoryEvidenceError("Scenario completion lacks checkpoint hashes.")
+    external_by_stage = scenario_manifest.get(
+        "stage_external_artifact_paths",
+        {},
+    )
+    if not isinstance(external_by_stage, dict):
+        raise ConfirmatoryEvidenceError(
+            "Scenario manifest has invalid external-artifact declarations."
+        )
     for stage, checkpoint in checkpoints.items():
         path = scenario_dir / "checkpoints" / f"{stage}.json"
+        stage_dir = scenario_dir / stage
+        expected_external = external_by_stage.get(stage, [])
+        if not isinstance(expected_external, list):
+            raise ConfirmatoryEvidenceError(
+                f"Invalid external-artifact declaration: {stage}"
+            )
+        current_external: dict[str, str] = {}
+        for raw_relative in expected_external:
+            relative = Path(str(raw_relative))
+            if relative.is_absolute() or ".." in relative.parts:
+                raise ConfirmatoryEvidenceError(
+                    f"Unsafe external-artifact path in {stage}: {raw_relative}"
+                )
+            external_path = scenario_dir / relative
+            if not external_path.is_file():
+                raise ConfirmatoryEvidenceError(
+                    f"Missing external artifact in {stage}: {raw_relative}"
+                )
+            current_external[relative.as_posix()] = _sha256(external_path)
         if (
             checkpoint.get("status") != "COMPLETE"
             or checkpoint.get("scenario_id") != SCENARIO_ID
             or checkpoint.get("stage") != stage
             or checkpoint.get("input_fingerprint") != execution_fingerprint
             or declared_hashes.get(stage) != _sha256(path)
+            or checkpoint.get("output_hashes") != _tree_hashes(stage_dir)
+            or checkpoint.get("external_artifact_hashes", {})
+            != current_external
         ):
             raise ConfirmatoryEvidenceError(f"Invalid or stale checkpoint: {stage}")
 
@@ -525,6 +687,217 @@ def _validate_freeze_and_access(
     return binding
 
 
+def _validate_metric_and_feature_contract(
+    model_dir: Path,
+    *,
+    freeze: dict[str, object],
+    ledger: dict[str, object],
+    experiment: dict[str, object],
+) -> tuple[str, str]:
+    """Require exact selection identity and leakage-safe fitted inputs."""
+
+    feature_contract_path = model_dir / "final_feature_contract_audit.json"
+    feature_contract = _read_json(feature_contract_path)
+    transformed_contract_path = (
+        model_dir / "fitted_transformed_feature_contract.json"
+    )
+    transformed_contract = _read_json(transformed_contract_path)
+    transformed_audit_path = model_dir / "fitted_transformed_feature_audit.csv"
+    if feature_contract.get("status") != "PASS":
+        raise ConfirmatoryEvidenceError(
+            "The confirmatory feature-contract audit does not report PASS."
+        )
+    if (
+        feature_contract.get(
+            "feature_retention_decision_uses_final_period_labels"
+        )
+        is not False
+        or feature_contract.get(
+            "evaluation_target_column_read_for_contract_decision"
+        )
+        is not False
+    ):
+        raise ConfirmatoryEvidenceError(
+            "Feature retention is not proven independent of final labels."
+        )
+    remediation_summary = _read_json(
+        model_dir / "episode_semantics_remediation_summary.json"
+    )
+    remediation_binding = feature_contract.get(
+        "episode_semantics_remediation"
+    )
+    if (
+        not isinstance(remediation_binding, dict)
+        or remediation_binding.get("status") != "PASS"
+        or remediation_binding.get("target_or_evaluation_labels_used")
+        is not False
+        or remediation_summary.get("status") != "PASS"
+        or remediation_summary.get("target_or_evaluation_labels_used")
+        is not False
+        or remediation_summary.get("row_level_identifiers_in_public_summary")
+        is not False
+    ):
+        raise ConfirmatoryEvidenceError(
+            "Episode-semantics remediation is not target-independent and "
+            "public-summary safe."
+        )
+    if (
+        transformed_contract.get("status") != "PASS"
+        or int(
+            transformed_contract.get(
+                "blocked_transformed_feature_count", -1
+            )
+        )
+        != 0
+        or transformed_contract.get("audit_csv_sha256")
+        != _sha256(transformed_audit_path)
+    ):
+        raise ConfirmatoryEvidenceError(
+            "The fitted transformed-feature audit is absent, blocked, or stale."
+        )
+    artifact_paths = {
+        "final_feature_contract_sha256": feature_contract_path,
+        "model_categorical_value_provenance_sha256": model_dir
+        / "model_categorical_value_provenance.csv",
+        "clean_vs_injected_categorical_vocabulary_sha256": model_dir
+        / "clean_vs_injected_categorical_vocabulary.csv",
+        "fraud_created_model_value_audit_sha256": model_dir
+        / "fraud_created_model_value_audit.csv",
+        "episode_semantics_remediation_audit_sha256": model_dir
+        / "episode_semantics_remediation_audit.csv",
+        "episode_semantics_remediation_summary_sha256": model_dir
+        / "episode_semantics_remediation_summary.json",
+        "fitted_transformed_feature_audit_sha256": transformed_audit_path,
+        "fitted_transformed_feature_contract_sha256": transformed_contract_path,
+    }
+    frozen_inputs = freeze.get("input_fingerprints")
+    if not isinstance(frozen_inputs, dict):
+        raise ConfirmatoryEvidenceError(
+            "Frozen policy lacks its categorical feature input fingerprints."
+        )
+    for key, path in artifact_paths.items():
+        if not path.is_file():
+            raise ConfirmatoryEvidenceError(
+                f"Required confirmatory feature artifact is missing: {path.name}"
+            )
+        digest = _sha256(path)
+        if (
+            freeze.get(key) != digest
+            or frozen_inputs.get(key) != digest
+            or experiment.get(key) != digest
+        ):
+            raise ConfirmatoryEvidenceError(
+                f"Confirmatory freeze/manifest does not bind {key}."
+            )
+    for key in [
+        "final_feature_contract_sha256",
+        "episode_semantics_remediation_audit_sha256",
+        "episode_semantics_remediation_summary_sha256",
+        "fitted_transformed_feature_audit_sha256",
+        "fitted_transformed_feature_contract_sha256",
+    ]:
+        if ledger.get(key) != freeze.get(key):
+            raise ConfirmatoryEvidenceError(
+                f"Final-access ledger does not bind {key}."
+            )
+
+    resolved = _read_json(model_dir / "resolved_ml_config.json")
+    requested = str(resolved.get("selection_objective", ""))
+    cv_objective = str(resolved.get("cv_objective", ""))
+    if cv_objective != requested:
+        raise ConfirmatoryEvidenceError(
+            "Resolved CV objective differs from the selection objective."
+        )
+    expected_unit = metric_unit(requested)
+    for source, payload in [
+        ("frozen policy", freeze),
+        ("experiment manifest", experiment),
+    ]:
+        if payload.get("selection_metric") != requested:
+            raise ConfirmatoryEvidenceError(
+                f"{source} selection metric differs from the resolved config."
+            )
+        if payload.get("selection_metric_unit") != expected_unit:
+            raise ConfirmatoryEvidenceError(
+                f"{source} selection metric unit differs from the registry."
+            )
+    for filename in ["nested_cv_summary.csv", "model_comparison.csv"]:
+        frame = pd.read_csv(model_dir / filename)
+        resolution = resolve_metric_column(
+            requested,
+            frame.columns,
+            evaluation_scope=f"confirmatory_export:{filename}",
+            originating_config="resolved_ml_config.selection_objective",
+        )
+        if set(frame["selection_metric"].astype(str)) != {requested}:
+            raise ConfirmatoryEvidenceError(
+                f"{filename} declares a different selection metric."
+            )
+        if set(frame["selection_metric_unit"].astype(str)) != {expected_unit}:
+            raise ConfirmatoryEvidenceError(
+                f"{filename} declares a different selection unit."
+            )
+        if not pd.to_numeric(
+            frame[resolution.column], errors="coerce"
+        ).equals(pd.to_numeric(frame["selection_mean"], errors="coerce")):
+            raise ConfirmatoryEvidenceError(
+                f"{filename} selection values do not reconcile."
+            )
+    frozen_inputs = freeze.get("input_fingerprints")
+    if not isinstance(frozen_inputs, dict):
+        raise ConfirmatoryEvidenceError(
+            "Frozen policy lacks input fingerprints for CV trials."
+        )
+    for filename in [
+        "inner_cv_trials.csv",
+        "final_model_inner_cv_trials.csv",
+    ]:
+        path = model_dir / filename
+        try:
+            frame = pd.read_csv(path)
+            validate_selection_metric_frame(
+                frame,
+                cv_objective,
+                value_column="value",
+                evaluation_scope=f"confirmatory_export:{filename}",
+                originating_config="resolved_ml_config.cv_objective",
+                requested_objective=cv_objective,
+            )
+        except (
+            OSError,
+            pd.errors.ParserError,
+            MetricResolutionError,
+        ) as exc:
+            raise ConfirmatoryEvidenceError(
+                f"{filename} violates the exact metric contract: {exc}"
+            ) from exc
+        key = f"{path.stem}_sha256"
+        digest = _sha256(path)
+        if (
+            frozen_inputs.get(key) != digest
+            or freeze.get(key) != digest
+            or experiment.get(key) != digest
+        ):
+            raise ConfirmatoryEvidenceError(
+                f"{filename} is not hash-bound through freeze and manifest."
+            )
+    ablation = pd.read_csv(model_dir / "ablation_metrics.csv")
+    resolve_metric_column(
+        requested,
+        ablation.columns,
+        evaluation_scope="confirmatory_export:ablation",
+        originating_config="resolved_ml_config.selection_objective",
+    )
+    final_metrics = pd.read_csv(model_dir / "metrics_summary.csv")
+    resolve_metric_column(
+        requested,
+        final_metrics.columns,
+        evaluation_scope="confirmatory_export:final_metrics",
+        originating_config="resolved_ml_config.selection_objective",
+    )
+    return requested, expected_unit
+
+
 def _write_public_csv(
     source: Path,
     destination: Path,
@@ -550,6 +923,269 @@ def _write_public_csv(
     frame = frame.loc[:, list(public_columns)].copy()
     frame["evaluation_scope"] = public_scope
     frame.to_csv(destination, index=False, lineterminator="\n")
+
+
+def _write_public_fold_metrics(
+    source: Path,
+    destination: Path,
+    *,
+    selection_metric: str,
+    selection_metric_unit: str,
+    run_id: str,
+) -> None:
+    frame = pd.read_csv(source)
+    missing = set(FOLD_METRIC_COLUMNS) - set(frame.columns)
+    if frame.empty or missing:
+        raise ConfirmatoryEvidenceError(
+            "Confirmatory development fold metrics are incomplete: "
+            f"missing={sorted(missing)}"
+        )
+    resolution = resolve_metric_column(
+        selection_metric,
+        frame.columns,
+        evaluation_scope="confirmatory_export:development_fold_metrics",
+        originating_config="resolved_ml_config.selection_objective",
+    )
+    if (
+        set(frame["evaluation_scope"].astype(str))
+        != {"development_nested_temporal_outer_fold"}
+        or frame.duplicated(["outer_fold", "model"]).any()
+        or set(
+            pd.to_numeric(frame["outer_fold"], errors="raise").astype(int)
+        )
+        != {1, 2, 3, 4, 5}
+        or any(
+            int(group["outer_fold"].nunique()) != 5
+            for _, group in frame.groupby("model", sort=False)
+        )
+    ):
+        raise ConfirmatoryEvidenceError(
+            "Confirmatory development fold coverage or scope is invalid."
+        )
+    numeric_columns = [
+        "inner_best_value",
+        "roc_auc",
+        "pr_auc",
+        "brier_score",
+        "ece",
+        "fraud_amount_recovered_at_1pct",
+        "precision_at_1pct",
+        "train_rows",
+        "validation_rows",
+        resolution.column,
+    ]
+    numeric = frame[numeric_columns].apply(pd.to_numeric, errors="coerce")
+    if numeric.isna().any().any() or not np.isfinite(numeric).all().all():
+        raise ConfirmatoryEvidenceError(
+            "Confirmatory development fold metrics contain non-finite values."
+        )
+    public = frame.loc[:, list(FOLD_METRIC_COLUMNS)].copy()
+    public.insert(0, "run_id", run_id)
+    public.insert(1, "scenario_id", SCENARIO_ID)
+    public.insert(2, "evidence_role", EVIDENCE_ROLE)
+    public["selection_metric"] = selection_metric
+    public["selection_metric_unit"] = selection_metric_unit
+    public["selection_value"] = pd.to_numeric(
+        frame[resolution.column], errors="raise"
+    )
+    public["pr_auc_definition"] = PR_AUC_DEFINITION
+    public["score_scale"] = "raw_model_probability"
+    public["raw_or_calibrated_scores"] = "raw"
+    public["evaluation_scope"] = (
+        "confirmatory_pre_final_development_nested_temporal_outer_fold"
+    )
+    public = public.sort_values(
+        ["outer_fold", "model"], kind="stable"
+    ).reset_index(drop=True)
+    public.to_csv(destination, index=False, lineterminator="\n")
+
+
+def _write_public_ablation_summary(
+    source: Path,
+    destination: Path,
+    *,
+    freeze: dict[str, object],
+    selection_metric: str,
+    selection_metric_unit: str,
+    run_id: str,
+) -> None:
+    ablation = pd.read_csv(source)
+    plan = freeze.get("declared_ablation_plan")
+    if not isinstance(plan, dict):
+        raise ConfirmatoryEvidenceError(
+            "Frozen policy lacks the pre-final ablation plan."
+        )
+    resolution = resolve_metric_column(
+        selection_metric,
+        ablation.columns,
+        evaluation_scope="confirmatory_export:development_ablation",
+        originating_config="resolved_ml_config.selection_objective",
+    )
+    required = {
+        "ablation_group",
+        "outer_fold",
+        "model",
+        "feature_count",
+        "frozen_feature_count",
+        "evaluation_scope",
+        "pr_auc",
+        "amount_recovered_at_1pct",
+        "fraud_amount_recovered_at_1pct",
+        resolution.column,
+    }
+    groups = [str(value) for value in plan.get("experiments", [])]
+    fold_ids = [int(value) for value in plan.get("outer_fold_ids", [])]
+    if (
+        ablation.empty
+        or not required.issubset(ablation.columns)
+        or plan.get("declared_before_final_test_access") is not True
+        or plan.get("executed_before_final_test_access") is not True
+        or plan.get("enabled") is not True
+        or plan.get("evaluation_scope")
+        != "development_temporal_outer_folds"
+        or plan.get("selection_metric") != selection_metric
+        or plan.get("selection_metric_unit") != selection_metric_unit
+        or plan.get("metrics_sha256") != _sha256(source)
+        or not groups
+        or not fold_ids
+        or set(ablation["ablation_group"].astype(str)) != set(groups)
+        or set(
+            pd.to_numeric(ablation["outer_fold"], errors="raise").astype(int)
+        )
+        != set(fold_ids)
+        or ablation.duplicated(["ablation_group", "outer_fold"]).any()
+        or set(ablation["evaluation_scope"].astype(str))
+        != {"development_temporal_outer_fold"}
+    ):
+        raise ConfirmatoryEvidenceError(
+            "Confirmatory pre-final ablation plan/evidence is invalid."
+        )
+    numeric_columns = list(
+        dict.fromkeys(
+            [
+                "pr_auc",
+                "amount_recovered_at_1pct",
+                "fraud_amount_recovered_at_1pct",
+                resolution.column,
+                "feature_count",
+                "frozen_feature_count",
+            ]
+        )
+    )
+    numeric = ablation[numeric_columns].apply(
+        pd.to_numeric, errors="coerce"
+    )
+    if (
+        numeric.isna().any().any()
+        or not np.isfinite(numeric).all().all()
+        or not np.allclose(
+            numeric["amount_recovered_at_1pct"],
+            numeric["fraud_amount_recovered_at_1pct"],
+            rtol=0.0,
+            atol=1e-12,
+        )
+    ):
+        raise ConfirmatoryEvidenceError(
+            "Confirmatory ablation exact amount metrics do not reconcile."
+        )
+    baseline = ablation.loc[
+        ablation["ablation_group"].astype(str).eq("all_features")
+    ]
+    if len(baseline) != len(fold_ids):
+        raise ConfirmatoryEvidenceError(
+            "Confirmatory ablation lacks its all-features denominator."
+        )
+    denominator = float(
+        pd.to_numeric(
+            baseline["fraud_amount_recovered_at_1pct"],
+            errors="raise",
+        ).mean()
+    )
+    if not np.isfinite(denominator) or denominator <= 0:
+        raise ConfirmatoryEvidenceError(
+            "Confirmatory ablation normalization denominator is invalid."
+        )
+    rows: list[dict[str, object]] = []
+    for group_name in groups:
+        group = ablation.loc[
+            ablation["ablation_group"].astype(str).eq(group_name)
+        ]
+        if len(group) != len(fold_ids):
+            raise ConfirmatoryEvidenceError(
+                "Confirmatory ablation fold coverage is incomplete: "
+                f"{group_name}"
+            )
+        pr_values = pd.to_numeric(group["pr_auc"], errors="raise")
+        amount_values = pd.to_numeric(
+            group["fraud_amount_recovered_at_1pct"],
+            errors="raise",
+        )
+        selection_values = pd.to_numeric(
+            group[resolution.column], errors="raise"
+        )
+        rows.append(
+            {
+                "run_id": run_id,
+                "scenario_id": SCENARIO_ID,
+                "evidence_role": EVIDENCE_ROLE,
+                "ablation_group": group_name,
+                "model_family": str(group["model"].iloc[0]),
+                "feature_count_min": int(
+                    pd.to_numeric(group["feature_count"], errors="raise").min()
+                ),
+                "feature_count_max": int(
+                    pd.to_numeric(group["feature_count"], errors="raise").max()
+                ),
+                "corrected_frozen_feature_count": int(
+                    pd.to_numeric(
+                        group["frozen_feature_count"], errors="raise"
+                    ).iloc[0]
+                ),
+                "outer_fold_count": len(group),
+                "outer_fold_ids": "|".join(
+                    str(value) for value in sorted(fold_ids)
+                ),
+                "method": (
+                    "pre_final_temporal_development_feature_family_retraining"
+                ),
+                "evaluation_scope": (
+                    "confirmatory_pre_final_development_temporal_outer_folds"
+                ),
+                "score_scale": "raw_model_probability",
+                "raw_or_calibrated_scores": "raw",
+                "pr_auc_definition": PR_AUC_DEFINITION,
+                "mean_pr_auc": float(pr_values.mean()),
+                "std_pr_auc": float(pr_values.std(ddof=1)),
+                "amount_recovery_metric": (
+                    "exact_fraud_amount_recovered_at_1pct"
+                ),
+                "mean_fraud_amount_recovered_at_1pct_yen": float(
+                    amount_values.mean()
+                ),
+                "std_fraud_amount_recovered_at_1pct_yen": float(
+                    amount_values.std(ddof=1)
+                ),
+                "normalization_denominator_metric": (
+                    "all_features_mean_fraud_amount_recovered_at_1pct_yen"
+                ),
+                "normalization_denominator_value_yen": denominator,
+                "normalized_amount_recovery_vs_all_features": float(
+                    amount_values.mean() / denominator
+                ),
+                "selection_metric": selection_metric,
+                "selection_metric_unit": selection_metric_unit,
+                "selection_mean": float(selection_values.mean()),
+                "selection_std": float(selection_values.std(ddof=1)),
+                "metric_fallback_permitted": False,
+            }
+        )
+    pd.DataFrame(rows).to_csv(
+        destination, index=False, lineterminator="\n"
+    )
+
+
+def _write_json_bytes(path: Path, payload: object) -> None:
+    path.write_bytes(_canonical_json_bytes(payload))
 
 
 def _one_row(
@@ -606,6 +1242,16 @@ def _sha256(path: Path) -> str:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _tree_hashes(directory: Path) -> dict[str, str]:
+    if not directory.is_dir():
+        return {}
+    return {
+        path.relative_to(directory).as_posix(): _sha256(path)
+        for path in sorted(directory.rglob("*"))
+        if path.is_file()
+    }
 
 
 def _canonical_json_bytes(payload: object) -> bytes:

@@ -64,17 +64,6 @@ def _write_seed(root, ordinal, *, reconciliation_format="json"):
         ),
         encoding="utf-8",
     )
-    (scenario / "model" / "final_test_access.json").write_text(
-        json.dumps(
-            {
-                "access_count": 1,
-                "access_limit": 1,
-                "status": "FINAL_TEST_EVALUATED_ONCE",
-                "evaluation_completed_at": "2026-01-01T00:00:00+00:00",
-            }
-        ),
-        encoding="utf-8",
-    )
     (scenario / "readiness" / "readiness_report.json").write_text(json.dumps({"readiness_status": "PASS"}), encoding="utf-8")
     pd.DataFrame([{"pr_auc": 0.5 + ordinal / 100, "roc_auc": 0.7, "brier_score": 0.1, "ece": 0.02}]).to_csv(scenario / "model" / "metrics_summary.csv", index=False)
     pd.DataFrame([{"k": 0.01, "precision_at_k": 0.4, "recall_at_k": 0.2, "fraud_amount_recovered_at_k": 1000 + ordinal}]).to_csv(scenario / "model" / "top_k_metrics.csv", index=False)
@@ -170,14 +159,193 @@ def _write_seed(root, ordinal, *, reconciliation_format="json"):
         )
     checkpoints = scenario / "checkpoints"
     checkpoints.mkdir()
+    model = scenario / "model"
+    remediation_audit_path = model / "episode_semantics_remediation_audit.csv"
+    pd.DataFrame(
+        columns=["claim_id", "source_claim_id", "status"]
+    ).to_csv(remediation_audit_path, index=False)
+    remediation_summary_path = (
+        model / "episode_semantics_remediation_summary.json"
+    )
+    remediation_summary_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "episode-semantics-remediation-summary-v1",
+                "status": "PASS",
+                "target_or_evaluation_labels_used": False,
+                "row_count": 0,
+                "raw_private_audit_sha256": _sha(remediation_audit_path),
+                "row_level_identifiers_in_public_summary": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    artifact_paths = {
+        "final_feature_contract_sha256": (
+            model / "final_feature_contract_audit.json"
+        ),
+        "model_categorical_value_provenance_sha256": (
+            model / "model_categorical_value_provenance.csv"
+        ),
+        "clean_vs_injected_categorical_vocabulary_sha256": (
+            model / "clean_vs_injected_categorical_vocabulary.csv"
+        ),
+        "fraud_created_model_value_audit_sha256": (
+            model / "fraud_created_model_value_audit.csv"
+        ),
+        "episode_semantics_remediation_audit_sha256": (
+            remediation_audit_path
+        ),
+        "episode_semantics_remediation_summary_sha256": (
+            remediation_summary_path
+        ),
+        "fitted_transformed_feature_audit_sha256": (
+            model / "fitted_transformed_feature_audit.csv"
+        ),
+        "fitted_transformed_feature_contract_sha256": (
+            model / "fitted_transformed_feature_contract.json"
+        ),
+    }
+    artifact_paths["final_feature_contract_sha256"].write_text(
+        json.dumps(
+            {
+                "status": "PASS",
+                "feature_retention_decision_uses_final_period_labels": False,
+                "evaluation_target_column_read_for_contract_decision": False,
+                "episode_semantics_remediation": {
+                    "status": "PASS",
+                    "target_or_evaluation_labels_used": False,
+                    "raw_private_audit_sha256": _sha(remediation_audit_path),
+                    "public_summary_sha256": _sha(remediation_summary_path),
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    for key in [
+        "model_categorical_value_provenance_sha256",
+        "clean_vs_injected_categorical_vocabulary_sha256",
+        "fraud_created_model_value_audit_sha256",
+        "fitted_transformed_feature_audit_sha256",
+    ]:
+        artifact_paths[key].write_text("status\nPASS\n", encoding="utf-8")
+    artifact_paths[
+        "fitted_transformed_feature_contract_sha256"
+    ].write_text(
+        json.dumps(
+            {
+                "status": "PASS",
+                "blocked_transformed_feature_count": 0,
+                "audit_csv_sha256": _sha(
+                    artifact_paths[
+                        "fitted_transformed_feature_audit_sha256"
+                    ]
+                ),
+            }
+        ),
+        encoding="utf-8",
+    )
+    artifact_hashes = {
+        key: _sha(path) for key, path in artifact_paths.items()
+    }
+    selection_metric = "fraud_amount_recovered_at_1pct"
+    selection_metric_unit = "JPY"
+    for filename in [
+        "inner_cv_trials.csv",
+        "final_model_inner_cv_trials.csv",
+    ]:
+        pd.DataFrame(
+            [
+                {
+                    "model": "LogisticRegression",
+                    "requested_objective": selection_metric,
+                    "selection_metric": selection_metric,
+                    "selection_metric_unit": selection_metric_unit,
+                    "value": 1_000.0,
+                    selection_metric: 1_000.0,
+                }
+            ]
+        ).to_csv(model / filename, index=False)
+    trial_hashes = {
+        "inner_cv_trials_sha256": _sha(model / "inner_cv_trials.csv"),
+        "final_model_inner_cv_trials_sha256": _sha(
+            model / "final_model_inner_cv_trials.csv"
+        ),
+    }
+    (model / "resolved_ml_config.json").write_text(
+        json.dumps(
+            {
+                "selection_objective": selection_metric,
+                "cv_objective": selection_metric,
+            }
+        ),
+        encoding="utf-8",
+    )
+    pd.DataFrame(
+        [
+            {
+                "model": "LogisticRegression",
+                "selection_metric": selection_metric,
+                "selection_metric_unit": selection_metric_unit,
+                selection_metric: 1_000.0,
+                "selection_mean": 1_000.0,
+            }
+        ]
+    ).to_csv(model / "model_comparison.csv", index=False)
+    pd.DataFrame(
+        [
+            {
+                "ablation_group": "all_features",
+                selection_metric: 1_000.0,
+            }
+        ]
+    ).to_csv(model / "ablation_metrics.csv", index=False)
+    (model / "frozen_policy.json").write_text(
+        json.dumps(
+            {
+                **artifact_hashes,
+                **trial_hashes,
+                "input_fingerprints": {
+                    **artifact_hashes,
+                    **trial_hashes,
+                },
+                "selection_metric": selection_metric,
+                "selection_metric_unit": selection_metric_unit,
+            }
+        ),
+        encoding="utf-8",
+    )
+    access = {
+        "access_count": 1,
+        "access_limit": 1,
+        "status": "FINAL_TEST_EVALUATED_ONCE",
+        "evaluation_completed_at": "2026-01-01T00:00:00+00:00",
+    }
+    access.update(
+        {
+            key: artifact_hashes[key]
+            for key in [
+                "final_feature_contract_sha256",
+                "episode_semantics_remediation_audit_sha256",
+                "episode_semantics_remediation_summary_sha256",
+                "fitted_transformed_feature_audit_sha256",
+                "fitted_transformed_feature_contract_sha256",
+            ]
+        }
+    )
     access_path = scenario / "model" / "final_test_access.json"
+    access_path.write_text(json.dumps(access), encoding="utf-8")
     durable_ledger = checkpoints / "final_test_access.json"
     durable_ledger.write_bytes(access_path.read_bytes())
     (scenario / "model" / "experiment_manifest.json").write_text(
         json.dumps(
             {
+                **artifact_hashes,
+                **trial_hashes,
                 "final_test_access_sha256": _sha(access_path),
                 "durable_final_test_ledger_sha256": _sha(durable_ledger),
+                "selection_metric": selection_metric,
+                "selection_metric_unit": selection_metric_unit,
             }
         ),
         encoding="utf-8",

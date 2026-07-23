@@ -228,12 +228,16 @@ data/synthetic/
 outputs/
 revision_work/
 revision_response/
+revision_response_v13/
 jdsa_manuscript_v11_final/
 jdsa_manuscript_v12_revision/
+jdsa_manuscript_v13_final/
 japan_claims_manuscript_code_audit.html
 jdsa_major_revision_task_map.md
 revision_release/
 release/
 submission_package/
+submission_ready_v13/
+submission_ready_v13_BUILD_RECEIPT.json
 *.prof
 *.pstats

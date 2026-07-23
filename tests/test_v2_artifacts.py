@@ -572,7 +572,7 @@ def test_nested_cv_threshold_ablation_explainability_and_tasks_run(
             inner_folds=2,
             inner_trials=2,
             selection_objective="fraud_amount_recovered_at_1pct",
-            cv_objective="amount_recovered_at_1pct",
+            cv_objective="fraud_amount_recovered_at_1pct",
         ),
     )
     output_dir = tmp_path / "experiment_cv"

@@ -23,8 +23,10 @@ import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
 
-SCENARIO_ID = "confirmatory_seed_202609"
+SCENARIO_ID = "confirmatory_seed_202610"
 PUBLIC_SCOPE = "precommitted_new_seed_single_access_final_interval"
+SELECTION_METRIC = "fraud_amount_recovered_at_1pct"
+SELECTION_METRIC_UNIT = "JPY"
 
 
 def generate_assets(
@@ -64,6 +66,7 @@ def generate_assets(
     comparison = pd.read_csv(
         evidence_dir / "confirmatory_development_model_comparison.csv"
     )
+    _validate_selection_metric_contract(result, comparison)
     top_k = pd.read_csv(evidence_dir / "confirmatory_top_k_curve.csv")
     threshold = pd.read_csv(evidence_dir / "confirmatory_threshold_metrics.csv")
     calibration = pd.read_csv(evidence_dir / "confirmatory_calibration_curve.csv")
@@ -151,7 +154,8 @@ def generate_assets(
             "title": "Precommitted confirmatory development model comparison",
             "caption": (
                 "Development-only selection on five nested temporal outer folds for the "
-                "precommitted seed-202609 confirmation. The final interval is excluded."
+                "precommitted seed-202610 confirmatory analysis. The final interval is "
+                "excluded."
             ),
             "source_csv": "figures/source_data/Fig2_model_comparison_source.csv",
         },
@@ -205,10 +209,72 @@ def generate_assets(
     return manifest
 
 
+def _validate_selection_metric_contract(
+    result: pd.Series,
+    comparison: pd.DataFrame,
+) -> None:
+    result_fields = {"selection_metric", "selection_metric_unit"}
+    missing_result = sorted(result_fields.difference(result.index))
+    comparison_fields = {
+        "selection_metric",
+        "selection_metric_unit",
+        "selection_objective_requested",
+        "selection_mean",
+        SELECTION_METRIC,
+    }
+    missing_comparison = sorted(comparison_fields.difference(comparison.columns))
+    if missing_result or missing_comparison or comparison.empty:
+        raise ValueError(
+            "Resolved selection metric contract is incomplete: "
+            f"missing_result={missing_result}, "
+            f"missing_comparison={missing_comparison}, "
+            f"comparison_rows={len(comparison)}."
+        )
+
+    result_metric = str(result["selection_metric"])
+    result_unit = str(result["selection_metric_unit"])
+    comparison_metrics = set(comparison["selection_metric"].astype(str))
+    comparison_units = set(comparison["selection_metric_unit"].astype(str))
+    requested_metrics = set(comparison["selection_objective_requested"].astype(str))
+    if (
+        result_metric != SELECTION_METRIC
+        or result_unit != SELECTION_METRIC_UNIT
+        or comparison_metrics != {SELECTION_METRIC}
+        or comparison_units != {SELECTION_METRIC_UNIT}
+        or requested_metrics != {SELECTION_METRIC}
+    ):
+        raise ValueError(
+            "Resolved selection metric contract mismatch: "
+            f"expected_metric={SELECTION_METRIC!r}, "
+            f"expected_unit={SELECTION_METRIC_UNIT!r}, "
+            f"result_metric={result_metric!r}, "
+            f"result_unit={result_unit!r}, "
+            f"comparison_metrics={sorted(comparison_metrics)!r}, "
+            f"comparison_units={sorted(comparison_units)!r}, "
+            f"requested_metrics={sorted(requested_metrics)!r}."
+        )
+
+    resolved_values = pd.to_numeric(comparison[SELECTION_METRIC], errors="coerce")
+    selection_values = pd.to_numeric(comparison["selection_mean"], errors="coerce")
+    if (
+        resolved_values.isna().any()
+        or selection_values.isna().any()
+        or not np.array_equal(
+            resolved_values.to_numpy(),
+            selection_values.to_numpy(),
+        )
+    ):
+        raise ValueError(
+            "Resolved selection metric values do not exactly reconcile with "
+            "selection_mean."
+        )
+
+
 def _model_table(comparison: pd.DataFrame, result: pd.Series) -> pd.DataFrame:
     required = {
         "model",
         "selection_metric",
+        "selection_metric_unit",
         "selection_mean",
         "selection_std",
         "outer_folds",
@@ -223,7 +289,8 @@ def _model_table(comparison: pd.DataFrame, result: pd.Series) -> pd.DataFrame:
             "evaluation_phase": "confirmatory_development_nested_temporal_cv",
             "model": comparison["model"].astype(str),
             "selection_metric": comparison["selection_metric"].astype(str),
-            "selection_mean": comparison["selection_mean"],
+            "selection_metric_unit": comparison["selection_metric_unit"].astype(str),
+            "selection_mean": comparison[SELECTION_METRIC],
             "selection_std": comparison["selection_std"],
             "outer_folds": comparison["outer_folds"],
             "pr_auc": comparison["mean_pr_auc"],
@@ -242,7 +309,8 @@ def _model_table(comparison: pd.DataFrame, result: pd.Series) -> pd.DataFrame:
             {
                 "evaluation_phase": "confirmatory_final_single_access",
                 "model": result["selected_model"],
-                "selection_metric": "frozen_from_confirmatory_development",
+                "selection_metric": result["selection_metric"],
+                "selection_metric_unit": result["selection_metric_unit"],
                 "selection_mean": np.nan,
                 "selection_std": np.nan,
                 "outer_folds": np.nan,
@@ -338,16 +406,16 @@ def _table4_tex(frame: pd.DataFrame) -> str:
     body = "\n".join(rows)
     return (
         "\\begin{table*}[t]\n\\centering\n"
-        "\\caption{Precommitted seed-202609 development selection and separate single-access confirmatory result.}"
+        "\\caption{Precommitted seed-202610 development selection and separate single-access confirmatory result.}"
         "\\label{tab:model_comparison}\n"
         "\\small\n"
         "\\setlength{\\tabcolsep}{3.5pt}\n"
         "\\resizebox{\\textwidth}{!}{%\n\\begin{tabular}{llrrrrrrr}\n\\hline\n"
-        "Evaluation phase & Model & Folds & Selection mean & Selection SD & PR AUC & PR AUC SD & ROC AUC & Amount @1\\% \\\\\n\\hline\n"
+        "Evaluation phase & Model & Folds & Selection mean (JPY) & Selection SD (JPY) & PR AUC & PR AUC SD & ROC AUC & Amount @1\\% \\\\\n\\hline\n"
         f"{body}\n"
         "\\hline\n"
         "\\end{tabular}%\n}\n"
-        "\\begin{minipage}{0.98\\textwidth}\\footnotesize Development rows use only pre-final nested temporal folds. The final row reports the newly generated, precommitted seed-202609 interval after model, calibration, and threshold freeze; PR AUC is accompanied by a predeclared percentile-bootstrap interval in the source CSV. The confirmatory seed is not pooled into the five-seed r12 mean.\\end{minipage}\n"
+        "\\begin{minipage}{0.98\\textwidth}\\footnotesize Development rows use only pre-final nested temporal folds. The final row reports the newly generated, precommitted seed-202610 interval after model, calibration, and threshold freeze; PR AUC is accompanied by a predeclared percentile-bootstrap interval in the source CSV. The confirmatory seed is not pooled into the five-seed historical mean.\\end{minipage}\n"
         "\\end{table*}\n"
     )
 
@@ -380,7 +448,7 @@ def _table5_tex(frame: pd.DataFrame) -> str:
     body = "\n".join(rows)
     return (
         "\\begin{table*}[t]\n\\centering\n"
-        "\\caption{Frozen threshold and predeclared review budgets in the seed-202609 confirmation.}"
+        "\\caption{Frozen threshold and predeclared review budgets in the precommitted seed-202610 confirmatory analysis.}"
         "\\label{tab:top1}\n"
         "\\small\n"
         "\\setlength{\\tabcolsep}{3.5pt}\n"
@@ -429,7 +497,7 @@ def _plot_calibration(frame: pd.DataFrame, png: Path, pdf: Path) -> None:
     )
     ax.set_xlabel("Mean predicted probability")
     ax.set_ylabel("Observed fraction")
-    ax.set_title("Seed-202609 confirmatory calibration")
+    ax.set_title("Precommitted seed-202610 confirmatory calibration")
     ax.set_xlim(0, 1)
     ax.set_ylim(0, 1)
     ax.grid(alpha=0.20)

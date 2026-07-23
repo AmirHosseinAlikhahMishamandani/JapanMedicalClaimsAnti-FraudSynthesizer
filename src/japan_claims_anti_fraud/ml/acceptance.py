@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import pandas as pd
 
+from japan_claims_anti_fraud.ml.topk_optimizer import exact_top_k_row
+
 
 def model_beats_dummy_rule(metrics: pd.DataFrame, topk: pd.DataFrame, *, smoke_mode: bool = False, pr_auc_margin: float = 0.01) -> dict[str, object]:
     if smoke_mode:
@@ -35,5 +37,10 @@ def _topk_amount(topk: pd.DataFrame, model: str) -> float:
     subset = topk[topk["model"].astype(str) == str(model)].copy()
     if subset.empty:
         return 0.0
-    subset["_distance"] = (pd.to_numeric(subset["k"], errors="coerce") - 0.01).abs()
-    return float(subset.sort_values("_distance").iloc[0]["fraud_amount_recovered_at_k"])
+    return float(
+        exact_top_k_row(
+            subset,
+            0.01,
+            context=f"acceptance top-k metrics for {model}",
+        )["fraud_amount_recovered_at_k"]
+    )

@@ -7,7 +7,6 @@ from __future__ import annotations
 import argparse
 from dataclasses import replace
 from datetime import datetime, timezone
-from functools import lru_cache
 import hashlib
 import importlib.metadata
 import json
@@ -35,6 +34,8 @@ from japan_claims_anti_fraud.config import (
 )
 from japan_claims_anti_fraud.comparators import build_marginal_generator_baseline
 from japan_claims_anti_fraud.experiments.aggregate_revision import (
+    CORRECTED_HISTORICAL_SCENARIO_IDS,
+    aggregate_corrected_historical_scenarios,
     aggregate_primary_seed_results,
     validate_aggregate_artifacts,
     validate_aggregate_source_hashes,
@@ -53,6 +54,7 @@ from japan_claims_anti_fraud.generators.fraud_injection_engine import (
 )
 from japan_claims_anti_fraud.generators.validation_engine import ValidationEngine
 from japan_claims_anti_fraud.ml.experiment_runner import run_experiment
+from japan_claims_anti_fraud.ml.metric_contract import metric_unit
 from japan_claims_anti_fraud.pipeline import (
     _canonicalize_validation_engine_manifest,
     _copy_validation_compatibility_artifacts,
@@ -139,8 +141,8 @@ FROZEN_SPLIT_BOUNDARY_NAMES = (
     "final_test_start",
     "final_test_end",
 )
-CONFIRMATORY_SCENARIO_ID = "confirmatory_seed_202609"
-CONFIRMATORY_PROTOCOL_RELATIVE = Path("configs/confirmatory_protocol_202609.yaml")
+CONFIRMATORY_SCENARIO_ID = "confirmatory_seed_202610"
+CONFIRMATORY_PROTOCOL_RELATIVE = Path("configs/confirmatory_protocol_202610.yaml")
 CONFIRMATORY_ATTESTATION_NAME = "confirmatory_preaccess_attestation.json"
 
 
@@ -335,10 +337,25 @@ def _confirmatory_protocol_inputs(
         "requested_mutation_event_rate": scenario.requested_mutation_event_rate,
         "composition_id": scenario.composition_id,
         "generator_mode": scenario.generator_mode,
+        "mechanism_composition": {
+            "allocation": "equal across the nine configured mechanisms",
+            "mechanisms": [
+                "duplicate_billing",
+                "duplicate_near_claim",
+                "upcoding",
+                "excessive_testing",
+                "drug_overprescribing",
+                "dpc_severity_upcoding",
+                "phantom_billing",
+                "unbundling",
+                "provider_collusion",
+            ],
+        },
     }
     if (
-        payload.get("schema_version") != "confirmatory-holdout-protocol-v1"
-        or payload.get("protocol_id") != "jdsa-404d6841-confirmatory-202609"
+        payload.get("schema_version") != "confirmatory-holdout-protocol-v2"
+        or payload.get("protocol_id")
+        != "jdsa-404d6841-v13-confirmatory-202610"
         or payload.get("scenario") != expected_scenario
     ):
         raise RuntimeError(
@@ -379,11 +396,30 @@ def _confirmatory_protocol_inputs(
         "inner_strategy": ml.inner_strategy,
         "inner_folds": ml.inner_folds,
         "inner_trials": ml.inner_trials,
+        "model_candidates": ml.models,
         "model_selection_objective": ml.selection_objective,
+        "model_selection_objective_unit": metric_unit(
+            ml.selection_objective
+        ),
         "calibration_method": ml.calibration_method,
         "threshold_strategy": ml.threshold_strategy,
+        "calibration_fit_scope": "pre_final_calibration_interval_only",
+        "threshold_fit_scope": "pre_final_calibration_interval_only",
+        "review_budgets": ml.top_k_values,
         "stable_tie_breaker": ml.stable_id_col,
+        "stable_score_tie_rule": (
+            "score descending, then claim_id ascending"
+        ),
         "final_test_access_limit": ml.final_test_access_limit,
+        "final_test_index_access": (
+            "sealed_until_frozen_policy_and_durable_access_reservation"
+        ),
+        "pre_access_partition_evidence": (
+            "aggregate_date_boundaries_counts_and_identifier_hash_only"
+        ),
+        "row_level_final_assignments": (
+            "private_and_written_only_after_durable_access_reservation"
+        ),
     }
     if temporal != expected_temporal:
         raise RuntimeError(
@@ -396,8 +432,13 @@ def _confirmatory_protocol_inputs(
         "generation_config",
         "fraud_config",
         "validation_config",
+        "seed_novelty_audit",
+        "feature_policy",
         "ml_config",
         "experiment_runner",
+        "feature_builder",
+        "categorical_audit",
+        "metric_contract",
     }
     if set(bound) != expected_input_keys | {"rule"}:
         raise RuntimeError("The confirmatory protocol bound-input schema is invalid.")
@@ -412,6 +453,35 @@ def _confirmatory_protocol_inputs(
         if not path.is_file():
             raise RuntimeError(f"Missing confirmatory bound input: {relative}")
         hashes[relative.as_posix()] = _sha256(path)
+    novelty = _read_json_if_exists(
+        project_root
+        / str(bound["seed_novelty_audit"])
+    )
+    if not all(
+        [
+            novelty.get("schema_version")
+            == "confirmatory-seed-novelty-audit-v1",
+            novelty.get("candidate_seed") == scenario.seed,
+            novelty.get("candidate_status")
+            == "UNUSED_IN_EQUIVALENT_SCENARIO_OR_MASTER_ROLE",
+            novelty.get("decision") == "USE_SEED_202610",
+            isinstance(novelty.get("local_audit"), dict),
+            novelty.get("local_audit", {}).get("status") == "PASS",
+            novelty.get("local_audit", {}).get(
+                "equivalent_role_match_count"
+            )
+            == 0,
+            isinstance(novelty.get("public_release_audit"), dict),
+            novelty.get("public_release_audit", {}).get("status") == "PASS",
+            novelty.get("public_release_audit", {}).get(
+                "equivalent_role_match_count"
+            )
+            == 0,
+        ]
+    ):
+        raise RuntimeError(
+            "The bound local/public confirmatory seed-novelty audit is invalid."
+        )
     return payload, hashes
 
 
@@ -426,28 +496,34 @@ def _build_confirmatory_preaccess_attestation(
         raise RuntimeError(
             "The confirmatory output root must be inside the project workspace."
         ) from exc
+    if (
+        not output_relative.startswith("outputs/")
+        or "202610" not in output_root.name
+    ):
+        raise RuntimeError(
+            "The confirmatory output root must be under outputs/ and include "
+            "the precommitted seed 202610 in its basename."
+        )
     scenario = confirmatory_scenario()
     _, bound_hashes = _confirmatory_protocol_inputs(project_root, scenario)
     manifests_checked = 0
     prior_matching: list[str] = []
-    outputs_dir = project_root / "outputs"
-    if outputs_dir.is_dir():
-        for path in sorted(outputs_dir.rglob("scenario_manifest.json")):
-            if not path.is_file() or ".git" in path.parts:
-                continue
-            manifests_checked += 1
-            try:
-                manifest = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-                raise RuntimeError(
-                    f"Cannot audit prior scenario manifest for confirmatory novelty: {path}"
-                ) from exc
-            recorded = manifest.get("scenario")
-            if isinstance(recorded, dict) and (
-                recorded.get("scenario_id") == CONFIRMATORY_SCENARIO_ID
-                or recorded.get("seed") == scenario.seed
-            ):
-                prior_matching.append(path.relative_to(project_root).as_posix())
+    for path in sorted(project_root.rglob("scenario_manifest.json")):
+        if not path.is_file() or ".git" in path.parts:
+            continue
+        manifests_checked += 1
+        try:
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            raise RuntimeError(
+                f"Cannot audit prior scenario manifest for confirmatory novelty: {path}"
+            ) from exc
+        recorded = manifest.get("scenario")
+        if isinstance(recorded, dict) and (
+            recorded.get("scenario_id") == CONFIRMATORY_SCENARIO_ID
+            or recorded.get("seed") == scenario.seed
+        ):
+            prior_matching.append(path.relative_to(project_root).as_posix())
     if prior_matching:
         raise RuntimeError(
             "The confirmatory scenario/master seed already exists in prior output manifests: "
@@ -467,7 +543,7 @@ def _build_confirmatory_preaccess_attestation(
         "prior_matching_scenario_manifest_count": 0,
         "scenario_seed_novelty_status": "PASS",
         "scenario_seed_novelty_scope": (
-            "No prior scenario manifest used 202609 as its scenario/master seed; "
+            "No prior scenario manifest used 202610 as its scenario/master seed; "
             "numeric offset seeds in other named roles are not claimed as novel."
         ),
         "inspection_status_at_launch": (
@@ -544,10 +620,26 @@ def main(argv: list[str] | None = None) -> int:
         help="Run only explicitly named scenario(s).",
     )
     parser.add_argument("--no-resume", action="store_true")
+    parser.add_argument(
+        "--reuse-generation-root",
+        help=(
+            "Reuse hash-verified generate/ stages from a prior campaign while "
+            "rebuilding features, models, reports, readiness, and aggregates."
+        ),
+    )
     args = parser.parse_args(argv)
 
     output_root = Path(args.output_root).resolve()
     project_root = Path(args.project_root).resolve()
+    reuse_generation_root = (
+        Path(args.reuse_generation_root).resolve()
+        if args.reuse_generation_root
+        else None
+    )
+    if reuse_generation_root is not None and not reuse_generation_root.is_dir():
+        parser.error(
+            f"Historical generation-reuse root does not exist: {reuse_generation_root}"
+        )
     output_root_was_absent = not output_root.exists()
     execution_identity = _revision_execution_identity(project_root)
     revision_scenarios = _revision_scenarios()
@@ -572,6 +664,10 @@ def main(argv: list[str] | None = None) -> int:
         scenario.scenario_id == CONFIRMATORY_SCENARIO_ID for scenario in scenarios
     )
     if confirmatory_selected:
+        if reuse_generation_root is not None:
+            parser.error(
+                "The new confirmatory scenario cannot reuse historical generation."
+            )
         if [scenario.scenario_id for scenario in scenarios] != [
             CONFIRMATORY_SCENARIO_ID
         ]:
@@ -612,6 +708,16 @@ def main(argv: list[str] | None = None) -> int:
         "confirmatory_scenario": CONFIRMATORY_SCENARIO_ID,
         "confirmatory_pooling_policy": ("excluded_from_primary_multiseed_aggregate"),
         "selected_scenarios": [scenario.scenario_id for scenario in scenarios],
+        "generation_reuse_source": (
+            str(reuse_generation_root)
+            if reuse_generation_root is not None
+            else None
+        ),
+        "historical_evidence_role": (
+            "corrected_historical_diagnostic_supporting"
+            if reuse_generation_root is not None
+            else None
+        ),
         "selection_was_explicit_subset": bool(selected_names),
         "peak_memory_measurement_protocol": (
             "Run each --scenario invocation in a fresh Python process when reporting scenario-specific "
@@ -626,8 +732,14 @@ def main(argv: list[str] | None = None) -> int:
     for scenario in scenarios:
         stages = (
             _comparator_stage_specs(project_root, output_root)
-            if scenario.generator_mode == "marginal_comparator"
-            else _stage_specs(project_root)
+            if (
+                scenario.generator_mode == "marginal_comparator"
+                and reuse_generation_root is None
+            )
+            else _stage_specs(
+                project_root,
+                reuse_generation_root=reuse_generation_root,
+            )
         )
         results.append(orchestrator.run_scenario(scenario, stages))
     aggregation = (
@@ -638,6 +750,16 @@ def main(argv: list[str] | None = None) -> int:
         }
         if confirmatory_selected
         else _aggregate_primary_if_complete(output_root)
+    )
+    historical_aggregation = (
+        _aggregate_corrected_historical_if_complete(
+            output_root,
+            reuse_generation_root,
+        )
+        if reuse_generation_root is not None
+        else {
+            "status": "NOT_APPLICABLE_NO_HISTORICAL_GENERATION_REUSE",
+        }
     )
     incomplete_required = [
         scenario.scenario_id
@@ -670,12 +792,17 @@ def main(argv: list[str] | None = None) -> int:
             ),
             "scenarios": results,
             "primary_seed_aggregation": aggregation,
+            "corrected_ten_scenario_aggregation": historical_aggregation,
         },
     )
     return 0
 
 
-def _stage_specs(project_root: Path) -> list[StageSpec]:
+def _stage_specs(
+    project_root: Path,
+    *,
+    reuse_generation_root: Path | None = None,
+) -> list[StageSpec]:
     generation_base = GenerationConfig.from_yaml(
         project_root / "configs" / "manuscript_generation_v12.yaml"
     )
@@ -688,6 +815,23 @@ def _stage_specs(project_root: Path) -> list[StageSpec]:
     )
 
     def generate(context):
+        _assert_execution_identity_unchanged(
+            project_root,
+            execution_fingerprint,
+        )
+        if reuse_generation_root is not None:
+            source_scenario = reuse_generation_root / context.scenario.scenario_id
+            reuse_record = _reuse_hash_valid_generation(
+                source_scenario,
+                context.staging_dir,
+            )
+            return {
+                "generation_reuse": reuse_record,
+                "historical_evidence_role": (
+                    "corrected_historical_diagnostic_supporting"
+                ),
+                "output_size_bytes": _directory_size(context.staging_dir),
+            }
         generation = replace(
             generation_base,
             n_patients=context.scenario.n_patients,
@@ -725,6 +869,10 @@ def _stage_specs(project_root: Path) -> list[StageSpec]:
         }
 
     def features(context):
+        _assert_execution_identity_unchanged(
+            project_root,
+            execution_fingerprint,
+        )
         source = context.completed_stage_dirs["generate"]
         outputs = FeatureMartBuilder(source, output_dir=context.staging_dir).build()
         return {
@@ -735,6 +883,10 @@ def _stage_specs(project_root: Path) -> list[StageSpec]:
         }
 
     def model(context):
+        _assert_execution_identity_unchanged(
+            project_root,
+            execution_fingerprint,
+        )
         feature_mart = (
             context.completed_stage_dirs["features"] / "feature_mart_claim_level.csv"
         )
@@ -759,6 +911,12 @@ def _stage_specs(project_root: Path) -> list[StageSpec]:
                 if context.scenario.scenario_id == CONFIRMATORY_SCENARIO_ID
                 else None
             ),
+            pre_final_access_validator=lambda: (
+                _assert_execution_identity_unchanged(
+                    project_root,
+                    execution_fingerprint,
+                )
+            ),
         )
         temporal_contract = _validate_model_observation_contract(
             feature_mart,
@@ -772,6 +930,10 @@ def _stage_specs(project_root: Path) -> list[StageSpec]:
         }
 
     def report(context):
+        _assert_execution_identity_unchanged(
+            project_root,
+            execution_fingerprint,
+        )
         model_dir = context.completed_stage_dirs["model"]
         _copy_report_sources(model_dir, context.staging_dir)
         written = write_experiment_report_pngs(context.staging_dir)
@@ -781,6 +943,10 @@ def _stage_specs(project_root: Path) -> list[StageSpec]:
         }
 
     def readiness(context):
+        _assert_execution_identity_unchanged(
+            project_root,
+            execution_fingerprint,
+        )
         _copy_readiness_sources(
             context.completed_stage_dirs["generate"],
             context.completed_stage_dirs["features"],
@@ -873,8 +1039,11 @@ def _comparator_stage_specs(project_root: Path, output_root: Path) -> list[Stage
         project_root / "configs" / "validation_config_v12.yaml"
     )
     primary_binding = _validated_primary_source_binding(output_root)
+    base_execution_fingerprint = str(
+        _revision_execution_identity(project_root)["fingerprint_sha256"]
+    )
     execution_fingerprint = _bound_fingerprint(
-        str(_revision_execution_identity(project_root)["fingerprint_sha256"]),
+        base_execution_fingerprint,
         primary_binding,
     )
     primary_generation = output_root / "primary_seed_202604" / "generate"
@@ -884,6 +1053,10 @@ def _comparator_stage_specs(project_root: Path, output_root: Path) -> list[Stage
     )
 
     def generate(context):
+        _assert_execution_identity_unchanged(
+            project_root,
+            base_execution_fingerprint,
+        )
         if _validated_primary_source_binding(output_root) != primary_binding:
             raise RuntimeError(
                 "The bound primary comparator source changed after stage planning."
@@ -1061,6 +1234,10 @@ def _comparator_stage_specs(project_root: Path, output_root: Path) -> list[Stage
         }
 
     def features(context):
+        _assert_execution_identity_unchanged(
+            project_root,
+            base_execution_fingerprint,
+        )
         source = context.completed_stage_dirs["generate"]
         outputs = FeatureMartBuilder(source, output_dir=context.staging_dir).build()
         return {
@@ -1071,6 +1248,10 @@ def _comparator_stage_specs(project_root: Path, output_root: Path) -> list[Stage
         }
 
     def model(context):
+        _assert_execution_identity_unchanged(
+            project_root,
+            base_execution_fingerprint,
+        )
         feature_mart = (
             context.completed_stage_dirs["features"] / "feature_mart_claim_level.csv"
         )
@@ -1090,6 +1271,12 @@ def _comparator_stage_specs(project_root: Path, output_root: Path) -> list[Stage
             final_test_ledger_path=context.scenario_dir
             / "checkpoints"
             / "final_test_access.json",
+            pre_final_access_validator=lambda: (
+                _assert_execution_identity_unchanged(
+                    project_root,
+                    base_execution_fingerprint,
+                )
+            ),
         )
         temporal_contract = _validate_model_observation_contract(
             feature_mart,
@@ -1103,6 +1290,10 @@ def _comparator_stage_specs(project_root: Path, output_root: Path) -> list[Stage
         }
 
     def report(context):
+        _assert_execution_identity_unchanged(
+            project_root,
+            base_execution_fingerprint,
+        )
         model_dir = context.completed_stage_dirs["model"]
         _copy_report_sources(model_dir, context.staging_dir)
         written = write_experiment_report_pngs(context.staging_dir)
@@ -1112,6 +1303,10 @@ def _comparator_stage_specs(project_root: Path, output_root: Path) -> list[Stage
         }
 
     def readiness(context):
+        _assert_execution_identity_unchanged(
+            project_root,
+            base_execution_fingerprint,
+        )
         _copy_readiness_sources(
             context.completed_stage_dirs["generate"],
             context.completed_stage_dirs["features"],
@@ -1261,10 +1456,185 @@ def _aggregate_primary_if_complete(output_root: Path) -> dict[str, object]:
     return manifest
 
 
+def _aggregate_corrected_historical_if_complete(
+    output_root: Path,
+    old_root: Path,
+) -> dict[str, object]:
+    """Aggregate exactly the ten predeclared corrected historical scenarios."""
+
+    scenario_dirs = [
+        output_root / scenario_id
+        for scenario_id in CORRECTED_HISTORICAL_SCENARIO_IDS
+    ]
+    incomplete = [
+        directory.name
+        for directory in scenario_dirs
+        if _read_json_if_exists(directory / "scenario_completion.json").get(
+            "status"
+        )
+        != "COMPLETE"
+    ]
+    status_path = output_root / "corrected_historical_aggregation_status.json"
+    if incomplete:
+        status = {
+            "status": "NOT_RUN_INCOMPLETE_INPUTS",
+            "required_scenario_count": len(CORRECTED_HISTORICAL_SCENARIO_IDS),
+            "missing_or_incomplete_scenarios": incomplete,
+        }
+        _write_json_atomic(status_path, status)
+        return status
+
+    aggregate_dir = output_root / "aggregate_corrected_historical"
+    manifest_path = aggregate_dir / "ten_scenario_corrected_manifest.json"
+    if manifest_path.is_file():
+        manifest = _read_json_if_exists(manifest_path)
+        if manifest.get("status") != "COMPLETE":
+            raise RuntimeError(
+                f"Existing corrected historical aggregate is not COMPLETE: "
+                f"{manifest_path}"
+            )
+        validate_aggregate_source_hashes(manifest, scenario_dirs)
+        validate_aggregate_artifacts(manifest, aggregate_dir)
+        declared_reuse = manifest.get(
+            "source_generation_reuse_manifest_sha256"
+        )
+        current_reuse = {
+            scenario_id: _sha256(
+                output_root
+                / scenario_id
+                / "generate"
+                / "historical_generation_reuse_manifest.json"
+            )
+            for scenario_id in CORRECTED_HISTORICAL_SCENARIO_IDS
+        }
+        if declared_reuse != current_reuse:
+            raise RuntimeError(
+                "Corrected historical aggregate generation-reuse hashes are "
+                "stale or incomplete."
+            )
+        return {
+            **manifest,
+            "resume_status": "REUSED_EXISTING_COMPLETE_AGGREGATE",
+        }
+    manifest = aggregate_corrected_historical_scenarios(
+        output_root,
+        old_root,
+        aggregate_dir,
+    )
+    _write_json_atomic(status_path, manifest)
+    return manifest
+
+
 def _copy_report_sources(source: Path, destination: Path) -> None:
     destination.mkdir(parents=True, exist_ok=True)
     for path in source.glob("*.csv"):
         shutil.copy2(path, destination / path.name)
+
+
+def _reuse_hash_valid_generation(
+    source_scenario_dir: Path,
+    destination: Path,
+) -> dict[str, object]:
+    """Clone only a checkpoint-verified historical generation stage."""
+
+    source_generation = source_scenario_dir / "generate"
+    checkpoint_path = source_scenario_dir / "checkpoints" / "generate.json"
+    completion_path = source_scenario_dir / "scenario_completion.json"
+    checkpoint = _read_json_if_exists(checkpoint_path)
+    completion = _read_json_if_exists(completion_path)
+    if (
+        not source_generation.is_dir()
+        or checkpoint.get("status") != "COMPLETE"
+        or checkpoint.get("stage") != "generate"
+        or checkpoint.get("scenario_id") != source_scenario_dir.name
+        or completion.get("status") != "COMPLETE"
+    ):
+        raise RuntimeError(
+            "Historical generation reuse requires a COMPLETE source scenario "
+            f"and generate checkpoint: {source_scenario_dir}"
+        )
+    declared_checkpoint_hash = (
+        completion.get("stage_checkpoint_sha256", {}).get("generate")
+        if isinstance(completion.get("stage_checkpoint_sha256"), dict)
+        else None
+    )
+    if declared_checkpoint_hash != _sha256(checkpoint_path):
+        raise RuntimeError(
+            f"Historical source generate checkpoint hash is stale: {checkpoint_path}"
+        )
+    output_hashes = checkpoint.get("output_hashes")
+    if not isinstance(output_hashes, dict) or not output_hashes:
+        raise RuntimeError(
+            f"Historical source generate checkpoint lacks output hashes: {checkpoint_path}"
+        )
+    normalized_output_hashes = {
+        str(key): str(value)
+        for key, value in sorted(output_hashes.items())
+    }
+    for raw_relative, raw_digest in sorted(output_hashes.items()):
+        relative = Path(str(raw_relative))
+        if relative.is_absolute() or ".." in relative.parts:
+            raise RuntimeError(
+                f"Unsafe historical generation artifact path: {raw_relative}"
+            )
+        path = source_generation / relative
+        if not path.is_file() or _sha256(path) != str(raw_digest):
+            raise RuntimeError(
+                "Historical generation source is missing or hash-invalid: "
+                f"{source_scenario_dir.name}/{relative.as_posix()}"
+            )
+    actual_source_tree = _tree_hashes(source_generation)
+    if actual_source_tree != normalized_output_hashes:
+        raise RuntimeError(
+            "Historical generation source tree contains undeclared, missing, "
+            f"or stale files: {source_generation}"
+        )
+
+    clone = subprocess.run(
+        ["cp", "-cR", f"{source_generation}/.", str(destination)],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if clone.returncode != 0:
+        raise RuntimeError(
+            "Copy-on-write historical generation clone failed: "
+            + (clone.stderr.strip() or clone.stdout.strip())
+        )
+    if _tree_hashes(destination) != normalized_output_hashes:
+        raise RuntimeError(
+            "Cloned historical generation tree does not exactly preserve the "
+            "checkpoint-declared source tree."
+        )
+    hash_set_sha256 = hashlib.sha256(
+        json.dumps(
+            normalized_output_hashes,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+    record = {
+        "schema_version": "historical-generation-reuse-v1",
+        "status": "PASS",
+        "evidence_role": "corrected_historical_diagnostic_supporting",
+        "source_scenario_dir": str(source_scenario_dir.resolve()),
+        "source_generate_checkpoint_sha256": _sha256(checkpoint_path),
+        "source_scenario_completion_sha256": _sha256(completion_path),
+        "verified_source_artifact_count": len(output_hashes),
+        "source_output_hash_set_sha256": hash_set_sha256,
+        "copy_mode": "apfs_clone_copy",
+        "downstream_reuse_permitted": False,
+        "rebuild_scope": (
+            "features,lineage,categorical_provenance,model_selection,"
+            "calibration,thresholds,final_diagnostic_evaluation,report,readiness"
+        ),
+    }
+    _write_json_atomic(
+        destination / "historical_generation_reuse_manifest.json",
+        record,
+    )
+    return record
 
 
 def _copy_readiness_sources(
@@ -1315,8 +1685,9 @@ def _copy_readiness_sources(
         ]:
             for path in fraud_target.glob(pattern):
                 shutil.copy2(path, target / path.name)
-    for path in features.glob("*.csv"):
-        shutil.copy2(path, destination / path.name)
+    for path in features.glob("*"):
+        if path.is_file() and path.suffix.lower() in {".csv", ".json", ".yaml"}:
+            shutil.copy2(path, destination / path.name)
     ml_target = destination / "ml"
     ml_target.mkdir(exist_ok=True)
     for path in model.glob("*"):
@@ -1324,29 +1695,16 @@ def _copy_readiness_sources(
             shutil.copy2(path, ml_target / path.name)
 
 
-@lru_cache(maxsize=4)
 def _revision_execution_identity(project_root: Path) -> dict[str, object]:
     """Hash every code, configuration, and public-reference input used by v12."""
 
     project_root = Path(project_root).resolve()
-    clean_scope = [
-        "src",
-        "configs",
-        "data",
-        "scripts",
-        "tests",
-        "pyproject.toml",
-        "requirements.txt",
-        "requirements-dev.txt",
-    ]
     status = subprocess.run(
         [
             "git",
             "status",
             "--porcelain=v1",
             "--untracked-files=all",
-            "--",
-            *clean_scope,
         ],
         cwd=project_root,
         check=False,
@@ -1355,7 +1713,7 @@ def _revision_execution_identity(project_root: Path) -> dict[str, object]:
     )
     if status.returncode != 0 or status.stdout.strip():
         raise RuntimeError(
-            "Revision execution requires a clean, committed src/configs/data/scripts/tests/dependency scope: "
+            "Revision execution requires a completely clean, committed Git working tree: "
             f"{status.stdout.strip() or status.stderr.strip()}"
         )
     paths: set[Path] = set()
@@ -1528,6 +1886,20 @@ def _validated_primary_source_binding(output_root: Path) -> dict[str, object]:
         ).hexdigest(),
         "clean_source_table_sha256": table_hashes,
     }
+
+
+def _assert_execution_identity_unchanged(
+    project_root: Path,
+    expected_fingerprint: str,
+) -> None:
+    """Recompute the full committed input identity at a stage/final-access boundary."""
+
+    current = _revision_execution_identity(project_root)
+    if current.get("fingerprint_sha256") != str(expected_fingerprint):
+        raise RuntimeError(
+            "Revision execution inputs changed after launch; refusing to "
+            "continue or reserve final-test access."
+        )
 
 
 def _bound_fingerprint(execution_fingerprint: str, binding: dict[str, object]) -> str:

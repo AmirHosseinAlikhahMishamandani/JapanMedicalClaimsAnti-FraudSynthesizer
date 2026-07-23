@@ -168,7 +168,12 @@ class ProviderCollusionRule(NearDuplicateClaimRule):
         current_provider = str(row.get("provider_id", ""))
         candidate_providers = providers.get("provider_id", pd.Series(dtype=str)).astype(str)
         replacements = candidate_providers[candidate_providers != current_provider]
-        row["provider_id"] = replacements.iloc[0] if not replacements.empty else f"{current_provider}_COLLUDER"
+        if replacements.empty:
+            raise ValueError(
+                "Provider collusion requires a distinct provider from the clean "
+                "provider master; simulator-authored provider identifiers are prohibited."
+            )
+        row["provider_id"] = replacements.iloc[0]
         row["claim_id"] = next_string_id(claims, "claim_id", "CLM")
         tables["claims"] = pd.concat([claims, pd.DataFrame([row])], ignore_index=True)
         amount = float(row.get("total_points", 0) or 0)

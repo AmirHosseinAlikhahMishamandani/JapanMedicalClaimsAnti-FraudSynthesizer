@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+from sklearn.metrics import average_precision_score
 
 from japan_claims_anti_fraud.ml.topk_optimizer import amount_recovered_at_k, top_k_metrics
 
@@ -20,18 +21,13 @@ def roc_auc(y_true, scores) -> float:
 
 
 def pr_auc(y_true, scores) -> float:
+    """Return non-interpolated average precision, the declared PR-AUC estimand."""
+
     y = np.asarray(y_true, dtype=int)
     s = np.asarray(scores, dtype=float)
     if y.sum() == 0:
         return 0.0
-    order = np.argsort(-s)
-    y_sorted = y[order]
-    tp = np.cumsum(y_sorted)
-    fp = np.cumsum(1 - y_sorted)
-    precision = tp / np.maximum(tp + fp, 1)
-    recall = tp / y.sum()
-    integrate = getattr(np, "trapezoid", np.trapz)
-    return float(integrate(precision, recall))
+    return float(average_precision_score(y, s))
 
 
 def brier_score(y_true, scores) -> float:
@@ -91,13 +87,17 @@ def evaluate_scores(y_true, scores, fraud_amounts=None, k_values=None, stable_id
         false_positive_budget=10,
         stable_ids=stable_ids,
     )
-    metrics["amount_recovered_at_1pct"] = amount_recovered_at_k(
+    recovered_at_one_percent = amount_recovered_at_k(
         y_true,
         scores,
         fraud_amounts,
         0.01,
         stable_ids=stable_ids,
     )
+    # The longer name is the canonical model-selection identity.  The legacy
+    # shorter field is retained only as an explicitly equal diagnostic column.
+    metrics["fraud_amount_recovered_at_1pct"] = recovered_at_one_percent
+    metrics["amount_recovered_at_1pct"] = recovered_at_one_percent
     return metrics, top_k_metrics(y_true, scores, fraud_amounts, k_values, stable_ids=stable_ids)
 
 

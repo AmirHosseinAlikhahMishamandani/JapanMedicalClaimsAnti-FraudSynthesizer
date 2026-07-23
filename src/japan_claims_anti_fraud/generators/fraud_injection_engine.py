@@ -1043,8 +1043,9 @@ class FraudInjectionEngine:
                     shifted_service_date,
                     shifted_service_date,
                 )
-                if "episode_type" in new_episode.index:
-                    new_episode["episode_type"] = "adjacent_month_duplicate_episode"
+                # Preserve the clean source episode's ordinary clinical type.
+                # The adjacent-month mutation semantics belong only in the
+                # fraud-label and mutation-audit artifacts below.
                 if "expected_claim_count" in new_episode.index:
                     new_episode["expected_claim_count"] = 1
                 if "patient_age_at_episode" in new_episode.index:
@@ -1961,6 +1962,34 @@ class FraudInjectionEngine:
         amount_percentile_by_claim = dict(zip(claims["claim_id"].astype(str), amount_quantiles))
         provider_phantom_count = 0
         for offset, claim in enumerate(sample.itertuples(index=False)):
+            source_episode = self._episode_row_by_id(tables, claim.episode_id)
+            source_episode_type = (
+                str(source_episode.get("episode_type", "")).strip()
+                if source_episode is not None
+                else ""
+            )
+            source_care_setting = (
+                str(source_episode.get("care_setting", "")).strip()
+                if source_episode is not None
+                else ""
+            )
+            if (
+                source_episode is None
+                or source_episode_type
+                not in ClaimGenerator.CLAIM_TYPE_BY_EPISODE_TYPE
+                or source_care_setting
+                not in ClaimGenerator.VALID_CARE_SETTINGS
+            ):
+                self._record_candidate_skip(
+                    "phantom_billing",
+                    getattr(claim, "claim_id", ""),
+                    getattr(claim, "patient_id", ""),
+                    getattr(claim, "provider_id", ""),
+                    "episodes",
+                    getattr(claim, "episode_id", ""),
+                    "phantom_source_episode_missing_or_nonclinical",
+                )
+                continue
             provider_id = fraud_provider_id
             if (str(claim.patient_id), provider_id) in existing_pairs:
                 patient_seen = providers_by_patient.get(str(claim.patient_id), set())
@@ -1970,18 +1999,11 @@ class FraudInjectionEngine:
             new_episode_id = self._next_episode_id(tables)
             new_claim_id = self._next_claim_id(tables, new_claims)
             date = pd.Timestamp(claim.claim_date)
-            source_episode = self._episode_row_by_id(tables, claim.episode_id)
-            ep = (
-                source_episode.copy(deep=True)
-                if source_episode is not None
-                else pd.Series(dtype=object)
-            )
+            ep = source_episode.copy(deep=True)
             ep["episode_id"] = new_episode_id
             ep["patient_id"] = claim.patient_id
             ep["provider_id"] = provider_id
             self._set_episode_date_fields(ep, date, date)
-            ep["episode_type"] = "phantom_short_episode"
-            ep["care_setting"] = getattr(claim, "care_setting", "outpatient")
             ep["expected_claim_count"] = 1
             if "patient_age_at_episode" in ep.index:
                 ep["patient_age_at_episode"] = self._patient_age_for_date(

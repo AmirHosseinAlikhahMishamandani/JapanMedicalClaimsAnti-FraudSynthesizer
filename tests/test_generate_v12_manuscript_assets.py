@@ -106,6 +106,57 @@ def test_static_figure_bytes_are_deterministic_and_metadata_free() -> None:
     assert forbidden.isdisjoint({kind for kind, _ in module._png_chunks(first[0])})
 
 
+def test_complete_regeneration_registry_has_exact_callable_8_by_8(
+    tmp_path: Path,
+) -> None:
+    module = _module()
+
+    assert set(module.FIGURE_PLOT_FUNCTION_BY_ID) == {
+        f"Fig{index}_{suffix}"
+        for index, suffix in [
+            (1, "pipeline_flow"),
+            (2, "model_comparison"),
+            (3, "top1pct_amount"),
+            (4, "feature_importance"),
+            (5, "permutation_importance"),
+            (6, "topk_recovery_curve"),
+            (7, "calibration_curve"),
+            (8, "ablation"),
+        ]
+    }
+    assert set(module.TABLE_RENDER_FUNCTION_BY_ID) == {
+        f"Table{index}_{suffix}"
+        for index, suffix in [
+            (1, "fraud_accounting"),
+            (2, "scale_runtime_multiseed"),
+            (3, "quantitative_validation"),
+            (4, "temporal_model_evaluation"),
+            (5, "operational_thresholds"),
+            (6, "mechanism_challenge"),
+            (7, "sensitivity_comparator"),
+            (8, "temporal_ablation"),
+        ]
+    }
+    for function_name in module.FIGURE_PLOT_FUNCTION_BY_ID.values():
+        assert callable(getattr(module, function_name))
+    for function_name in module.TABLE_RENDER_FUNCTION_BY_ID.values():
+        assert callable(getattr(module, function_name))
+
+    frame = pd.DataFrame(
+        {
+            "model": ["A", "B"],
+            "selection_mean": [10.0, 8.0],
+            "selection_std": [1.0, 0.5],
+        }
+    )
+    png = tmp_path / "figure.png"
+    pdf = tmp_path / "figure.pdf"
+    module._plot_model_comparison(frame, png, pdf)
+    assert png.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+    assert pdf.read_bytes().startswith(b"%PDF-")
+    assert "r12" not in module.PUBLIC_FINAL_SCOPE.lower()
+
+
 def test_latex_escape_preserves_comparison_and_bar_symbols() -> None:
     module = _module()
 
@@ -654,7 +705,18 @@ def test_public_builder_projects_away_unexpected_identifier_columns(
         }
     )
     monkeypatch.setattr(module, "_path", lambda *_args: Path("unused.csv"))
-    monkeypatch.setattr(module, "_read_csv", lambda *_args: upstream.copy())
+    def fake_read_csv(_path, required):
+        if "transformed_feature_name" in required:
+            return pd.DataFrame(
+                {
+                    "transformed_feature_name": ["claim_count"],
+                    "field_or_value_leakage_scan_status": ["PASS"],
+                    "final_disposition": ["MODEL_VISIBLE"],
+                }
+            )
+        return upstream.copy()
+
+    monkeypatch.setattr(module, "_read_csv", fake_read_csv)
 
     result = module._build_feature_importance_source(None)
 
@@ -678,7 +740,21 @@ def test_feature_importance_source_accepts_supported_fitted_model_methods(
         }
     )
     monkeypatch.setattr(module, "_path", lambda *_args: Path("unused.csv"))
-    monkeypatch.setattr(module, "_read_csv", lambda *_args: upstream.copy())
+    def fake_read_csv(_path, required):
+        if "transformed_feature_name" in required:
+            return pd.DataFrame(
+                {
+                    "transformed_feature_name": upstream["feature"],
+                    "field_or_value_leakage_scan_status": ["PASS", "PASS"],
+                    "final_disposition": [
+                        "MODEL_VISIBLE",
+                        "MODEL_VISIBLE",
+                    ],
+                }
+            )
+        return upstream.copy()
+
+    monkeypatch.setattr(module, "_read_csv", fake_read_csv)
 
     result = module._build_feature_importance_source(None)
 

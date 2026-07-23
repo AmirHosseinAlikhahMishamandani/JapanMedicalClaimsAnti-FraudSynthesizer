@@ -47,4 +47,4 @@ cv:
   outer_folds: 5
   inner_folds: 3
   inner_trials: 20
-  objective: "amount_recovered_at_1pct"
+  objective: "fraud_amount_recovered_at_1pct"

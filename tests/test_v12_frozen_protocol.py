@@ -7,6 +7,7 @@ import pytest
 from scipy.sparse import issparse
 
 from japan_claims_anti_fraud.config import MLConfig
+from japan_claims_anti_fraud.features.leakage_scanner import feature_columns
 from japan_claims_anti_fraud.ml.experiment_runner import run_experiment
 from japan_claims_anti_fraud.ml.frozen_protocol import (
     CANONICAL_FRAUD_MECHANISMS,
@@ -50,7 +51,7 @@ def _dated_feature_mart(days: int = 72, rows_per_day: int = 4) -> pd.DataFrame:
                     "fraud_amount_yen": 12_000.0 if is_fraud else 0.0,
                     "amount_feature": float(100 + day + 80 * is_fraud),
                     "history_feature": float(day % 9),
-                    "future_only_feature": float(row_id if day >= days - 10 else 0),
+                    "duration_days": float(row_id if day >= days - 10 else 0),
                     "category_feature": f"C{offset % 2}",
                 }
             )
@@ -83,10 +84,10 @@ def _config(**overrides) -> MLConfig:
 def _confirmatory_binding() -> dict[str, object]:
     return {
         "schema_version": "confirmatory-protocol-binding-v1",
-        "scenario_id": "confirmatory_seed_202609",
+        "scenario_id": "confirmatory_seed_202610",
         "evidence_role": "independent_precommitted_confirmatory",
         "pooling_policy": "excluded_from_primary_multiseed_aggregate",
-        "protocol_project_relative": "configs/confirmatory_protocol_202609.yaml",
+        "protocol_project_relative": "configs/confirmatory_protocol_202610.yaml",
         "protocol_sha256": "1" * 64,
         "preaccess_attestation_project_relative": (
             "confirmatory_preaccess_attestation.json"
@@ -230,11 +231,20 @@ def test_development_gate_rejects_insufficient_total_or_observed_mechanism_suppo
 def test_temporal_protocol_split_has_two_embargoes_and_disjoint_rows():
     frame = _dated_feature_mart()
     split = temporal_protocol_split(frame, _config())
+    dates = pd.to_datetime(frame["claim_date"])
+    final_indices = set(
+        frame.index[
+            dates.between(
+                pd.Timestamp(split.final_test_start),
+                pd.Timestamp(split.final_test_end),
+            )
+        ]
+    )
 
     partitions = [
         set(split.train_idx),
         set(split.calibration_idx),
-        set(split.final_test_idx),
+        final_indices,
         set(split.excluded_idx),
     ]
     assert set.union(*partitions) == set(frame.index)
@@ -243,9 +253,17 @@ def test_temporal_protocol_split_has_two_embargoes_and_disjoint_rows():
             assert partitions[left].isdisjoint(partitions[right])
     assert pd.Timestamp(split.train_end) < pd.Timestamp(split.calibration_start)
     assert pd.Timestamp(split.calibration_end) < pd.Timestamp(split.final_test_start)
-    assert split.provider_audit["development_final_provider_overlap"] > 0
-    assert split.provider_audit["development_final_patient_overlap"] > 0
+    assert split.final_test_rows == len(final_indices)
+    assert not hasattr(split, "final_test_idx")
     assert split.provider_audit["computed_without_target_labels"] is True
+    assert (
+        split.provider_audit["final_partition_status"]
+        == "SEALED_UNTIL_FINAL_TEST_ACCESS"
+    )
+    assert (
+        split.provider_audit["final_partition_rows_or_identities_examined"]
+        is False
+    )
 
 
 def test_top_k_ties_use_stable_ids_instead_of_row_position():
@@ -258,6 +276,95 @@ def _sha256(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _write_audited_feature_mart(path, frame):
+    frame.to_csv(path, index=False)
+    provenance_path = path.parent / "model_categorical_value_provenance.csv"
+    vocabulary_path = (
+        path.parent / "clean_vs_injected_categorical_vocabulary.csv"
+    )
+    fraud_created_path = path.parent / "fraud_created_model_value_audit.csv"
+    remediation_audit_path = (
+        path.parent / "episode_semantics_remediation_audit.csv"
+    )
+    remediation_summary_path = (
+        path.parent / "episode_semantics_remediation_summary.json"
+    )
+    pd.DataFrame(
+        columns=["claim_id", "source_claim_id", "status"]
+    ).to_csv(remediation_audit_path, index=False)
+    remediation_summary_path.write_text(
+        json.dumps(
+            {
+                "schema_version": (
+                    "episode-semantics-remediation-summary-v1"
+                ),
+                "status": "PASS",
+                "target_or_evaluation_labels_used": False,
+                "row_count": 0,
+                "raw_private_audit_sha256": _sha256(
+                    remediation_audit_path
+                ),
+                "row_level_identifiers_in_public_summary": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    provenance = pd.DataFrame(
+        [
+            {
+                "feature_name": "category_feature",
+                "category_value": value,
+                "model_visible_status": "MODEL_VISIBLE",
+                "allowed_status": "ALLOWED",
+                "scientific_rationale": "Synthetic ordinary test category.",
+                "final_disposition": "RETAINED_IN_MODEL",
+            }
+            for value in sorted(frame["category_feature"].astype(str).unique())
+        ]
+    )
+    provenance.to_csv(provenance_path, index=False, encoding="utf-8-sig")
+    provenance.to_csv(vocabulary_path, index=False, encoding="utf-8-sig")
+    provenance.iloc[0:0].to_csv(
+        fraud_created_path, index=False, encoding="utf-8-sig"
+    )
+    features = feature_columns(frame)
+    contract = {
+        "schema_version": "final-feature-contract-audit-v1",
+        "status": "PASS",
+        "fail_closed": True,
+        "default_injected_only_action": "block_run",
+        "blocked_model_value_count": 0,
+        "missing_policy_features": [],
+        "missing_projection_features": [],
+        "feature_retention_decision_uses_final_period_labels": False,
+        "evaluation_target_column_read_for_contract_decision": False,
+        "feature_mart_filename": path.name,
+        "feature_mart_sha256": _sha256(path),
+        "final_model_features": features,
+        "final_model_feature_count": len(features),
+        "categorical_model_features": ["category_feature"],
+        "categorical_artifact_sha256": {
+            provenance_path.name: _sha256(provenance_path),
+            vocabulary_path.name: _sha256(vocabulary_path),
+            fraud_created_path.name: _sha256(fraud_created_path),
+        },
+        "episode_semantics_remediation": {
+            "status": "PASS",
+            "target_or_evaluation_labels_used": False,
+            "raw_private_audit_sha256": _sha256(
+                remediation_audit_path
+            ),
+            "public_summary_sha256": _sha256(
+                remediation_summary_path
+            ),
+        },
+    }
+    (path.parent / "final_feature_contract_audit.json").write_text(
+        json.dumps(contract),
+        encoding="utf-8",
+    )
+
+
 def _canonical_sha256(payload):
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
@@ -267,11 +374,56 @@ def _minimal_freeze(tmp_path):
     feature_mart = tmp_path / "feature_mart.csv"
     split_manifest = tmp_path / "split_manifest.json"
     resolved_config = tmp_path / "resolved_ml_config.json"
+    feature_contract = tmp_path / "final_feature_contract_audit.json"
+    remediation_audit = (
+        tmp_path / "episode_semantics_remediation_audit.csv"
+    )
+    remediation_summary = (
+        tmp_path / "episode_semantics_remediation_summary.json"
+    )
+    transformed_audit = tmp_path / "fitted_transformed_feature_audit.csv"
+    transformed_contract = tmp_path / "fitted_transformed_feature_contract.json"
     feature_mart.write_text("claim_id,is_fraud\nC1,0\n", encoding="utf-8")
     split_manifest.write_text("{}", encoding="utf-8")
     resolved_config.write_text("{}", encoding="utf-8")
+    feature_contract.write_text('{"status":"PASS"}', encoding="utf-8")
+    remediation_audit.write_text(
+        "claim_id,source_claim_id,status\n",
+        encoding="utf-8",
+    )
+    remediation_summary.write_text(
+        json.dumps(
+            {
+                "status": "PASS",
+                "target_or_evaluation_labels_used": False,
+                "raw_private_audit_sha256": _sha256(
+                    remediation_audit
+                ),
+                "row_level_identifiers_in_public_summary": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    transformed_audit.write_text(
+        "position,transformed_feature_name\n0,num__feature\n",
+        encoding="utf-8",
+    )
+    transformed_contract.write_text('{"status":"PASS"}', encoding="utf-8")
     input_fingerprints = {
         "feature_mart_sha256": _sha256(feature_mart),
+        "final_feature_contract_sha256": _sha256(feature_contract),
+        "episode_semantics_remediation_audit_sha256": _sha256(
+            remediation_audit
+        ),
+        "episode_semantics_remediation_summary_sha256": _sha256(
+            remediation_summary
+        ),
+        "fitted_transformed_feature_audit_sha256": _sha256(
+            transformed_audit
+        ),
+        "fitted_transformed_feature_contract_sha256": _sha256(
+            transformed_contract
+        ),
         "split_manifest_sha256": _sha256(split_manifest),
         "resolved_ml_config_sha256": _sha256(resolved_config),
     }
@@ -282,6 +434,21 @@ def _minimal_freeze(tmp_path):
                 "protocol_version": "v12_frozen_temporal",
                 "feature_mart": str(feature_mart.resolve()),
                 "feature_mart_sha256": _sha256(feature_mart),
+                "final_feature_contract_sha256": _sha256(
+                    feature_contract
+                ),
+                "episode_semantics_remediation_audit_sha256": _sha256(
+                    remediation_audit
+                ),
+                "episode_semantics_remediation_summary_sha256": _sha256(
+                    remediation_summary
+                ),
+                "fitted_transformed_feature_audit_sha256": _sha256(
+                    transformed_audit
+                ),
+                "fitted_transformed_feature_contract_sha256": _sha256(
+                    transformed_contract
+                ),
                 "split_manifest_sha256": _sha256(split_manifest),
                 "resolved_ml_config_sha256": _sha256(resolved_config),
                 "input_fingerprints": input_fingerprints,
@@ -346,28 +513,41 @@ def test_exact_binomial_p_value_scales_to_large_final_partition():
 
 def test_frozen_experiment_selects_before_single_final_access(tmp_path):
     mart = tmp_path / "feature_mart_claim_level.csv"
-    _dated_feature_mart().to_csv(mart, index=False)
+    _write_audited_feature_mart(mart, _dated_feature_mart())
     output = tmp_path / "experiment"
     external_ledger = tmp_path / "scenario-state" / "final_test_access_ledger.json"
 
     config = _config()
+    preaccess_checks = []
+
+    def assert_final_indices_are_not_published() -> None:
+        preaccess_checks.append(True)
+        assert not (output / "final_test_claim_ids.csv").exists()
+        assert not (output / "fold_assignment.csv").exists()
+        assert not (output / "entity_overlap_audit.csv").exists()
+        assert not external_ledger.exists()
+
     manifest = run_experiment(
         mart,
         output,
         config,
         final_test_ledger_path=external_ledger,
         confirmatory_protocol_binding=_confirmatory_binding(),
+        pre_final_access_validator=assert_final_indices_are_not_published,
     )
 
+    assert len(preaccess_checks) == 2
     assert manifest["protocol_version"] == "v12_frozen_temporal"
     assert manifest["final_test_access_count"] == 1
     access = json.loads((output / "final_test_access.json").read_text(encoding="utf-8"))
     assert access["access_count"] == 1
     assert access["status"] == "FINAL_TEST_EVALUATED_ONCE"
     assert access["evaluation_completed_at"]
-    assert access["confirmatory_scenario_id"] == "confirmatory_seed_202609"
+    assert access["confirmatory_scenario_id"] == "confirmatory_seed_202610"
     assert access["confirmatory_protocol_binding_sha256"]
     assert access == json.loads(external_ledger.read_text(encoding="utf-8"))
+    assert (output / "final_test_claim_ids.csv").is_file()
+    assert (output / "fold_assignment.csv").is_file()
     freeze = json.loads((output / "frozen_policy.json").read_text(encoding="utf-8"))
     assert freeze["final_test_labels_examined_before_freeze"] is False
     assert freeze["confirmatory_protocol_binding"] == _confirmatory_binding()
@@ -435,7 +615,7 @@ def test_frozen_experiment_selects_before_single_final_access(tmp_path):
     frozen_features = json.loads(
         (output / "frozen_feature_list.json").read_text(encoding="utf-8")
     )
-    assert "future_only_feature" not in frozen_features["features"]
+    assert "duration_days" not in frozen_features["features"]
     assert "provider_id" not in frozen_features["features"]
     assert "patient_id" not in frozen_features["features"]
     assert "fraud_subtype_label" not in frozen_features["features"]
@@ -635,7 +815,7 @@ def test_frozen_experiment_selects_before_single_final_access(tmp_path):
 
 def test_confirmatory_protocol_binding_rejects_tampering_before_access(tmp_path):
     mart = tmp_path / "feature_mart_claim_level.csv"
-    _dated_feature_mart().to_csv(mart, index=False)
+    _write_audited_feature_mart(mart, _dated_feature_mart())
     binding = _confirmatory_binding()
     binding["protocol_sha256"] = "not-a-sha256"
 
@@ -655,8 +835,9 @@ def test_frozen_experiment_fails_before_training_when_subtype_metadata_is_missin
     tmp_path,
 ):
     mart = tmp_path / "feature_mart_claim_level.csv"
-    _dated_feature_mart().drop(columns=["fraud_subtype_label"]).to_csv(
-        mart, index=False
+    _write_audited_feature_mart(
+        mart,
+        _dated_feature_mart().drop(columns=["fraud_subtype_label"]),
     )
     output = tmp_path / "experiment"
     external_ledger = tmp_path / "scenario-state" / "final_test_access_ledger.json"
@@ -681,7 +862,7 @@ def test_frozen_experiment_fails_before_training_when_positive_subtype_metadata_
     mart = tmp_path / "feature_mart_claim_level.csv"
     frame = _dated_feature_mart()
     frame.loc[frame["is_fraud"].eq(1), "fraud_subtype_label"] = ""
-    frame.to_csv(mart, index=False)
+    _write_audited_feature_mart(mart, frame)
     output = tmp_path / "experiment"
     external_ledger = tmp_path / "scenario-state" / "final_test_access_ledger.json"
 
@@ -706,9 +887,16 @@ def test_frozen_experiment_fails_immediately_after_vault_open_for_final_only_bla
     mart = tmp_path / "feature_mart_claim_level.csv"
     frame = _dated_feature_mart()
     split = temporal_protocol_split(frame, _config())
-    final_positive = frame.index.isin(split.final_test_idx) & frame["is_fraud"].eq(1)
+    dates = pd.to_datetime(frame["claim_date"])
+    final_positive = (
+        dates.between(
+            pd.Timestamp(split.final_test_start),
+            pd.Timestamp(split.final_test_end),
+        )
+        & frame["is_fraud"].eq(1)
+    )
     frame.loc[final_positive, "fraud_subtype_label"] = ""
-    frame.to_csv(mart, index=False)
+    _write_audited_feature_mart(mart, frame)
     output = tmp_path / "experiment"
     external_ledger = tmp_path / "scenario-state" / "final_test_access_ledger.json"
 

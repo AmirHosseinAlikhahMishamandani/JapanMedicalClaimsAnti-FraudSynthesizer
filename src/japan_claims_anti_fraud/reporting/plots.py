@@ -22,6 +22,11 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
+from japan_claims_anti_fraud.ml.metric_contract import (
+    raise_metric_resolution_error,
+    resolve_metric_column,
+)
+
 
 PNG_DPI = 180
 
@@ -63,14 +68,14 @@ def write_experiment_report_svgs(experiment_dir: str | Path) -> list[Path]:
         )
 
     model_comparison = _read_csv_if_exists(exp_dir / "model_comparison.csv")
-    comparison_metric = _first_existing_column(model_comparison, ["pr_auc", "mean_pr_auc", "selection_mean"])
+    comparison_metric = _model_comparison_metric(model_comparison)
     if model_comparison is not None and comparison_metric and "model" in model_comparison.columns:
         written.append(
             write_bar_svg(
                 model_comparison.sort_values(comparison_metric, ascending=False),
                 "model",
                 comparison_metric,
-                exp_dir / "model_comparison_pr_auc.png",
+                exp_dir / f"model_comparison_{comparison_metric}.png",
                 title="Development model comparison",
                 x_label=comparison_metric,
                 max_rows=20,
@@ -250,6 +255,65 @@ def write_experiment_report_svgs(experiment_dir: str | Path) -> list[Path]:
 
     _write_task_prediction_plots(exp_dir, written)
     return written
+
+
+def _model_comparison_metric(frame: pd.DataFrame | None) -> str | None:
+    """Resolve report model comparison to its declared generated metric."""
+
+    if frame is None or frame.empty:
+        return None
+    if "selection_metric" not in frame.columns:
+        raise_metric_resolution_error(
+            "<undeclared>",
+            frame.columns,
+            evaluation_scope="development_model_comparison_report",
+            originating_config="model_comparison.csv.selection_metric",
+            reason=(
+                "report input does not declare its requested selection metric; "
+                "PR AUC cannot be assumed"
+            ),
+        )
+    declared = sorted(
+        {
+            str(value)
+            for value in frame["selection_metric"].dropna().astype(str)
+            if str(value)
+        }
+    )
+    if len(declared) != 1:
+        raise_metric_resolution_error(
+            "|".join(declared) if declared else "",
+            frame.columns,
+            evaluation_scope="development_model_comparison_report",
+            originating_config="model_comparison.csv.selection_metric",
+            reason="report input must declare exactly one selection metric",
+        )
+    resolution = resolve_metric_column(
+        declared[0],
+        frame.columns,
+        evaluation_scope="development_model_comparison_report",
+        originating_config="model_comparison.csv.selection_metric",
+    )
+    if "selection_metric_unit" in frame.columns:
+        units = sorted(
+            {
+                str(value)
+                for value in frame["selection_metric_unit"].dropna().astype(str)
+                if str(value)
+            }
+        )
+        if units != [resolution.unit]:
+            raise_metric_resolution_error(
+                declared[0],
+                frame.columns,
+                evaluation_scope="development_model_comparison_report",
+                originating_config="model_comparison.csv.selection_metric_unit",
+                reason=(
+                    f"declared metric unit {units!r} does not equal "
+                    f"registered unit {resolution.unit!r}"
+                ),
+            )
+    return resolution.column
 
 
 def write_experiment_report_pngs(experiment_dir: str | Path) -> list[Path]:

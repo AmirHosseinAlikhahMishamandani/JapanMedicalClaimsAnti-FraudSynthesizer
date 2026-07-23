@@ -53,6 +53,46 @@ from pypdf import PdfReader  # noqa: E402
 
 MANIFEST_SCHEMA = "manuscript-assets-v1"
 CAPTION_SCHEMA = "manuscript-figure-caption-v1"
+FORBIDDEN_EXPLAINABILITY_TERMS = (
+    "fraud",
+    "duplicate",
+    "near_duplicate",
+    "phantom",
+    "collusion",
+    "upcoding",
+    "unbundling",
+    "overprescribing",
+    "excessive_testing",
+    "injected",
+    "injection",
+    "mutation",
+    "label",
+    "target",
+    "simulator",
+    "duplicate_billing",
+    "duplicate_near_claim",
+    "drug_overprescribing",
+    "dpc_severity_upcoding",
+    "phantom_billing",
+    "provider_collusion",
+    "exact_duplicate",
+    "same_family_duplicate",
+    "adjacent_month_duplicate",
+    "near_duplicate_claim",
+    "higher_cost_same_family",
+    "provider_level_peer_outlier",
+    "excess_days_supply",
+    "early_refill",
+    "duplicate_therapeutic_class",
+    "high_cost_substitution",
+    "diagnosis_incompatible_prescribing",
+    "valid_dpc_table_transition",
+    "artificial_short_episode",
+    "bundle_to_components",
+    "shared_patient_cluster",
+    "phantom_short_episode",
+    "adjacent_month_duplicate_episode",
+)
 REQUIRED_SCENARIO_IDS = (
     "primary_seed_202604",
     "primary_seed_202605",
@@ -69,10 +109,32 @@ PRIMARY_SCENARIO_IDS = REQUIRED_SCENARIO_IDS[:5]
 PRIMARY_SCENARIO_ID = REQUIRED_SCENARIO_IDS[0]
 MARGINAL_COMPARATOR_SCENARIO_ID = "marginal_comparator_seed_202604"
 LEGACY_FINAL_SCOPE = "untouched_final_temporal_interval"
-PUBLIC_FINAL_SCOPE = "r12_run_scoped_postfreeze_final_interval"
+PUBLIC_FINAL_SCOPE = (
+    "corrected_historical_diagnostic_final_interval_previously_accessed"
+)
 STAGE_ORDER = ("generate", "features", "model", "report", "readiness")
 SCRIPT_PROJECT_RELATIVE = "scripts/generate_v12_manuscript_assets.py"
 SCRIPT_ARCHIVE_PATH = "scripts/generate_v12_manuscript_assets.py"
+FIGURE_PLOT_FUNCTION_BY_ID = {
+    "Fig1_pipeline_flow": "_plot_pipeline",
+    "Fig2_model_comparison": "_plot_model_comparison",
+    "Fig3_top1pct_amount": "_plot_top1_amount",
+    "Fig4_feature_importance": "_plot_feature_importance",
+    "Fig5_permutation_importance": "_plot_permutation",
+    "Fig6_topk_recovery_curve": "_plot_topk",
+    "Fig7_calibration_curve": "_plot_calibration",
+    "Fig8_ablation": "_plot_ablation",
+}
+TABLE_RENDER_FUNCTION_BY_ID = {
+    "Table1_fraud_accounting": "_tex_fraud",
+    "Table2_scale_runtime_multiseed": "_tex_scale",
+    "Table3_quantitative_validation": "_tex_validation",
+    "Table4_temporal_model_evaluation": "_tex_model",
+    "Table5_operational_thresholds": "_tex_operational",
+    "Table6_mechanism_challenge": "_tex_mechanism",
+    "Table7_sensitivity_comparator": "_tex_sensitivity",
+    "Table8_temporal_ablation": "_tex_ablation",
+}
 ASSET_KINDS = {
     "figure_generation_script",
     "figure_source_csv",
@@ -163,8 +225,12 @@ EXPECTED_SOURCE_COLUMNS: dict[str, tuple[str, ...]] = {
         "importance_std",
         "n_repeats",
         "baseline_metric",
+        "baseline_metric_name",
+        "score_scale",
         "method",
         "evaluation_scope",
+        "calibration_status",
+        "baseline_reconciles_with_final_pr_auc",
     ),
     "Fig6_topk_recovery_curve": (
         "analysis",
@@ -196,6 +262,15 @@ EXPECTED_SOURCE_COLUMNS: dict[str, tuple[str, ...]] = {
         "normalized_amount_recovered_at_1pct",
         "amount_delta_vs_all_features",
         "pr_auc_delta_vs_all_features",
+        "normalization_denominator_value_yen",
+        "normalization_denominator_metric",
+        "amount_recovery_metric",
+        "selection_metric",
+        "selection_metric_unit",
+        "score_scale",
+        "raw_or_calibrated_scores",
+        "method",
+        "metric_fallback_permitted",
     ),
     "Table1_fraud_accounting": (
         "fraud_mechanism",
@@ -324,6 +399,15 @@ EXPECTED_SOURCE_COLUMNS: dict[str, tuple[str, ...]] = {
         "normalized_amount_recovered_at_1pct",
         "amount_delta_vs_all_features",
         "pr_auc_delta_vs_all_features",
+        "normalization_denominator_value_yen",
+        "normalization_denominator_metric",
+        "amount_recovery_metric",
+        "selection_metric",
+        "selection_metric_unit",
+        "score_scale",
+        "raw_or_calibrated_scores",
+        "method",
+        "metric_fallback_permitted",
     ),
 }
 EXPECTED_SOURCE_ROW_RANGES: dict[str, tuple[int, int]] = {
@@ -691,6 +775,17 @@ def _strict_int(value: object, context: str) -> int:
     if not number.is_integer():
         raise ValueError(f"{context} must be an integer")
     return int(number)
+
+
+def _strict_bool(value: object) -> bool:
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    normalized = str(value).strip().lower()
+    if normalized == "true":
+        return True
+    if normalized == "false":
+        return False
+    raise ValueError(f"Expected strict boolean, got {value!r}")
 
 
 def _nonempty(value: object, context: str) -> str:
@@ -1361,6 +1456,33 @@ def _numeric_column(frame: pd.DataFrame, column: str, context: str) -> pd.Series
     return values.astype(float)
 
 
+def _reject_forbidden_explainability_labels(
+    values: pd.Series,
+    context: str,
+) -> None:
+    normalized_terms = {
+        re.sub(r"[^0-9a-z]+", "_", value.lower()).strip("_")
+        for value in FORBIDDEN_EXPLAINABILITY_TERMS
+    }
+    blocked = []
+    for raw_value in values.astype(str):
+        normalized = re.sub(
+            r"[^0-9a-z]+", "_", raw_value.lower()
+        ).strip("_")
+        if any(
+            re.search(
+                rf"(?:^|_){re.escape(term)}(?:_|$)",
+                normalized,
+            )
+            for term in normalized_terms
+        ):
+            blocked.append(raw_value)
+    if blocked:
+        raise ValueError(
+            f"{context} contains fraud/simulator descriptors: {blocked[:10]}"
+        )
+
+
 def _primary_relative(relative: str) -> str:
     return f"{PRIMARY_SCENARIO_ID}/{relative}"
 
@@ -1740,6 +1862,43 @@ def _build_feature_importance_source(context: RunContext) -> pd.DataFrame:
         raise ValueError("Feature attribution uses an unsupported fitted-model method")
     if frame["feature"].astype(str).duplicated().any():
         raise ValueError("Feature attribution repeats transformed feature names")
+    transformed = _read_csv(
+        _path(
+            context,
+            _primary_relative(
+                "model/fitted_transformed_feature_audit.csv"
+            ),
+        ),
+        {
+            "transformed_feature_name",
+            "field_or_value_leakage_scan_status",
+            "final_disposition",
+        },
+    )
+    if (
+        transformed.empty
+        or transformed["transformed_feature_name"].astype(str).duplicated().any()
+        or not transformed[
+            "field_or_value_leakage_scan_status"
+        ]
+        .astype(str)
+        .eq("PASS")
+        .all()
+        or not transformed["final_disposition"]
+        .astype(str)
+        .eq("MODEL_VISIBLE")
+        .all()
+        or set(frame["feature"].astype(str))
+        != set(transformed["transformed_feature_name"].astype(str))
+    ):
+        raise ValueError(
+            "Feature attribution does not exactly match the leakage-safe fitted "
+            "preprocessing output."
+        )
+    _reject_forbidden_explainability_labels(
+        frame["feature"],
+        "fitted-model feature attribution",
+    )
     return frame.sort_values(
         ["importance", "feature"], ascending=[False, True], kind="stable"
     ).head(15)
@@ -1753,8 +1912,12 @@ def _build_permutation_source(context: RunContext) -> pd.DataFrame:
         "importance_std",
         "n_repeats",
         "baseline_metric",
+        "baseline_metric_name",
+        "score_scale",
         "method",
         "evaluation_scope",
+        "calibration_status",
+        "baseline_reconciles_with_final_pr_auc",
     ]
     frame = _read_csv(
         _path(context, _primary_relative("report/permutation_importance.csv")),
@@ -1773,15 +1936,42 @@ def _build_permutation_source(context: RunContext) -> pd.DataFrame:
     if any(
         [
             set(frame["method"].astype(str)) != {"repeated_permutation_pr_auc_delta"},
+            set(frame["baseline_metric_name"].astype(str))
+            != {"sklearn_average_precision_score"},
+            set(frame["score_scale"].astype(str))
+            != {"frozen_calibrated_probability"},
             set(frame["evaluation_scope"].astype(str))
             != {"untouched_final_temporal_interval"},
             set(frame["n_repeats"].astype(int)) != {int(config["permutation_repeats"])},
             not frame["baseline_metric"].between(0, 1).all(),
+            not frame["baseline_reconciles_with_final_pr_auc"]
+            .map(_strict_bool)
+            .all(),
         ]
     ):
         raise ValueError(
             "Permutation importance does not match the frozen final-test protocol"
         )
+    final_metrics = _read_csv(
+        _path(context, _primary_relative("report/metrics_summary.csv")),
+        {"pr_auc"},
+    )
+    if len(final_metrics) != 1 or not np.allclose(
+        frame["baseline_metric"],
+        _strict_float(
+            final_metrics.iloc[0]["pr_auc"],
+            "permutation baseline final PR AUC",
+        ),
+        rtol=0.0,
+        atol=1e-15,
+    ):
+        raise ValueError(
+            "Calibrated permutation baseline does not reconcile with final PR AUC."
+        )
+    _reject_forbidden_explainability_labels(
+        frame["feature"],
+        "repeated permutation importance",
+    )
     frame["evaluation_scope"] = frame["evaluation_scope"].map(
         _public_evaluation_scope
     )
@@ -1913,7 +2103,10 @@ def _build_calibration_source(context: RunContext) -> pd.DataFrame:
     if set(frame["evaluation_scope"].astype(str)) != {
         "untouched_final_temporal_interval"
     }:
-        raise ValueError("Calibration curve is not declared r12 final-interval evidence")
+        raise ValueError(
+            "Calibration curve is not declared corrected historical "
+            "final-interval evidence"
+        )
     if any(
         [
             frozen.get("calibration_method") != "platt",
@@ -1942,14 +2135,47 @@ def _build_ablation_source(context: RunContext) -> pd.DataFrame:
             "evaluation_scope",
             "pr_auc",
             "amount_recovered_at_1pct",
+            "fraud_amount_recovered_at_1pct",
         },
     ).copy()
-    for column in ["outer_fold", "feature_count", "pr_auc", "amount_recovered_at_1pct"]:
+    for column in [
+        "outer_fold",
+        "feature_count",
+        "pr_auc",
+        "amount_recovered_at_1pct",
+        "fraud_amount_recovered_at_1pct",
+    ]:
         frame[column] = _numeric_column(frame, column, "ablation metrics")
+    if not np.allclose(
+        frame["amount_recovered_at_1pct"],
+        frame["fraud_amount_recovered_at_1pct"],
+        rtol=0.0,
+        atol=1e-12,
+    ):
+        raise ValueError(
+            "Ablation amount recovery does not reconcile with the exact top-1% "
+            "metric."
+        )
     if frame.duplicated(["ablation_group", "outer_fold"]).any():
         raise ValueError("Ablation metrics repeat a group/fold pair")
     config = frozen.get("resolved_ml_config")
     assert isinstance(config, dict)
+    selection_metric = str(config.get("selection_objective", ""))
+    selection_unit = str(frozen.get("selection_metric_unit", ""))
+    plan = frozen.get("declared_ablation_plan")
+    if (
+        selection_metric != "fraud_amount_recovered_at_1pct"
+        or selection_unit != "JPY"
+        or not isinstance(plan, dict)
+        or plan.get("declared_before_final_test_access") is not True
+        or plan.get("executed_before_final_test_access") is not True
+        or plan.get("selection_metric") != selection_metric
+        or plan.get("selection_metric_unit") != selection_unit
+    ):
+        raise ValueError(
+            "Ablation does not use the requested exact amount-recovery metric "
+            "under the pre-final frozen plan."
+        )
     expected_ablation_folds = _strict_int(
         config.get("ablation_outer_folds"), "frozen ablation outer folds"
     )
@@ -2000,6 +2226,21 @@ def _build_ablation_source(context: RunContext) -> pd.DataFrame:
         baseline.iloc[0]["mean_pr_auc"], "ablation baseline PR AUC"
     )
     result["pr_auc_delta_vs_all_features"] = result["mean_pr_auc"] - baseline_pr_auc
+    result["normalization_denominator_value_yen"] = baseline_amount
+    result["normalization_denominator_metric"] = (
+        "all_features_mean_fraud_amount_recovered_at_1pct_yen"
+    )
+    result["amount_recovery_metric"] = (
+        "exact_fraud_amount_recovered_at_1pct"
+    )
+    result["selection_metric"] = selection_metric
+    result["selection_metric_unit"] = selection_unit
+    result["score_scale"] = "raw_model_probability"
+    result["raw_or_calibrated_scores"] = "raw"
+    result["method"] = (
+        "pre_final_temporal_development_feature_family_retraining"
+    )
+    result["metric_fallback_permitted"] = False
     order = {"all_features": 0}
     result["_order"] = result["ablation_group"].map(order).fillna(1)
     return result.sort_values(
@@ -2359,7 +2600,8 @@ def _build_model_table_source(context: RunContext) -> pd.DataFrame:
         ]
     ):
         raise ValueError(
-            "Final metrics/bootstrap rows do not match declared r12 final-test semantics"
+            "Final metrics/bootstrap rows do not match declared corrected "
+            "historical final-test semantics"
         )
     rows: list[dict[str, object]] = []
     for _, row in nested.iterrows():
@@ -2392,7 +2634,9 @@ def _build_model_table_source(context: RunContext) -> pd.DataFrame:
     interval = pr_interval.iloc[0]
     rows.append(
         {
-            "evaluation_phase": "r12_final_postfreeze",
+            "evaluation_phase": (
+                "corrected_historical_final_postfreeze_diagnostic"
+            ),
             "model": str(row["model"]),
             "selection_metric": "frozen_from_development",
             "selection_mean": "",
@@ -2748,7 +2992,8 @@ def _build_sensitivity_table_source(context: RunContext) -> pd.DataFrame:
         row = metrics.iloc[0]
         if str(row["evaluation_scope"]) != "untouched_final_temporal_interval":
             raise ValueError(
-                f"Scenario metrics are not declared r12 final evidence: {scenario_id}"
+                "Scenario metrics are not declared corrected historical final "
+                f"evidence: {scenario_id}"
             )
         rows.append(
             {
@@ -2921,7 +3166,10 @@ def _render_model_comparison(frame: pd.DataFrame) -> Figure:
     _title(
         fig,
         "Development model comparison",
-        "Five outer temporal folds; model selection excludes the r12 final interval",
+        (
+            "Five outer temporal folds; model selection excludes the corrected "
+            "historical final interval"
+        ),
     )
     fig.subplots_adjust(left=0.25, right=0.96, bottom=0.15, top=0.86)
     return fig
@@ -2954,7 +3202,10 @@ def _render_top1_amount(frame: pd.DataFrame) -> Figure:
     _title(
         fig,
         "Operational amount recovery at a fixed review budget",
-        "R12 final interval; analysis variants share the same 1% capacity",
+        (
+            "Corrected historical diagnostic final interval; analysis variants "
+            "share the same 1% capacity"
+        ),
     )
     fig.subplots_adjust(left=0.33, right=0.93, bottom=0.17, top=0.84)
     return fig
@@ -3035,7 +3286,11 @@ def _render_permutation(frame: pd.DataFrame) -> Figure:
     _title(
         fig,
         "Repeated permutation importance",
-        "R12 final interval; five repeats per raw feature family",
+        (
+            "Corrected final interval; frozen calibrated probabilities; "
+            f"AP baseline={float(work['baseline_metric'].iloc[0]):.4f}; "
+            f"{int(work['n_repeats'].iloc[0])} repeats"
+        ),
     )
     fig.subplots_adjust(left=0.39, right=0.96, bottom=0.12, top=0.88)
     return fig
@@ -3064,7 +3319,10 @@ def _render_topk(frame: pd.DataFrame) -> Figure:
     _title(
         fig,
         "Review-budget recovery curves",
-        "R12 final interval; stable score-descending, claim-key tie handling",
+        (
+            "Corrected historical diagnostic final interval; stable "
+            "score-descending, claim-key tie handling"
+        ),
     )
     fig.subplots_adjust(left=0.14, right=0.96, bottom=0.14, top=0.86)
     return fig
@@ -3151,7 +3409,11 @@ def _render_ablation(frame: pd.DataFrame) -> Figure:
     _title(
         fig,
         "Temporal feature-family ablation",
-        "Pre-final development temporal folds; no random split or metric-key fallback",
+        (
+            "Pre-final corrected development folds; separate AP and exact "
+            f"top-1% amount (denominator="
+            f"{float(work['normalization_denominator_value_yen'].iloc[0]):,.0f} JPY)"
+        ),
     )
     fig.subplots_adjust(left=0.29, right=0.97, bottom=0.12, top=0.86, wspace=0.12)
     return fig
@@ -3246,6 +3508,61 @@ def _render_figure_bytes(fig: Figure) -> tuple[bytes, bytes]:
             "Each rendered figure PDF must be an unencrypted single-page document"
         )
     return png, pdf
+
+
+def _write_reproducible_figure(
+    frame: pd.DataFrame,
+    png: Path,
+    pdf: Path,
+    renderer: Callable[[pd.DataFrame], Figure],
+) -> None:
+    """Render one canonical figure pair from its public source CSV frame."""
+
+    png_bytes, pdf_bytes = _render_figure_bytes(renderer(frame.copy()))
+    png.parent.mkdir(parents=True, exist_ok=True)
+    pdf.parent.mkdir(parents=True, exist_ok=True)
+    png.write_bytes(png_bytes)
+    pdf.write_bytes(pdf_bytes)
+
+
+def _plot_pipeline(frame: pd.DataFrame, png: Path, pdf: Path) -> None:
+    _write_reproducible_figure(frame, png, pdf, _render_pipeline)
+
+
+def _plot_model_comparison(
+    frame: pd.DataFrame,
+    png: Path,
+    pdf: Path,
+) -> None:
+    _write_reproducible_figure(frame, png, pdf, _render_model_comparison)
+
+
+def _plot_top1_amount(frame: pd.DataFrame, png: Path, pdf: Path) -> None:
+    _write_reproducible_figure(frame, png, pdf, _render_top1_amount)
+
+
+def _plot_feature_importance(
+    frame: pd.DataFrame,
+    png: Path,
+    pdf: Path,
+) -> None:
+    _write_reproducible_figure(frame, png, pdf, _render_feature_importance)
+
+
+def _plot_permutation(frame: pd.DataFrame, png: Path, pdf: Path) -> None:
+    _write_reproducible_figure(frame, png, pdf, _render_permutation)
+
+
+def _plot_topk(frame: pd.DataFrame, png: Path, pdf: Path) -> None:
+    _write_reproducible_figure(frame, png, pdf, _render_topk)
+
+
+def _plot_calibration(frame: pd.DataFrame, png: Path, pdf: Path) -> None:
+    _write_reproducible_figure(frame, png, pdf, _render_calibration)
+
+
+def _plot_ablation(frame: pd.DataFrame, png: Path, pdf: Path) -> None:
+    _write_reproducible_figure(frame, png, pdf, _render_ablation)
 
 
 def _latex_escape(value: object) -> str:
@@ -3674,7 +3991,10 @@ def _tex_model(frame: pd.DataFrame) -> str:
         for _, row in frame.iterrows()
     ]
     return _table_environment(
-        caption="Development nested-temporal model comparison and separate r12 final-test result.",
+        caption=(
+            "Development nested-temporal model comparison and separate "
+            "corrected historical final-test result."
+        ),
         label="tab:model_comparison",
         headers=[
             "Evaluation phase",
@@ -3690,8 +4010,9 @@ def _tex_model(frame: pd.DataFrame) -> str:
         rows=rows,
         alignment="llrrrrrrr",
         notes=(
-            "Development rows report outer-fold summaries. The r12 final row was evaluated after model, "
-            "calibration, and operating threshold were frozen and was excluded from r12 selection; its "
+            "Development rows report outer-fold summaries. The corrected historical final row was evaluated "
+            "after model, calibration, and operating threshold were frozen and was excluded from development "
+            "selection; its "
             "bootstrap PR AUC interval is retained in the source CSV. The run-scoped access ledger does "
             "not establish campaign-wide non-access."
         ),
@@ -3735,7 +4056,8 @@ def _tex_operational(frame: pd.DataFrame) -> str:
         alignment="llrrrrrr",
         notes=(
             "Threshold derivation uses the pre-final calibration interval. Review budgets are predeclared and "
-            "reported on the r12 final interval, which was excluded from r12 policy fitting, with deterministic "
+            "reported on the corrected historical diagnostic final interval, which was excluded from policy "
+            "fitting, with deterministic "
             "score ties."
         ),
     )
@@ -3777,7 +4099,8 @@ def _tex_mechanism(frame: pd.DataFrame) -> str:
         rows=rows,
         alignment="llrrrrrrr",
         notes=(
-            "Mechanism rows use the r12 final interval and were not used for r12 model selection. Unseen-mechanism "
+            "Mechanism rows use the corrected historical diagnostic final interval and were not used for model "
+            "selection. Unseen-mechanism "
             "and full subtype results remain in the source CSV; challenge rows use a declared development fold."
         ),
     )
@@ -3893,9 +4216,13 @@ def _figure_dependency_plan() -> dict[str, tuple[str, ...]]:
         ),
         "Fig4_feature_importance": (
             _primary_relative("report/model_feature_importance.csv"),
+            _primary_relative(
+                "model/fitted_transformed_feature_audit.csv"
+            ),
         ),
         "Fig5_permutation_importance": (
             _primary_relative("report/permutation_importance.csv"),
+            _primary_relative("report/metrics_summary.csv"),
             *protocol,
         ),
         "Fig6_topk_recovery_curve": (
@@ -4018,8 +4345,8 @@ def _figure_builds(context: RunContext) -> list[FigureBuild]:
             "Fig1_pipeline_flow",
             "Corrected benchmark evidence pipeline",
             (
-                "End-to-end v12 evidence pipeline. Counts are read from the checkpointed primary generation, "
-                "validation, and frozen-model manifests; each r12 final interval has one post-freeze access "
+                "End-to-end corrected evidence pipeline. Counts are read from the checkpointed primary generation, "
+                "validation, and frozen-model manifests; each historical diagnostic final interval has one post-freeze access "
                 "within its isolated execution."
             ),
             _build_pipeline_source(context),
@@ -4047,8 +4374,8 @@ def _figure_builds(context: RunContext) -> list[FigureBuild]:
             "Fig3_top1pct_amount",
             "Operational amount recovery at a fixed review budget",
             (
-                "Injected amount recovered at the predeclared top-1% review budget on the r12 final temporal "
-                "interval, which was excluded from r12 model selection, for the selected model, its "
+                "Injected amount recovered at the predeclared top-1% review budget on the corrected historical final temporal "
+                "interval, which was excluded from model selection, for the selected model, its "
                 "amount-blind counterpart, and an auditable rule comparator."
             ),
             _build_top1_amount_source(context),
@@ -4073,8 +4400,9 @@ def _figure_builds(context: RunContext) -> list[FigureBuild]:
             "Fig5_permutation_importance",
             "Repeated permutation importance",
             (
-                "Top raw feature families by PR AUC decrease under five repeated permutations on the r12 "
-                "final temporal interval; error bars are repeat standard deviations."
+                "Top raw feature families by average-precision decrease under repeated permutations on the corrected "
+                "historical final temporal interval using frozen calibrated probabilities. The source states the "
+                "baseline, repeat count, score scale, and scope; error bars are repeat standard deviations."
             ),
             _build_permutation_source(context),
             primary,
@@ -4102,7 +4430,7 @@ def _figure_builds(context: RunContext) -> list[FigureBuild]:
             "Final-interval calibration",
             (
                 "Reliability curve for probabilities calibrated on the pre-final calibration interval and "
-                "evaluated on the r12 final temporal interval. Marker area is proportional to bin count."
+                "evaluated on the corrected historical final temporal interval. Marker area is proportional to bin count."
             ),
             _build_calibration_source(context),
             primary,
@@ -4116,7 +4444,9 @@ def _figure_builds(context: RunContext) -> list[FigureBuild]:
             "Temporal feature-family ablation",
             (
                 "Feature-family ablation on frozen pre-final development temporal folds. "
-                "Panels report PR AUC and the exact normalized injected-amount recovery at the 1% review budget."
+                "Panels report non-interpolated average precision and exact injected-amount recovery at the 1% "
+                "review budget separately; amount is normalized by the all-features mean over the same folds, "
+                "with the denominator stated in the source CSV."
             ),
             _build_ablation_source(context),
             primary,
@@ -4849,6 +5179,13 @@ def generate_assets(
         )
     known_figure_ids = {build.figure_id for build in figure_builds}
     known_table_ids = {build.table_id for build in table_builds}
+    if (
+        known_figure_ids != set(FIGURE_PLOT_FUNCTION_BY_ID)
+        or known_table_ids != set(TABLE_RENDER_FUNCTION_BY_ID)
+    ):
+        raise ValueError(
+            "Figure/table regeneration function registry is incomplete"
+        )
     registered_ids = known_figure_ids | known_table_ids
     if registered_ids != set(EXPECTED_SOURCE_COLUMNS) or registered_ids != set(
         EXPECTED_SOURCE_ROW_RANGES
@@ -4902,6 +5239,8 @@ def generate_assets(
             "source_columns": [str(column) for column in build.frame.columns],
             "source_row_count": len(build.frame),
             "generation_script_archive_path": SCRIPT_ARCHIVE_PATH,
+            "generation_script": SCRIPT_PROJECT_RELATIVE,
+            "plot_function": FIGURE_PLOT_FUNCTION_BY_ID[build.figure_id],
             "scenario_ids": list(build.scenario_ids),
             "run_ids": _scenario_run_ids(context, build.scenario_ids),
             "source_dependencies": dependencies,
@@ -4932,6 +5271,10 @@ def generate_assets(
                 "source_columns": [str(column) for column in build.frame.columns],
                 "source_row_count": len(build.frame),
                 "generation_script_archive_path": SCRIPT_ARCHIVE_PATH,
+                "generation_script": SCRIPT_PROJECT_RELATIVE,
+                "plot_function": FIGURE_PLOT_FUNCTION_BY_ID[
+                    build.figure_id
+                ],
                 "png_archive_path": png_archive,
                 "pdf_archive_path": pdf_archive,
                 "caption_metadata_archive_path": caption_archive,
@@ -4970,6 +5313,10 @@ def generate_assets(
                 "source_columns": [str(column) for column in build.frame.columns],
                 "source_row_count": len(build.frame),
                 "generation_script_archive_path": SCRIPT_ARCHIVE_PATH,
+                "generation_script": SCRIPT_PROJECT_RELATIVE,
+                "render_function": TABLE_RENDER_FUNCTION_BY_ID[
+                    build.table_id
+                ],
                 "generated_tex_archive_path": tex_archive,
                 "generation_argv": record_argv,
                 "scenario_ids": list(build.scenario_ids),

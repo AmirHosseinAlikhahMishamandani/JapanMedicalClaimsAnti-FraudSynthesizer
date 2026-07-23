@@ -805,10 +805,12 @@ def test_phantom_billing_prefers_clinically_broad_procedure_template():
                 {
                     "episode_id": "E1",
                     "patient_id": "P1",
-                    "provider_id": "H1",
-                    "episode_start_date": "2026-01-01",
-                    "episode_end_date": "2026-01-01",
-                }
+                        "provider_id": "H1",
+                        "episode_start_date": "2026-01-01",
+                        "episode_end_date": "2026-01-01",
+                        "episode_type": "outpatient_followup",
+                        "care_setting": "outpatient",
+                    }
             ]
         ),
         "claims": pd.DataFrame(

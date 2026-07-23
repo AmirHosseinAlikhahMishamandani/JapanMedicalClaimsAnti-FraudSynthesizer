@@ -20,8 +20,8 @@ def _scenario():
 def test_confirmatory_scenario_is_exact_and_non_pooled():
     scenario = confirmatory_scenario()
 
-    assert scenario.scenario_id == "confirmatory_seed_202609"
-    assert scenario.seed == 202609
+    assert scenario.scenario_id == "confirmatory_seed_202610"
+    assert scenario.seed == 202610
     assert scenario.n_patients == 50_000
     assert scenario.n_episodes == 150_000
     assert scenario.requested_mutation_event_rate == 0.03

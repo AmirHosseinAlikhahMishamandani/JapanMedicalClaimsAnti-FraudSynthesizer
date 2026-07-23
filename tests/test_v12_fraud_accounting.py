@@ -51,6 +51,12 @@ def _write_minimal_clean_run(destination):
                 "episode_start_date": claim_date,
                 "episode_end_date": claim_date,
                 "patient_age_at_episode": 36,
+                "episode_type": "outpatient_followup",
+                "care_setting": "outpatient",
+                "is_chronic": 0,
+                "is_surgical": 0,
+                "is_emergency": 0,
+                "expected_claim_count": 1,
             }
         )
         claim_rows.append(
@@ -403,6 +409,18 @@ def test_shifted_fraud_events_stay_within_clean_observation_window(
         assert pd.Timestamp(parent["claim_date"]) == pd.Timestamp(
             procedure["service_date"]
         )
+        source_claim = claims[
+            claims["claim_id"].astype(str) == str(adjacent["source_claim_id"])
+        ].iloc[0]
+        source_episode = episodes[
+            episodes["episode_id"].astype(str) == str(source_claim["episode_id"])
+        ].iloc[0]
+        inserted_episode = episodes[
+            episodes["episode_id"].astype(str) == str(parent["episode_id"])
+        ].iloc[0]
+        assert inserted_episode["episode_type"] == source_episode["episode_type"]
+        assert inserted_episode["care_setting"] == source_episode["care_setting"]
+        assert "adjacent_month" not in str(inserted_episode["episode_type"])
         inserted_procedures = procedures[
             procedures["claim_id"].astype(str).eq(str(parent["claim_id"]))
         ]
@@ -788,6 +806,16 @@ def test_phantom_uses_clean_procedure_snapshot_and_synchronizes_episode_dates(
     assert phantom_episode["start_date"] == "2026-04-01"
     assert phantom_episode["end_date"] == "2026-04-01"
     assert int(phantom_episode["duration_days"]) == 0
+    source_claim = claims[
+        claims["claim_id"].astype(str) == str(phantom["source_claim_id"])
+    ].iloc[0]
+    source_episode = fraud_episodes[
+        fraud_episodes["episode_id"].astype(str)
+        == str(source_claim["episode_id"])
+    ].iloc[0]
+    assert phantom_episode["episode_type"] == source_episode["episode_type"]
+    assert phantom_episode["care_setting"] == source_episode["care_setting"]
+    assert "phantom" not in str(phantom_episode["episode_type"])
 
 
 def test_legacy_target_rate_maps_to_explicit_requested_event_rate():

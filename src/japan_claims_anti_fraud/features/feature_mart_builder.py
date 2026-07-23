@@ -4,22 +4,34 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass
+import hashlib
+import json
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
 from japan_claims_anti_fraud.features.graph_features import add_prior_graph_features
+from japan_claims_anti_fraud.features.categorical_provenance import (
+    assert_categorical_contract_passes,
+    audit_categorical_values,
+    load_categorical_policy,
+    write_categorical_provenance_artifacts,
+)
 from japan_claims_anti_fraud.features.leakage_scanner import (
     BACKWARD_COMPATIBILITY_ALIASES,
     EXPLICIT_EXCLUDED_FEATURES,
+    FRAUD_MUTABLE_COMPOSITE_FEATURES,
     FUTURE_DERIVED_FEATURES,
     LEGACY_PLACEHOLDER_FEATURES,
     RAW_DATE_COLUMNS,
     RAW_ID_COLUMNS,
+    SIMULATOR_STATE_FEATURES,
     feature_columns,
     feature_variation_diagnostic,
 )
+
+CATEGORICAL_MISSING_SENTINEL = "__MISSING__"
 
 
 @dataclass(frozen=True)
@@ -30,24 +42,76 @@ class FeatureMartConfig:
     provider_label_filename: str = "provider_label_mart.csv"
     patient_label_filename: str = "patient_label_mart.csv"
     feature_lineage_filename: str = "feature_lineage.csv"
+    categorical_policy_path: str = "configs/model_categorical_value_policy_v13.yaml"
 
 
 class FeatureMartBuilder:
     def __init__(self, run_dir: str | Path, output_dir: str | Path | None = None, config: FeatureMartConfig | None = None) -> None:
-        self.run_dir = Path(run_dir)
-        if (self.run_dir / "fraud_injected").exists():
-            self.run_dir = self.run_dir / "fraud_injected"
+        requested_run_dir = Path(run_dir)
+        if requested_run_dir.name == "fraud_injected":
+            self.generation_root = requested_run_dir.parent
+            self.run_dir = requested_run_dir
+        elif (requested_run_dir / "fraud_injected").exists():
+            self.generation_root = requested_run_dir
+            self.run_dir = requested_run_dir / "fraud_injected"
+        else:
+            self.generation_root = requested_run_dir
+            self.run_dir = requested_run_dir
         self.output_dir = Path(output_dir) if output_dir else self.run_dir
         self.config = config or FeatureMartConfig()
 
     def build(self) -> dict[str, pd.DataFrame]:
         tables = self._load_tables()
+        clean_tables = self._load_clean_tables()
+        mutation_audit_path = self._optional_artifact_path(
+            "fraud_mutation_audit.csv"
+        )
+        mutation_audit = (
+            pd.read_csv(mutation_audit_path, low_memory=False)
+            if mutation_audit_path is not None
+            else pd.DataFrame()
+        )
+        remediation = restore_source_clinical_episode_semantics(
+            tables,
+            clean_tables,
+            mutation_audit,
+        )
         claim = build_claim_feature_mart(tables)
         provider = build_provider_feature_mart(claim)
         patient = build_patient_feature_mart(claim)
         provider_labels = build_provider_label_mart(claim)
         patient_labels = build_patient_label_mart(claim)
         lineage = build_feature_lineage(claim)
+        policy_path = Path(self.config.categorical_policy_path)
+        if not policy_path.is_absolute():
+            policy_path = Path.cwd() / policy_path
+        policy, policy_sha256 = load_categorical_policy(policy_path)
+        if not clean_tables:
+            if self.run_dir.name != "fraud_injected":
+                clean_tables = {
+                    name: frame.copy(deep=True) for name, frame in tables.items()
+                }
+            else:
+                raise ValueError(
+                    "Categorical provenance fails closed when a clean baseline "
+                    "is unavailable for fraud-injected data."
+                )
+        clean_categorical = build_categorical_projection(clean_tables)
+        injected_for_audit = claim.copy()
+        injected_for_audit["_claim_id"] = injected_for_audit["claim_id"].astype(str)
+        provenance, vocabulary, fraud_created, feature_contract = (
+            audit_categorical_values(
+                injected=injected_for_audit,
+                clean=clean_categorical,
+                mutation_audit=mutation_audit,
+                final_model_features=get_model_feature_columns(claim),
+                policy=policy,
+                policy_sha256=policy_sha256,
+                require_mutation_lineage=(
+                    self.run_dir.name == "fraud_injected"
+                ),
+            )
+        )
         self.output_dir.mkdir(parents=True, exist_ok=True)
         claim.to_csv(self.output_dir / self.config.claim_level_filename, index=False, encoding="utf-8-sig")
         provider.to_csv(self.output_dir / self.config.provider_level_filename, index=False, encoding="utf-8-sig")
@@ -55,6 +119,54 @@ class FeatureMartBuilder:
         provider_labels.to_csv(self.output_dir / self.config.provider_label_filename, index=False, encoding="utf-8-sig")
         patient_labels.to_csv(self.output_dir / self.config.patient_label_filename, index=False, encoding="utf-8-sig")
         lineage.to_csv(self.output_dir / self.config.feature_lineage_filename, index=False, encoding="utf-8-sig")
+        remediation.to_csv(
+            self.output_dir / "episode_semantics_remediation_audit.csv",
+            index=False,
+            encoding="utf-8-sig",
+        )
+        remediation_summary = _episode_semantics_remediation_summary(
+            remediation,
+            raw_audit_path=(
+                self.output_dir
+                / "episode_semantics_remediation_audit.csv"
+            ),
+            mutation_audit_path=mutation_audit_path,
+        )
+        remediation_summary_path = (
+            self.output_dir
+            / "episode_semantics_remediation_summary.json"
+        )
+        remediation_summary_path.write_text(
+            json.dumps(
+                remediation_summary,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        feature_contract["episode_semantics_remediation"] = {
+            "status": remediation_summary["status"],
+            "target_or_evaluation_labels_used": False,
+            "raw_private_audit_sha256": remediation_summary[
+                "raw_private_audit_sha256"
+            ],
+            "public_summary_sha256": _sha256_file(
+                remediation_summary_path
+            ),
+        }
+        write_categorical_provenance_artifacts(
+            self.output_dir,
+            provenance=provenance,
+            vocabulary=vocabulary,
+            fraud_created=fraud_created,
+            contract=feature_contract,
+            feature_mart_path=(
+                self.output_dir / self.config.claim_level_filename
+            ),
+        )
+        assert_categorical_contract_passes(feature_contract)
         return {
             "claim": claim,
             "provider": provider,
@@ -62,18 +174,384 @@ class FeatureMartBuilder:
             "provider_labels": provider_labels,
             "patient_labels": patient_labels,
             "lineage": lineage,
+            "categorical_provenance": provenance,
+            "categorical_vocabulary": vocabulary,
+            "fraud_created_model_values": fraud_created,
+            "episode_semantics_remediation": remediation,
         }
 
     def _load_tables(self) -> dict[str, pd.DataFrame]:
+        return self._load_tables_from(self.run_dir)
+
+    def _load_clean_tables(self) -> dict[str, pd.DataFrame]:
+        candidates = [
+            self.generation_root / "clean",
+            self.generation_root,
+        ]
+        for candidate in candidates:
+            if (candidate / "claims.csv").is_file() and candidate != self.run_dir:
+                return self._load_tables_from(candidate)
+        return {}
+
+    @staticmethod
+    def _load_tables_from(directory: Path) -> dict[str, pd.DataFrame]:
         tables = {}
         for name in [
             "patients", "providers", "provider_specialties", "episodes", "claims", "claim_diagnoses",
             "claim_procedures", "claim_drugs", "claim_dpc", "fraud_labels",
             "provider_patient_edges",
         ]:
-            path = self.run_dir / f"{name}.csv"
+            path = directory / f"{name}.csv"
             tables[name] = pd.read_csv(path) if path.exists() else pd.DataFrame()
         return tables
+
+    def _load_optional_artifact(self, name: str) -> pd.DataFrame:
+        path = self._optional_artifact_path(name)
+        return (
+            pd.read_csv(path, low_memory=False)
+            if path is not None
+            else pd.DataFrame()
+        )
+
+    def _optional_artifact_path(self, name: str) -> Path | None:
+        for path in [
+            self.run_dir / name,
+            self.generation_root / name,
+        ]:
+            if path.is_file():
+                return path
+        return None
+
+
+def restore_source_clinical_episode_semantics(
+    injected_tables: dict[str, pd.DataFrame],
+    clean_tables: dict[str, pd.DataFrame],
+    mutation_audit: pd.DataFrame,
+) -> pd.DataFrame:
+    """Restore source clinical semantics for inserted episodes in memory.
+
+    This makes hash-valid historical relational tables reusable without
+    rewriting them. New v13 generation already preserves these values, so its
+    audit rows report preservation rather than a repair.
+    """
+
+    columns = [
+        "claim_id",
+        "source_claim_id",
+        "fraud_mechanism",
+        "fraud_subtype",
+        "injected_episode_id",
+        "source_episode_id",
+        "episode_type_before",
+        "episode_type_after",
+        "care_setting_before",
+        "care_setting_after",
+        "status",
+    ]
+    if not clean_tables:
+        return pd.DataFrame(columns=columns)
+    injected_claims = injected_tables.get("claims", pd.DataFrame())
+    injected_episodes = injected_tables.get("episodes", pd.DataFrame())
+    clean_claims = clean_tables.get("claims", pd.DataFrame())
+    clean_episodes = clean_tables.get("episodes", pd.DataFrame())
+    required_lineage_columns = {"claim_id", "source_claim_id"}
+    if (
+        mutation_audit.empty
+        or not required_lineage_columns.issubset(mutation_audit.columns)
+        or injected_claims.empty
+        or injected_episodes.empty
+        or clean_claims.empty
+        or clean_episodes.empty
+    ):
+        return pd.DataFrame(columns=columns)
+
+    target_claim_to_episode = (
+        injected_claims.assign(_claim_id=injected_claims["claim_id"].astype(str))
+        .drop_duplicates("_claim_id")
+        .set_index("_claim_id")["episode_id"]
+        .astype(str)
+    )
+    source_claim_to_episode = (
+        clean_claims.assign(_claim_id=clean_claims["claim_id"].astype(str))
+        .drop_duplicates("_claim_id")
+        .set_index("_claim_id")["episode_id"]
+        .astype(str)
+    )
+    clean_episode_ids = set(clean_episodes["episode_id"].astype(str))
+    clean_episode_index = (
+        clean_episodes.assign(_episode_id=clean_episodes["episode_id"].astype(str))
+        .drop_duplicates("_episode_id")
+        .set_index("_episode_id", drop=False)
+    )
+    injected_episode_index = {
+        str(value): index
+        for index, value in injected_episodes["episode_id"].astype(str).items()
+    }
+    semantic_fields = [
+        "episode_type",
+        "care_setting",
+        "is_chronic",
+        "is_surgical",
+        "is_emergency",
+    ]
+    rows: list[dict[str, object]] = []
+    work = mutation_audit.copy()
+    work["_claim_id"] = work["claim_id"].fillna("").astype(str)
+    work["_source_claim_id"] = work["source_claim_id"].fillna("").astype(str)
+    work = work[
+        work["_claim_id"].ne("")
+        & work["_source_claim_id"].ne("")
+        & work["_source_claim_id"].str.lower().ne("nan")
+    ].drop_duplicates(["_claim_id", "_source_claim_id"])
+    for lineage in work.to_dict(orient="records"):
+        claim_id = str(lineage["_claim_id"])
+        source_claim_id = str(lineage["_source_claim_id"])
+        target_episode_id = str(target_claim_to_episode.get(claim_id, ""))
+        source_episode_id = str(source_claim_to_episode.get(source_claim_id, ""))
+        # Inserted claims that intentionally share an existing clean episode
+        # (for example the relationship-ablation comparator) do not create a
+        # new episode row and therefore require no episode repair.
+        if not target_episode_id or target_episode_id in clean_episode_ids:
+            continue
+        if (
+            target_episode_id not in injected_episode_index
+            or source_episode_id not in clean_episode_index.index
+        ):
+            raise ValueError(
+                "Inserted episode cannot be reconciled to its clean source "
+                f"claim: claim_id={claim_id!r}, source_claim_id={source_claim_id!r}."
+            )
+        target_index = injected_episode_index[target_episode_id]
+        source_episode = clean_episode_index.loc[source_episode_id]
+        before_type = str(
+            injected_episodes.at[target_index, "episode_type"]
+            if "episode_type" in injected_episodes.columns
+            else ""
+        )
+        before_setting = str(
+            injected_episodes.at[target_index, "care_setting"]
+            if "care_setting" in injected_episodes.columns
+            else ""
+        )
+        changed = False
+        for field in semantic_fields:
+            if field in injected_episodes.columns and field in source_episode.index:
+                source_value = source_episode[field]
+                if str(injected_episodes.at[target_index, field]) != str(source_value):
+                    injected_episodes.at[target_index, field] = source_value
+                    changed = True
+        rows.append(
+            {
+                "claim_id": claim_id,
+                "source_claim_id": source_claim_id,
+                "fraud_mechanism": str(
+                    lineage.get(
+                        "fraud_mechanism",
+                        lineage.get("fraud_type", ""),
+                    )
+                ),
+                "fraud_subtype": str(lineage.get("fraud_subtype", "")),
+                "injected_episode_id": target_episode_id,
+                "source_episode_id": source_episode_id,
+                "episode_type_before": before_type,
+                "episode_type_after": str(
+                    injected_episodes.at[target_index, "episode_type"]
+                ),
+                "care_setting_before": before_setting,
+                "care_setting_after": str(
+                    injected_episodes.at[target_index, "care_setting"]
+                ),
+                "status": (
+                    "RESTORED_SOURCE_CLINICAL_SEMANTICS"
+                    if changed
+                    else "PRESERVED_SOURCE_CLINICAL_SEMANTICS"
+                ),
+            }
+        )
+    injected_tables["episodes"] = injected_episodes
+    return pd.DataFrame(rows, columns=columns)
+
+
+def _episode_semantics_remediation_summary(
+    remediation: pd.DataFrame,
+    *,
+    raw_audit_path: Path,
+    mutation_audit_path: Path | None,
+) -> dict[str, object]:
+    """Build a public aggregate summary without row-level identifiers."""
+
+    status_counts = (
+        remediation["status"].fillna("").astype(str).value_counts().sort_index()
+        if "status" in remediation.columns
+        else pd.Series(dtype="int64")
+    )
+    mechanism_counts = (
+        remediation["fraud_mechanism"]
+        .fillna("")
+        .astype(str)
+        .loc[lambda values: values.str.strip().ne("")]
+        .value_counts()
+        .sort_index()
+        if "fraud_mechanism" in remediation.columns
+        else pd.Series(dtype="int64")
+    )
+    subtype_counts = (
+        remediation["fraud_subtype"]
+        .fillna("")
+        .astype(str)
+        .loc[lambda values: values.str.strip().ne("")]
+        .value_counts()
+        .sort_index()
+        if "fraud_subtype" in remediation.columns
+        else pd.Series(dtype="int64")
+    )
+    return {
+        "schema_version": "episode-semantics-remediation-summary-v1",
+        "status": "PASS",
+        "source_lineage_artifact": "fraud_mutation_audit.csv",
+        "source_lineage_sha256": (
+            _sha256_file(mutation_audit_path)
+            if mutation_audit_path is not None
+            else None
+        ),
+        "target_or_evaluation_labels_used": False,
+        "clinical_fields_reconciled": [
+            "episode_type",
+            "care_setting",
+            "is_chronic",
+            "is_surgical",
+            "is_emergency",
+        ],
+        "row_count": int(len(remediation)),
+        "status_counts": {
+            str(key): int(value)
+            for key, value in status_counts.items()
+        },
+        "fraud_mechanism_counts": {
+            str(key): int(value)
+            for key, value in mechanism_counts.items()
+        },
+        "fraud_subtype_counts": {
+            str(key): int(value)
+            for key, value in subtype_counts.items()
+        },
+        "raw_private_audit_filename": raw_audit_path.name,
+        "raw_private_audit_sha256": _sha256_file(raw_audit_path),
+        "row_level_identifiers_in_public_summary": False,
+    }
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def build_categorical_projection(
+    tables: dict[str, pd.DataFrame],
+) -> pd.DataFrame:
+    """Build current-claim categorical values without historical numerics."""
+
+    claims = tables.get("claims", pd.DataFrame()).copy()
+    if claims.empty or "claim_id" not in claims.columns:
+        raise ValueError("Clean categorical projection requires claims.csv.")
+    required = {
+        "claim_id",
+        "patient_id",
+        "provider_id",
+        "episode_id",
+        "care_setting",
+        "claim_type",
+    }
+    missing = sorted(required - set(claims.columns))
+    if missing:
+        raise ValueError(
+            f"Clean categorical projection is missing claim columns: {missing}"
+        )
+    out = claims[
+        [
+            "claim_id",
+            "patient_id",
+            "provider_id",
+            "episode_id",
+            "care_setting",
+            "claim_type",
+        ]
+    ].copy()
+    out["_claim_id"] = out["claim_id"].astype(str)
+    out["provider_specialty"] = _map_provider_specialty(
+        out,
+        claims,
+        tables.get("provider_specialties", pd.DataFrame()),
+    )
+    out["procedure_signature"] = _map_signature_by_claim(
+        out,
+        tables.get("claim_procedures", pd.DataFrame()),
+        "procedure_code",
+    )
+    out["drug_signature"] = _map_signature_by_claim(
+        out,
+        tables.get("claim_drugs", pd.DataFrame()),
+        "drug_code",
+    )
+    out["primary_diagnosis_group"] = _map_primary_diagnosis_group(
+        out,
+        claims,
+        tables.get("claim_diagnoses", pd.DataFrame()),
+    )
+    out = out.merge(
+        _patient_features(tables.get("patients", pd.DataFrame())),
+        on="patient_id",
+        how="left",
+    )
+    out = out.merge(
+        _provider_features(tables.get("providers", pd.DataFrame())),
+        on="provider_id",
+        how="left",
+    )
+    out = out.merge(
+        _episode_features(tables.get("episodes", pd.DataFrame())),
+        on="episode_id",
+        how="left",
+    )
+    for signature in ["procedure_signature", "drug_signature"]:
+        out[signature] = (
+            out[signature].fillna("").astype(str).replace("", "__NONE__")
+        )
+    keep = [
+        "_claim_id",
+        "care_setting",
+        "claim_type",
+        "provider_specialty",
+        "procedure_signature",
+        "drug_signature",
+        "primary_diagnosis_group",
+        "patient_sex",
+        "patient_prefecture",
+        "provider_type",
+        "provider_prefecture",
+        "episode_type",
+    ]
+    missing_projection = sorted(set(keep) - set(out.columns))
+    if missing_projection:
+        raise ValueError(
+            "Clean categorical projection lacks required values: "
+            f"{missing_projection}"
+        )
+    for column in set(keep) - {
+        "_claim_id",
+        "procedure_signature",
+        "drug_signature",
+    }:
+        out[column] = (
+            out[column]
+            .fillna(CATEGORICAL_MISSING_SENTINEL)
+            .astype(str)
+            .replace("", CATEGORICAL_MISSING_SENTINEL)
+        )
+    return out[keep].copy()
 
 
 def build_claim_feature_mart(t: dict[str, pd.DataFrame]) -> pd.DataFrame:
@@ -127,6 +605,24 @@ def build_claim_feature_mart(t: dict[str, pd.DataFrame]) -> pd.DataFrame:
     # numeric-looking procedure/drug codes plus blank cells.
     for signature_col in ["procedure_signature", "drug_signature"]:
         out[signature_col] = out[signature_col].fillna("").astype(str).replace("", "__NONE__")
+    for categorical_col in [
+        "care_setting",
+        "claim_type",
+        "provider_specialty",
+        "primary_diagnosis_group",
+        "patient_sex",
+        "patient_prefecture",
+        "provider_type",
+        "provider_prefecture",
+        "episode_type",
+    ]:
+        if categorical_col in out.columns:
+            out[categorical_col] = (
+                out[categorical_col]
+                .fillna(CATEGORICAL_MISSING_SENTINEL)
+                .astype(str)
+                .replace("", CATEGORICAL_MISSING_SENTINEL)
+            )
     out["claim_date"] = out["claim_date"].dt.strftime("%Y-%m-%d")
     return out.fillna(0)
 
@@ -225,7 +721,7 @@ def build_feature_lineage(claim_mart: pd.DataFrame, target_col: str = "is_fraud"
                 "manuscript_name": spec["manuscript_name"],
                 "feature_family": _feature_family(column),
                 # Compatibility aliases retained for existing downstream readers.
-                "as_of_safe": bool(not is_label and column not in FUTURE_DERIVED_FEATURES),
+                "as_of_safe": bool(included_in_model),
                 "uses_future_data": column in FUTURE_DERIVED_FEATURES,
                 "uses_label_data": bool(is_label),
                 "description": spec["exact_definition"],
@@ -249,6 +745,10 @@ def _feature_exclusion_reason(
         return "raw_identifier_or_date"
     if column in FUTURE_DERIVED_FEATURES:
         return "future_derived_episode_attribute"
+    if column in SIMULATOR_STATE_FEATURES:
+        return "simulator_state"
+    if column in FRAUD_MUTABLE_COMPOSITE_FEATURES:
+        return "fraud_mutable_composite_category"
     if column in EXPLICIT_EXCLUDED_FEATURES:
         if column in BACKWARD_COMPATIBILITY_ALIASES:
             return "backward_compatibility_alias"
