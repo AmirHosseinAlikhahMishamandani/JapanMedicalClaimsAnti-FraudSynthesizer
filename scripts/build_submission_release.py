@@ -401,6 +401,16 @@ The confirmatory final result was PR AUC {float(result["pr_auc"]):.6f} (95% perc
 No confidential, employer-held, insurer-held, or other real claim-level data are included. No generated patient-, provider-, episode-, claim-, feature-, score-, prediction-, fold-, or identifier-level tables are included. Rights-unresolved third-party reference tables under the local `data/` directory are also excluded. Manuscript/article text and the reviewer response are excluded and are delivered only through the journal submission system. The archive contains code/configuration, public-safe documentation, aggregate evidence, sanitized provenance, and hashes only.
 
 The findings are internal to a designed synthetic benchmark. They are not estimates of Japanese fraud prevalence, real-world detection performance, collectible savings, provider misconduct, or deployment readiness.
+
+## Verification
+
+Keep the ZIP and its adjacent `.receipt.json` file together, then run:
+
+```bash
+python scripts/check_release_zip.py RELEASE.zip --aggregate-only --receipt RELEASE.zip.receipt.json --require-double-build
+```
+
+The aggregate-only profile verifies the embedded manifest, content hygiene, external receipt, and deterministic byte-identical double build without expecting journal-only manuscript artifacts.
 """
 
 

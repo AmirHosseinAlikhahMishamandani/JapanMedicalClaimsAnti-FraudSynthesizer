@@ -461,6 +461,15 @@ python scripts/build_submission_release.py \
 
 That builder rejects unexpected files in the confirmatory export and excludes manuscript/article text, the reviewer response, row-level synthetic data, scores, predictions, fold assignments, identifiers, real claims, and rights-unresolved third-party reference tables.
 
+Validate the aggregate-only archive and its adjacent receipt with:
+
+```bash
+python scripts/check_release_zip.py revision_release/jdsa-confirmatory-public.zip \
+  --aggregate-only \
+  --receipt revision_release/jdsa-confirmatory-public.zip.receipt.json \
+  --require-double-build
+```
+
 ```python
 from pathlib import Path
 from japan_claims_anti_fraud.release_builder import (
@@ -491,10 +500,10 @@ manifest = build_revision_release(
 validate_release_archive("revision_release/jclaims-v12.zip")
 ```
 
-Apply the independent legacy hygiene checker as a second control:
+Apply the independent embedded-archive hygiene check as a second control when no external receipt is being created:
 
 ```bash
-python scripts/check_release_zip.py revision_release/jclaims-v12.zip
+python scripts/check_release_zip.py revision_release/jclaims-v12.zip --archive-only
 ```
 
 Automated filename/path checks do not inspect scientific validity, licensing, secrets, or confidential content. A human must review the allowlist and final archive contents before public release.

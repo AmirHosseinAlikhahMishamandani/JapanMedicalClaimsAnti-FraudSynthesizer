@@ -12,6 +12,12 @@ assert SPEC and SPEC.loader
 release = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(release)
 
+CHECKER_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "check_release_zip.py"
+CHECKER_SPEC = importlib.util.spec_from_file_location("release_checker", CHECKER_SCRIPT)
+assert CHECKER_SPEC and CHECKER_SPEC.loader
+checker = importlib.util.module_from_spec(CHECKER_SPEC)
+CHECKER_SPEC.loader.exec_module(checker)
+
 
 def _json(path: Path, payload: object) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -153,3 +159,15 @@ def test_build_submission_release_is_compact_public_safe_and_double_built(tmp_pa
     assert not any(name.startswith("reviewer_response/") for name in names)
     assert not any(Path(name).suffix.lower() in {".docx", ".pdf", ".tex"} for name in names)
     assert not any("claim_ids" in name.lower() for name in names)
+    assert (
+        checker.main(
+            [
+                str(release_zip),
+                "--aggregate-only",
+                "--receipt",
+                f"{release_zip}.receipt.json",
+                "--require-double-build",
+            ]
+        )
+        == 0
+    )

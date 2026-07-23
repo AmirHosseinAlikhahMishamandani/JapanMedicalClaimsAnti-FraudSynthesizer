@@ -39,7 +39,17 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Validate only the embedded archive contract; skip the external receipt.",
     )
+    parser.add_argument(
+        "--aggregate-only",
+        action="store_true",
+        help=(
+            "Validate an aggregate-only archive and its receipt without requiring "
+            "the legacy manuscript artifact registry."
+        ),
+    )
     args = parser.parse_args(argv)
+    if args.archive_only and args.aggregate_only:
+        parser.error("--archive-only and --aggregate-only are mutually exclusive")
     if args.archive_only and (args.receipt or args.require_double_build):
         parser.error(
             "--archive-only cannot be combined with receipt validation options"
@@ -52,11 +62,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.archive_only:
         print("release zip content/provenance/checksum hygiene PASS (archive only)")
         return 0
-    try:
-        validate_manuscript_release_archive(args.zip_path)
-    except (OSError, ValueError) as exc:
-        print(str(exc))
-        return 1
+    if not args.aggregate_only:
+        try:
+            validate_manuscript_release_archive(args.zip_path)
+        except (OSError, ValueError) as exc:
+            print(str(exc))
+            return 1
     receipt = (
         Path(args.receipt)
         if args.receipt
@@ -75,7 +86,8 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(f"release receipt not found: {receipt}")
         return 1
-    print("release zip content/provenance/checksum hygiene PASS")
+    profile = "aggregate only" if args.aggregate_only else "manuscript"
+    print(f"release zip content/provenance/checksum hygiene PASS ({profile})")
     return 0
 
 
