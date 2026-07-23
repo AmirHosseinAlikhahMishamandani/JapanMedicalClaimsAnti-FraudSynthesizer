@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import csv
 import hashlib
 import importlib.metadata
 import json
@@ -1760,17 +1761,36 @@ def _insurance_type(age: int, patient_id: str) -> str:
     return "employee" if checksum % 3 else "national_health_insurance"
 
 
-def write_data_inventory(project_root: Path, docs_dir: Path) -> None:
+def write_data_inventory(
+    project_root: Path,
+    docs_dir: Path,
+    *,
+    include_synthetic_output: bool = False,
+) -> None:
+    """Write a repository-reference inventory.
+
+    Generated run tables are deliberately excluded by default. Their row counts
+    and hashes belong to the run-bound ``clean_row_inventory.json`` and
+    ``injected_row_inventory.json`` artifacts, not to a checked-in repository
+    snapshot that can become stale or be mistaken for manuscript evidence.
+    """
     data_dir = project_root / "data"
     inventory_rows: list[dict[str, object]] = []
     schema_rows: list[dict[str, object]] = []
 
     for path in sorted(data_dir.rglob("*.csv")):
+        rel = path.relative_to(project_root).as_posix()
+        if rel in {"data/data_inventory.csv", "data/schema_inventory.csv"}:
+            continue
+        if not include_synthetic_output and rel.startswith("data/synthetic/"):
+            continue
         try:
             header = pd.read_csv(path, nrows=0)
-            columns = list(header.columns)
-            row_count = sum(1 for _ in open(path, "rb")) - 1
-            rel = path.relative_to(project_root).as_posix()
+            columns = [" ".join(str(column).split()) for column in header.columns]
+            with path.open("r", encoding="utf-8-sig", newline="") as handle:
+                records = csv.reader(handle)
+                next((record for record in records if record), None)
+                row_count = sum(1 for record in records if record)
             layer = _layer_for_path(rel)
             inventory_rows.append(
                 {

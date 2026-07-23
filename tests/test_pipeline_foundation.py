@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from japan_claims_anti_fraud.pipeline import run_pipeline
+from japan_claims_anti_fraud.pipeline import run_pipeline, write_data_inventory
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -84,3 +84,33 @@ def test_pipeline_works_without_existing_synthetic_folder(tmp_path):
     )
     assert output_dir.exists()
     assert (output_dir / "claims.csv").exists()
+
+
+def test_checked_in_inventory_excludes_generated_run_tables_by_default(tmp_path):
+    project_root = tmp_path / "project"
+    data_dir = project_root / "data"
+    synthetic_dir = data_dir / "synthetic"
+    docs_dir = project_root / "docs"
+    synthetic_dir.mkdir(parents=True)
+    docs_dir.mkdir()
+    (data_dir / "reference.csv").write_text(
+        'code,value\nA,"first line\nsecond line"\n\nB,2\n',
+        encoding="utf-8",
+    )
+    (data_dir / "data_inventory.csv").write_text(
+        "file_path,layer,rows,columns,column_list\n",
+        encoding="utf-8",
+    )
+    (data_dir / "schema_inventory.csv").write_text(
+        "file_path,layer,ordinal,column_name\n",
+        encoding="utf-8",
+    )
+    (synthetic_dir / "patients.csv").write_text("patient_id\nP1\n", encoding="utf-8")
+
+    write_data_inventory(project_root, docs_dir)
+
+    inventory = pd.read_csv(docs_dir / "data_inventory.csv")
+    assert inventory["file_path"].tolist() == ["data/reference.csv"]
+    assert inventory["rows"].tolist() == [2]
+    schema = pd.read_csv(docs_dir / "schema_inventory.csv")
+    assert set(schema["file_path"]) == {"data/reference.csv"}

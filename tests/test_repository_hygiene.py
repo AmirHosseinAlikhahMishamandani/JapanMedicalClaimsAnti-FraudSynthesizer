@@ -48,3 +48,22 @@ def test_no_ide_files_present():
 
 def test_clean_checkout_has_no_pregenerated_synthetic_outputs():
     assert not (ROOT / "data" / "synthetic").exists()
+
+
+def test_checked_in_inventories_are_reference_only():
+    inventory_paths = [
+        ROOT / "docs" / "data_inventory.csv",
+        ROOT / "docs" / "schema_inventory.csv",
+    ]
+    forbidden = ("data/synthetic/", "synthetic_output", "500000", "1000000")
+    for path in inventory_paths:
+        content = path.read_text(encoding="utf-8-sig")
+        assert not any(token in content for token in forbidden), path
+
+
+def test_named_facility_reference_has_no_derived_risk_score():
+    with (ROOT / "data" / "mhlw_hospital_master.csv").open(
+        encoding="utf-8-sig"
+    ) as handle:
+        header = handle.readline()
+    assert "Provider_Risk_Score" not in header

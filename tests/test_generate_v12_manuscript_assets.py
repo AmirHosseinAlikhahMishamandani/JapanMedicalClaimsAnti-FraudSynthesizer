@@ -1037,3 +1037,98 @@ def test_validation_tex_selection_keeps_priority_and_predeclared_representatives
     )
     assert set(module.VALIDATION_TABLE_REPRESENTATIVES).issubset(selected_keys)
     assert "unselected_extra_diagnostic" not in set(selected["metric_or_check"])
+
+
+def test_validation_tex_pairs_available_clean_and_injected_counterparts() -> None:
+    module = _module()
+
+    def row(
+        scope: str,
+        evidence_class: str,
+        metric: str,
+        *,
+        status: str = "PASS",
+        numerator: int = 100,
+        denominator: int = 100,
+        directly_targeted: bool = False,
+    ) -> dict[str, object]:
+        return {
+            "status": status,
+            "dataset_scope": scope,
+            "evidence_class": evidence_class,
+            "metric_or_check": metric,
+            "numerator": numerator,
+            "denominator": denominator,
+            "value": numerator / denominator,
+            "configured_threshold": "Required value: 1.0",
+            "warning_count": 0,
+            "failure_count": 0,
+            "expected_fraud_signal_count": 1
+            if status == "EXPECTED_FRAUD_SIGNAL"
+            else 0,
+            "unjustified_failure_count": 0,
+            "directly_targeted": directly_targeted,
+        }
+
+    rows: list[dict[str, object]] = []
+    representative_pairs = {
+        (evidence_class, metric)
+        for _, evidence_class, metric in module.VALIDATION_TABLE_REPRESENTATIVES
+    }
+    for evidence_class, metric in representative_pairs:
+        for scope in ("clean", "fraud_injected"):
+            rows.append(
+                row(
+                    scope,
+                    evidence_class,
+                    metric,
+                    directly_targeted=evidence_class
+                    == "directly_calibrated_external",
+                )
+            )
+    rows.extend(
+        [
+            row(
+                "clean",
+                "internal_clinical_rule_consistency",
+                "diagnosis-drug compatibility",
+                numerator=61_365,
+                denominator=61_365,
+            ),
+            row(
+                "fraud_injected",
+                "internal_clinical_rule_consistency",
+                "diagnosis-drug compatibility",
+                status="EXPECTED_FRAUD_SIGNAL",
+                numerator=62_133,
+                denominator=62_133,
+            ),
+        ]
+    )
+    for item in rows:
+        if item["metric_or_check"] == "age-diagnosis compatibility":
+            item["numerator"] = 432_585
+            item["denominator"] = 432_585
+            item["value"] = 1.0
+
+    rendered = module._tex_validation(pd.DataFrame(rows))
+
+    assert "61,365/61,365 (1.000)" in rendered
+    assert "432,585/432,585 (1.000)" in rendered
+    assert "& --" not in rendered
+
+
+def test_public_manuscript_csv_rejects_superseded_final_scope() -> None:
+    module = _module()
+
+    assert (
+        module._public_evaluation_scope(module.LEGACY_FINAL_SCOPE)
+        == module.PUBLIC_FINAL_SCOPE
+    )
+    assert module._public_evaluation_scope("development_nested_temporal_cv") == (
+        "development_nested_temporal_cv"
+    )
+    with pytest.raises(ValueError, match="superseded campaign-wide final-scope"):
+        module._csv_bytes(
+            pd.DataFrame({"evaluation_scope": [module.LEGACY_FINAL_SCOPE]})
+        )

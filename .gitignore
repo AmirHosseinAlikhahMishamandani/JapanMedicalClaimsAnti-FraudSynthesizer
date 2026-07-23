@@ -1,4 +1,5 @@
 # Byte-compiled / optimized / DLL files
+.DS_Store
 __pycache__/
 *.py[codz]
 *$py.class
@@ -224,5 +225,7 @@ revision_work/
 revision_response/
 jdsa_manuscript_v12_revision/
 revision_release/
+release/
+submission_package/
 *.prof
 *.pstats

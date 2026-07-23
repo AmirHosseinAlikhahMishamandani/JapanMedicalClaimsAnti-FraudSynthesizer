@@ -68,6 +68,8 @@ REQUIRED_SCENARIO_IDS = (
 PRIMARY_SCENARIO_IDS = REQUIRED_SCENARIO_IDS[:5]
 PRIMARY_SCENARIO_ID = REQUIRED_SCENARIO_IDS[0]
 MARGINAL_COMPARATOR_SCENARIO_ID = "marginal_comparator_seed_202604"
+LEGACY_FINAL_SCOPE = "untouched_final_temporal_interval"
+PUBLIC_FINAL_SCOPE = "r12_run_scoped_postfreeze_final_interval"
 STAGE_ORDER = ("generate", "features", "model", "report", "readiness")
 SCRIPT_PROJECT_RELATIVE = "scripts/generate_v12_manuscript_assets.py"
 SCRIPT_ARCHIVE_PATH = "scripts/generate_v12_manuscript_assets.py"
@@ -707,6 +709,11 @@ def _csv_bytes(frame: pd.DataFrame) -> bytes:
     work.columns = [str(column) for column in work.columns]
     for column in work.columns:
         for value in work[column].tolist():
+            if isinstance(value, str) and value == LEGACY_FINAL_SCOPE:
+                raise ValueError(
+                    "Generated public manuscript source data uses the superseded "
+                    "campaign-wide final-scope label"
+                )
             if isinstance(value, (float, np.floating)) and not math.isfinite(
                 float(value)
             ):
@@ -724,6 +731,11 @@ def _csv_bytes(frame: pd.DataFrame) -> bytes:
         float_format="%.12g",
     )
     return text.encode("utf-8")
+
+
+def _public_evaluation_scope(value: object) -> str:
+    scope = str(value)
+    return PUBLIC_FINAL_SCOPE if scope == LEGACY_FINAL_SCOPE else scope
 
 
 def _validate_exact_source_schema(identifier: str, frame: pd.DataFrame) -> None:
@@ -1397,7 +1409,8 @@ def _validate_final_test_access(
         ]
     ):
         raise ValueError(
-            f"Experiment manifest does not bind one untouched final-test access: {scenario_id}"
+            "Experiment manifest does not bind one run-scoped post-freeze "
+            f"final-test access: {scenario_id}"
         )
     return access
 
@@ -1508,7 +1521,7 @@ def _build_pipeline_source(context: RunContext) -> pd.DataFrame:
             9,
             "Frozen final model",
             _strict_int(access.get("access_count"), "final-test access count"),
-            "untouched-test evaluation",
+            "run-scoped post-freeze evaluation",
             "final interval",
         ),
     ]
@@ -1676,7 +1689,9 @@ def _build_top1_amount_source(context: RunContext) -> pd.DataFrame:
                 selected.iloc[0]["amount_recovered_at_1pct"], "selected amount"
             ),
             "pr_auc": _strict_float(selected.iloc[0]["pr_auc"], "selected pr_auc"),
-            "evaluation_scope": str(selected.iloc[0]["evaluation_scope"]),
+            "evaluation_scope": _public_evaluation_scope(
+                selected.iloc[0]["evaluation_scope"]
+            ),
         },
         {
             "analysis": "Amount-blind same-family model",
@@ -1685,7 +1700,9 @@ def _build_top1_amount_source(context: RunContext) -> pd.DataFrame:
                 blind.iloc[0]["amount_recovered_at_1pct"], "amount-blind amount"
             ),
             "pr_auc": _strict_float(blind.iloc[0]["pr_auc"], "amount-blind pr_auc"),
-            "evaluation_scope": str(blind.iloc[0]["evaluation_scope"]),
+            "evaluation_scope": _public_evaluation_scope(
+                blind.iloc[0]["evaluation_scope"]
+            ),
         },
         {
             "analysis": "Auditable rule comparator",
@@ -1694,7 +1711,9 @@ def _build_top1_amount_source(context: RunContext) -> pd.DataFrame:
                 simple.iloc[0]["amount_recovered_at_1pct"], "comparator amount"
             ),
             "pr_auc": _strict_float(simple.iloc[0]["pr_auc"], "comparator pr_auc"),
-            "evaluation_scope": str(simple.iloc[0]["evaluation_scope"]),
+            "evaluation_scope": _public_evaluation_scope(
+                simple.iloc[0]["evaluation_scope"]
+            ),
         },
     ]
     return pd.DataFrame(rows)
@@ -1763,6 +1782,9 @@ def _build_permutation_source(context: RunContext) -> pd.DataFrame:
         raise ValueError(
             "Permutation importance does not match the frozen final-test protocol"
         )
+    frame["evaluation_scope"] = frame["evaluation_scope"].map(
+        _public_evaluation_scope
+    )
     return frame.sort_values(
         ["importance", "feature"], ascending=[False, True], kind="stable"
     ).head(15)
@@ -1843,7 +1865,7 @@ def _build_topk_source(context: RunContext) -> pd.DataFrame:
             raise ValueError(
                 f"Top-k tie breaker differs from the frozen policy for {analysis}"
             )
-        frame["evaluation_scope"] = evaluation_scope
+        frame["evaluation_scope"] = evaluation_scope.map(_public_evaluation_scope)
         frame.insert(0, "analysis", analysis)
         frames.append(
             frame[
@@ -1891,7 +1913,7 @@ def _build_calibration_source(context: RunContext) -> pd.DataFrame:
     if set(frame["evaluation_scope"].astype(str)) != {
         "untouched_final_temporal_interval"
     }:
-        raise ValueError("Calibration curve is not untouched final-interval evidence")
+        raise ValueError("Calibration curve is not declared r12 final-interval evidence")
     if any(
         [
             frozen.get("calibration_method") != "platt",
@@ -1903,6 +1925,9 @@ def _build_calibration_source(context: RunContext) -> pd.DataFrame:
         raise ValueError(
             "Calibration curve lacks pre-final frozen calibration provenance"
         )
+    frame["evaluation_scope"] = frame["evaluation_scope"].map(
+        _public_evaluation_scope
+    )
     return frame.sort_values("mean_predicted_probability", kind="stable")
 
 
@@ -2334,7 +2359,7 @@ def _build_model_table_source(context: RunContext) -> pd.DataFrame:
         ]
     ):
         raise ValueError(
-            "Final metrics/bootstrap rows do not match untouched-test semantics"
+            "Final metrics/bootstrap rows do not match declared r12 final-test semantics"
         )
     rows: list[dict[str, object]] = []
     for _, row in nested.iterrows():
@@ -2358,14 +2383,16 @@ def _build_model_table_source(context: RunContext) -> pd.DataFrame:
                 "amount_recovered_at_1pct": "",
                 "pr_auc_ci_low": "",
                 "pr_auc_ci_high": "",
-                "evaluation_scope": str(row["evaluation_scope"]),
+                "evaluation_scope": _public_evaluation_scope(
+                    row["evaluation_scope"]
+                ),
             }
         )
     row = final.iloc[0]
     interval = pr_interval.iloc[0]
     rows.append(
         {
-            "evaluation_phase": "untouched_final_test_once",
+            "evaluation_phase": "r12_final_postfreeze",
             "model": str(row["model"]),
             "selection_metric": "frozen_from_development",
             "selection_mean": "",
@@ -2381,7 +2408,7 @@ def _build_model_table_source(context: RunContext) -> pd.DataFrame:
             ),
             "pr_auc_ci_low": _strict_float(interval["ci_low"], "PR AUC CI low"),
             "pr_auc_ci_high": _strict_float(interval["ci_high"], "PR AUC CI high"),
-            "evaluation_scope": str(row["evaluation_scope"]),
+            "evaluation_scope": _public_evaluation_scope(row["evaluation_scope"]),
         }
     )
     return pd.DataFrame(rows)
@@ -2458,7 +2485,9 @@ def _build_operational_table_source(context: RunContext) -> pd.DataFrame:
                 "cost_sensitive_utility_yen": _strict_float(
                     row["cost_sensitive_utility_at_k"], "top-k utility"
                 ),
-                "evaluation_scope": str(row["evaluation_scope"]),
+                "evaluation_scope": _public_evaluation_scope(
+                    row["evaluation_scope"]
+                ),
             }
         )
     selected_mask = (
@@ -2498,7 +2527,7 @@ def _build_operational_table_source(context: RunContext) -> pd.DataFrame:
                 row["fraud_amount_recovered_yen"], "threshold amount"
             ),
             "cost_sensitive_utility_yen": "",
-            "evaluation_scope": str(row["evaluation_scope"]),
+            "evaluation_scope": _public_evaluation_scope(row["evaluation_scope"]),
         }
     )
     return pd.DataFrame(rows)
@@ -2587,7 +2616,9 @@ def _build_mechanism_table_source(context: RunContext) -> pd.DataFrame:
                     row["amount_recovered_at_1pct"], "mechanism amount"
                 ),
                 "pr_auc_delta_vs_observed": "",
-                "evaluation_scope": str(row["evaluation_scope"]),
+                "evaluation_scope": _public_evaluation_scope(
+                    row["evaluation_scope"]
+                ),
             }
         )
     for _, row in unseen.iterrows():
@@ -2607,7 +2638,9 @@ def _build_mechanism_table_source(context: RunContext) -> pd.DataFrame:
                 ),
                 "amount_recovered_at_1pct": "",
                 "pr_auc_delta_vs_observed": "",
-                "evaluation_scope": str(row["evaluation_scope"]),
+                "evaluation_scope": _public_evaluation_scope(
+                    row["evaluation_scope"]
+                ),
             }
         )
     for _, row in shifted.iterrows():
@@ -2627,7 +2660,9 @@ def _build_mechanism_table_source(context: RunContext) -> pd.DataFrame:
                 "pr_auc_delta_vs_observed": _strict_float(
                     row["pr_auc_delta_vs_observed"], "shift PR AUC delta"
                 ),
-                "evaluation_scope": str(row["evaluation_scope"]),
+                "evaluation_scope": _public_evaluation_scope(
+                    row["evaluation_scope"]
+                ),
             }
         )
     return pd.DataFrame(rows)
@@ -2660,7 +2695,10 @@ def _scenario_role(scenario_id: str) -> str:
     if scenario_id.startswith("legacy_"):
         return "legacy_compatibility"
     if scenario_id.startswith("marginal_"):
-        return "marginal_generator_comparator"
+        # The legacy scenario identifier is retained for provenance, but the
+        # implementation permutes providers within clinical strata.  It is not
+        # a fully independent marginal-only generator.
+        return "provider_permutation_comparator"
     raise ValueError(f"Unrecognized scenario role: {scenario_id}")
 
 
@@ -2710,7 +2748,7 @@ def _build_sensitivity_table_source(context: RunContext) -> pd.DataFrame:
         row = metrics.iloc[0]
         if str(row["evaluation_scope"]) != "untouched_final_temporal_interval":
             raise ValueError(
-                f"Scenario metrics are not untouched final evidence: {scenario_id}"
+                f"Scenario metrics are not declared r12 final evidence: {scenario_id}"
             )
         rows.append(
             {
@@ -2750,7 +2788,9 @@ def _build_sensitivity_table_source(context: RunContext) -> pd.DataFrame:
                 "generation_runtime_seconds": _strict_float(
                     performance.get("total_runtime_seconds"), f"{scenario_id}.runtime"
                 ),
-                "evaluation_scope": str(row["evaluation_scope"]),
+                "evaluation_scope": _public_evaluation_scope(
+                    row["evaluation_scope"]
+                ),
             }
         )
     return pd.DataFrame(rows)
@@ -2881,7 +2921,7 @@ def _render_model_comparison(frame: pd.DataFrame) -> Figure:
     _title(
         fig,
         "Development model comparison",
-        "Five outer temporal folds; model selection excludes the untouched final interval",
+        "Five outer temporal folds; model selection excludes the r12 final interval",
     )
     fig.subplots_adjust(left=0.25, right=0.96, bottom=0.15, top=0.86)
     return fig
@@ -2914,7 +2954,7 @@ def _render_top1_amount(frame: pd.DataFrame) -> Figure:
     _title(
         fig,
         "Operational amount recovery at a fixed review budget",
-        "Untouched final temporal interval; analysis variants share the same 1% capacity",
+        "R12 final interval; analysis variants share the same 1% capacity",
     )
     fig.subplots_adjust(left=0.33, right=0.93, bottom=0.17, top=0.84)
     return fig
@@ -2995,7 +3035,7 @@ def _render_permutation(frame: pd.DataFrame) -> Figure:
     _title(
         fig,
         "Repeated permutation importance",
-        "Untouched final temporal interval; five repeats per raw feature family",
+        "R12 final interval; five repeats per raw feature family",
     )
     fig.subplots_adjust(left=0.39, right=0.96, bottom=0.12, top=0.88)
     return fig
@@ -3024,7 +3064,7 @@ def _render_topk(frame: pd.DataFrame) -> Figure:
     _title(
         fig,
         "Review-budget recovery curves",
-        "Untouched final temporal interval; stable score-descending, claim-key tie handling",
+        "R12 final interval; stable score-descending, claim-key tie handling",
     )
     fig.subplots_adjust(left=0.14, right=0.96, bottom=0.14, top=0.86)
     return fig
@@ -3383,53 +3423,239 @@ def _validation_tex_selection(frame: pd.DataFrame) -> pd.DataFrame:
 
 def _tex_validation(frame: pd.DataFrame) -> str:
     selected = _validation_tex_selection(frame)
-    rows = [
-        [
-            _latex_escape(row["evidence_class"]),
-            _latex_escape(row["metric_or_check"]),
-            _latex_escape(row["dataset_scope"]),
-            _fmt_number(row["numerator"]),
-            _fmt_number(row["denominator"]),
-            _fmt_number(row["value"]),
-            _latex_escape(row["configured_threshold"] or "per-check"),
-            _latex_escape(row["status"]),
-            _fmt_number(row["warning_count"], digits=0),
-            _fmt_number(row["failure_count"], digits=0),
-            _fmt_number(row["expected_fraud_signal_count"], digits=0),
-            _fmt_number(row["unjustified_failure_count"], digits=0),
-            "yes" if row["directly_targeted"] else "no",
-        ]
-        for _, row in selected.iterrows()
-    ]
-    return _table_environment(
-        caption="Quantitative clean and fraud-injected validation evidence.",
-        label="tab:validation",
-        headers=[
-            "Evidence class",
-            "Metric/check",
-            "Scope",
-            "Numerator",
-            "Denominator",
-            "Value",
-            "Threshold",
-            "Status",
-            "Warn",
-            "Fail",
-            "Expected",
-            "Unjustified",
-            "Targeted",
-        ],
-        rows=rows,
-        alignment="lllrrrrlrrrrl",
-        notes=(
-            "The rendered table includes every warning, failure, and expected fraud signal, followed by "
-            "predeclared clean/injected representatives for strict clinical consistency, directly calibrated "
-            "external aggregates, indirectly constrained external aggregates, and synthetic-only longitudinal "
-            "diagnostics. The complete source CSV retains all 300 rows with reference sources, interpretations, "
-            "thresholds, numerators, denominators, and targeting roles. INFO rows without thresholds are "
-            "descriptive; they are neither passes nor held-out validation."
+    class_labels = {
+        "internal_billing_consistency": "Internal billing consistency",
+        "internal_clinical_rule_consistency": "Internal clinical-rule consistency",
+        "privacy_release_governance": "Privacy release governance",
+        "directly_calibrated_external": "Directly calibrated external",
+        "indirectly_constrained_external": "Indirectly constrained external",
+        "synthetic_only_diagnostic": "Synthetic-only diagnostic",
+    }
+    metric_labels = {
+        "peer-group amount z-score outliers": "peer-group amount z-score outliers",
+        "city_suppression_small_cell_count": "city-suppression small-cell count",
+        "claim_detailed_rare_combination_risk": "detailed rare-combination risk",
+        "detailed_small_cell_count": "detailed small-cell count",
+        "provider_small_cell_risk": "provider small-cell risk",
+        "provider_source_nearest_distance_min": (
+            "nearest provider--source distance, minimum"
         ),
-    )
+        "provider_source_nearest_distance_p05": (
+            "nearest provider--source distance, fifth percentile"
+        ),
+        "quasi_identifier_uniqueness": "quasi-identifier uniqueness",
+        "diagnosis-drug compatibility": "diagnosis--drug compatibility",
+        "age-diagnosis compatibility": "age--diagnosis compatibility",
+        "patient_age_distribution: js_divergence": (
+            "patient-age distribution, Jensen--Shannon divergence"
+        ),
+        "diagnosis_chapter_distribution: js_divergence": (
+            "diagnosis-chapter distribution, Jensen--Shannon divergence"
+        ),
+        "procedure_longitudinal_continuity: continuity_rate": (
+            "procedure longitudinal continuity rate"
+        ),
+    }
+    criteria = {
+        "peer-group amount z-score outliers": (
+            r"Row flag: $|z|>6$; WARN if count $>0$"
+        ),
+        "city_suppression_small_cell_count": (
+            r"WARN if cells $>0$; cell size $<5$"
+        ),
+        "claim_detailed_rare_combination_risk": (
+            r"WARN if singleton cells $>0$; cell size $=1$"
+        ),
+        "detailed_small_cell_count": r"WARN if cells $>0$; cell size $<5$",
+        "provider_small_cell_risk": r"WARN if cells $>0$; cell size $<5$",
+        "provider_source_nearest_distance_min": r"WARN if distance $<0.02$",
+        "provider_source_nearest_distance_p05": r"WARN if distance $<0.02$",
+        "quasi_identifier_uniqueness": r"WARN if value $>0.05$",
+        "diagnosis-drug compatibility": "Required value: 1.0",
+        "age-diagnosis compatibility": "Required value: 1.0",
+        "patient_age_distribution: js_divergence": (
+            r"WARN $\geq 0.1$; FAIL $\geq 0.2$"
+        ),
+        "diagnosis_chapter_distribution: js_divergence": (
+            "Descriptive; no threshold"
+        ),
+        "procedure_longitudinal_continuity: continuity_rate": (
+            "Descriptive; no threshold"
+        ),
+    }
+
+    row_map: dict[tuple[str, str, str], pd.Series] = {}
+    priority_keys: list[tuple[str, str]] = []
+    representative_keys: list[tuple[str, str]] = []
+    priority_statuses = {"WARN", "FAIL", "EXPECTED_FRAUD_SIGNAL"}
+    for _, row in frame.iterrows():
+        evidence_class = str(row["evidence_class"])
+        metric = str(row["metric_or_check"])
+        scope = str(row["dataset_scope"])
+        map_key = (scope, evidence_class, metric)
+        if map_key in row_map:
+            raise ValueError(
+                "Validation table contains a duplicate scope/class/metric row: "
+                f"{map_key!r}"
+            )
+        row_map[map_key] = row
+
+    for _, row in selected.iterrows():
+        evidence_class = str(row["evidence_class"])
+        metric = str(row["metric_or_check"])
+        key = (evidence_class, metric)
+        destination = (
+            priority_keys
+            if str(row["status"]) in priority_statuses
+            else representative_keys
+        )
+        if key not in destination:
+            destination.append(key)
+
+    def evidence_cell(row: pd.Series | None) -> str:
+        if row is None:
+            return "--"
+        numerator_value = _strict_float(row["numerator"], "validation numerator")
+        denominator_value = _strict_float(
+            row["denominator"], "validation denominator"
+        )
+        numerator = _fmt_number(
+            numerator_value,
+            digits=0 if numerator_value.is_integer() else 6,
+        )
+        denominator = _fmt_number(
+            denominator_value,
+            digits=0 if denominator_value.is_integer() else 6,
+        )
+        value_number = _strict_float(row["value"], "validation value")
+        value = _fmt_number(value_number, digits=6 if abs(value_number) < 0.01 else 3)
+        return f"{numerator}/{denominator} ({value})"
+
+    def integer_count(row: pd.Series, field: str) -> int:
+        value = _clean_optional_number(row.get(field))
+        return 0 if value == "" else int(float(value))
+
+    def outcome(
+        clean: pd.Series | None,
+        injected: pd.Series | None,
+        *,
+        representative: bool,
+    ) -> str:
+        if injected is not None and str(injected["status"]) == "EXPECTED_FRAUD_SIGNAL":
+            return (
+                "Injected: expected signal; W/F/E/U = "
+                f"{integer_count(injected, 'warning_count')}/"
+                f"{integer_count(injected, 'failure_count')}/"
+                f"{integer_count(injected, 'expected_fraud_signal_count')}/"
+                f"{integer_count(injected, 'unjustified_failure_count')}"
+            )
+        rows = [row for row in (clean, injected) if row is not None]
+        statuses = "/".join(str(row["status"]) for row in rows)
+        count_text = "/".join(
+            str(integer_count(row, "warning_count"))
+            + "/"
+            + str(integer_count(row, "failure_count"))
+            for row in rows
+        )
+        if len(rows) == 2 and count_text.split("/")[:2] == count_text.split("/")[2:]:
+            count_text = "/".join(count_text.split("/")[:2]) + " each"
+        result = f"{statuses}; W/F = {count_text}"
+        if len(rows) == 1:
+            scope = "Clean" if clean is not None else "Injected"
+            result = f"{scope}: {result}"
+        if representative:
+            targeted = any(bool(row["directly_targeted"]) for row in rows)
+            result += "; targeted" if targeted else "; not targeted"
+        return result
+
+    def panel(title: str, keys: list[tuple[str, str]], *, representative: bool) -> list[str]:
+        lines = [
+            f"\\textbf{{{title}}}\\par\\smallskip",
+            r"\begin{tabular}{",
+            r"  >{\raggedright\arraybackslash}p{0.275\textwidth}",
+            r"  >{\raggedright\arraybackslash}p{0.155\textwidth}",
+            r"  >{\raggedright\arraybackslash}p{0.155\textwidth}",
+            r"  >{\raggedright\arraybackslash}p{0.205\textwidth}",
+            r"  >{\raggedright\arraybackslash}p{0.125\textwidth}}",
+            r"\toprule",
+            (
+                r"Evidence class and metric/check & Clean $n/N$ (value) & "
+                r"Fraud-injected $n/N$ (value) & Criterion & Outcome by scope \\"
+            ),
+            r"\midrule",
+        ]
+        for evidence_class, metric in keys:
+            clean = row_map.get(("clean", evidence_class, metric))
+            injected = row_map.get(("fraud_injected", evidence_class, metric))
+            label = (
+                class_labels.get(evidence_class, evidence_class.replace("_", " "))
+                + ": "
+                + metric_labels.get(metric, metric.replace("_", " "))
+            )
+            threshold = clean if clean is not None else injected
+            if threshold is None:
+                raise ValueError(f"Validation table row unexpectedly missing: {metric}")
+            criterion = criteria.get(
+                metric,
+                _latex_escape(threshold["configured_threshold"] or "per-check"),
+            )
+            lines.extend(
+                [
+                    _latex_escape(label),
+                    f"& {evidence_cell(clean)}",
+                    f"& {evidence_cell(injected)}",
+                    f"& {criterion}",
+                    f"& {outcome(clean, injected, representative=representative)} \\\\",
+                    "",
+                ]
+            )
+        lines.extend([r"\bottomrule", r"\end{tabular}"])
+        return lines
+
+    lines = [
+        r"\begin{table*}[t]",
+        r"\centering",
+        (
+            r"\caption{Quantitative clean and fraud-injected validation evidence.}"
+            r"\label{tab:validation}"
+        ),
+        r"\footnotesize",
+        r"\setlength{\tabcolsep}{3pt}",
+        r"\renewcommand{\arraystretch}{1.08}",
+        "",
+        *panel(
+            "Panel A: All warnings and the expected injected fraud signal",
+            priority_keys,
+            representative=False,
+        ),
+        "",
+        r"\medskip",
+        *panel(
+            "Panel B: Predeclared representative non-warning evidence",
+            representative_keys,
+            representative=True,
+        ),
+        "",
+        r"\begin{minipage}{0.98\textwidth}\scriptsize",
+        r"\vspace{2pt}",
+        (
+            "W/F/E/U denote warning, failure, expected-fraud-signal, and "
+            "unjustified-failure counts, respectively. Unless marked ``targeted,'' "
+            "rows were not directly targeted by calibration. The rendered panels "
+            "include every warning, failure, and expected fraud signal, followed by "
+            "predeclared clean/injected representatives for strict clinical "
+            "consistency, directly calibrated external aggregates, indirectly "
+            "constrained external aggregates, and synthetic-only longitudinal "
+            "diagnostics. The complete source CSV retains all 300 rows with reference "
+            "sources, interpretations, thresholds, numerators, denominators, and "
+            "targeting roles. INFO rows without thresholds are descriptive; they are "
+            "neither passes nor held-out validation."
+        ),
+        r"\end{minipage}",
+        r"\end{table*}",
+        "",
+    ]
+    return "\n".join(lines)
 
 
 def _tex_model(frame: pd.DataFrame) -> str:
@@ -3448,7 +3674,7 @@ def _tex_model(frame: pd.DataFrame) -> str:
         for _, row in frame.iterrows()
     ]
     return _table_environment(
-        caption="Development nested-temporal model comparison and separate untouched final-test result.",
+        caption="Development nested-temporal model comparison and separate r12 final-test result.",
         label="tab:model_comparison",
         headers=[
             "Evaluation phase",
@@ -3464,8 +3690,10 @@ def _tex_model(frame: pd.DataFrame) -> str:
         rows=rows,
         alignment="llrrrrrrr",
         notes=(
-            "Development rows report outer-fold summaries. The final row is evaluated once after model, "
-            "calibration, and operating threshold are frozen; its bootstrap PR AUC interval is retained in the source CSV."
+            "Development rows report outer-fold summaries. The r12 final row was evaluated after model, "
+            "calibration, and operating threshold were frozen and was excluded from r12 selection; its "
+            "bootstrap PR AUC interval is retained in the source CSV. The run-scoped access ledger does "
+            "not establish campaign-wide non-access."
         ),
     )
 
@@ -3507,7 +3735,8 @@ def _tex_operational(frame: pd.DataFrame) -> str:
         alignment="llrrrrrr",
         notes=(
             "Threshold derivation uses the pre-final calibration interval. Review budgets are predeclared and "
-            "reported on the untouched final interval with deterministic score ties."
+            "reported on the r12 final interval, which was excluded from r12 policy fitting, with deterministic "
+            "score ties."
         ),
     )
 
@@ -3548,7 +3777,7 @@ def _tex_mechanism(frame: pd.DataFrame) -> str:
         rows=rows,
         alignment="llrrrrrrr",
         notes=(
-            "Mechanism rows use the untouched final interval and are not used for model selection. Unseen-mechanism "
+            "Mechanism rows use the r12 final interval and were not used for r12 model selection. Unseen-mechanism "
             "and full subtype results remain in the source CSV; challenge rows use a declared development fold."
         ),
     )
@@ -3569,7 +3798,10 @@ def _tex_sensitivity(frame: pd.DataFrame) -> str:
         for _, row in frame.iterrows()
     ]
     return _table_environment(
-        caption="Ten-scenario robustness, sensitivity, legacy, and marginal-generator results.",
+        caption=(
+            "Ten-scenario robustness, sensitivity, legacy, and clinically stratified "
+            "provider-permutation results."
+        ),
         label="tab:sensitivity",
         headers=[
             "Scenario",
@@ -3586,9 +3818,9 @@ def _tex_sensitivity(frame: pd.DataFrame) -> str:
         notes=(
             "Requested mutation-event rate and realized unique labeled-claim prevalence use different explicit "
             "denominators. The nine ordinary scenarios are fresh, isolated "
-            "50,000-patient/150,000-episode runs; the marginal-independent comparator is a separately "
-            "executed permutation derived from and cryptographically bound to the primary-seed-202604 "
-            "clean source."
+            "50,000-patient/150,000-episode runs; the comparator is a separately executed clinically "
+            "stratified provider permutation derived from and cryptographically bound to the "
+            "primary-seed-202604 clean source, not a fully independent simpler generator."
         ),
     )
 
@@ -3787,7 +4019,8 @@ def _figure_builds(context: RunContext) -> list[FigureBuild]:
             "Corrected benchmark evidence pipeline",
             (
                 "End-to-end v12 evidence pipeline. Counts are read from the checkpointed primary generation, "
-                "validation, and frozen-model manifests; the final interval is evaluated once."
+                "validation, and frozen-model manifests; each r12 final interval has one post-freeze access "
+                "within its isolated execution."
             ),
             _build_pipeline_source(context),
             primary,
@@ -3814,8 +4047,9 @@ def _figure_builds(context: RunContext) -> list[FigureBuild]:
             "Fig3_top1pct_amount",
             "Operational amount recovery at a fixed review budget",
             (
-                "Injected amount recovered at the predeclared top-1% review budget on the untouched final "
-                "temporal interval for the selected model, its amount-blind counterpart, and an auditable rule comparator."
+                "Injected amount recovered at the predeclared top-1% review budget on the r12 final temporal "
+                "interval, which was excluded from r12 model selection, for the selected model, its "
+                "amount-blind counterpart, and an auditable rule comparator."
             ),
             _build_top1_amount_source(context),
             primary,
@@ -3839,7 +4073,7 @@ def _figure_builds(context: RunContext) -> list[FigureBuild]:
             "Fig5_permutation_importance",
             "Repeated permutation importance",
             (
-                "Top raw feature families by PR AUC decrease under five repeated permutations on the untouched "
+                "Top raw feature families by PR AUC decrease under five repeated permutations on the r12 "
                 "final temporal interval; error bars are repeat standard deviations."
             ),
             _build_permutation_source(context),
@@ -3868,7 +4102,7 @@ def _figure_builds(context: RunContext) -> list[FigureBuild]:
             "Final-interval calibration",
             (
                 "Reliability curve for probabilities calibrated on the pre-final calibration interval and "
-                "evaluated on the untouched final temporal interval. Marker area is proportional to bin count."
+                "evaluated on the r12 final temporal interval. Marker area is proportional to bin count."
             ),
             _build_calibration_source(context),
             primary,

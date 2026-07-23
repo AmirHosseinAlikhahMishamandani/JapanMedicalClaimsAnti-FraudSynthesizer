@@ -28,10 +28,10 @@ The corrected workflow is built around these invariants:
 - Amount deltas are recomputed from clean and injected counterfactual claim totals and reconciled independently of the label amount.
 - Historical features use strictly earlier dates. Claims on the same date do not update one another’s history.
 - Graph features are derived from prior-only bipartite and projected graphs. PageRank, betweenness, clustering, connected-component identifiers, and component density are calculated graph quantities; the bridge/collusion score remains explicitly described as a heuristic.
-- The final temporal interval is isolated before candidate training. Development nested cross-validation selects the model and hyperparameters; a preceding interval fits calibration and thresholds; the frozen policy is written before one audited final-test access.
+- Within each r12 execution, the final temporal interval is isolated before candidate training. Development nested cross-validation selects the model and hyperparameters; a preceding interval fits calibration and thresholds; the frozen policy is written before one audited post-freeze access. Deterministic versions of the same seeded intervals were examined in earlier diagnostic campaigns, so this is run-scoped isolation, not a campaign-wide never-seen holdout.
 - The primary estimand permits recurring providers across time but excludes raw entity IDs from predictors; provider and patient overlap is measured without target labels and is not used for model selection.
 - Ties in claim ranking are resolved with stable claim IDs.
-- Generalization challenges and feature ablations are development-only. They do not influence the untouched final interval.
+- Generalization challenges and feature ablations are development-only. They do not influence the r12 final evaluation within the isolated execution.
 - Multi-seed summaries require five independent, complete generation-and-model runs. Model bootstrap resampling is not a substitute for generation seeds.
 - Failed or partial stages are retained as auditable failures and are not silently treated as completed results.
 
@@ -362,7 +362,7 @@ The comparator function alone does not inject fraud or train models. The `margin
 
 `japan_claims_anti_fraud.experiments.revision_orchestrator` provides atomic stage publication, SHA-256 checkpoints, resume validation, failure retention, isolated scenario directories, and a free-disk guard. `primary_seed_scenarios()` declares five 50,000-patient/150,000-episode scenarios with seeds 202604–202608. `sensitivity_scenarios()` declares the 1%, 5%, and harder-composition scenarios.
 
-The executable revision runner wires generation, feature construction, frozen modeling, report rendering, and manuscript readiness into those APIs. It runs the five primary seeds, 1% and 5% rate sensitivities, the harder composition, the legacy-compatible diagnostic, and the marginal-generator comparator by default:
+The executable revision runner wires generation, feature construction, frozen modeling, report rendering, and manuscript readiness into those APIs. It runs the five primary seeds, 1% and 5% rate sensitivities, the harder composition, the legacy-compatible diagnostic, and the clinically stratified provider-permutation comparator by default. Legacy API and scenario names containing `marginal` are retained for execution provenance; the comparator is not an independently sampled marginal generator:
 
 ```bash
 python scripts/run_revision_experiments.py \
@@ -473,7 +473,7 @@ python scripts/check_release_zip.py revision_release/jclaims-v12.zip
 
 Automated filename/path checks do not inspect scientific validity, licensing, secrets, or confidential content. A human must review the allowlist and final archive contents before public release.
 
-The conservative builder rejects `data/`, `outputs/`, and core generated patient/claim-table filenames. The example is therefore a code/config/test package, not a standalone data bundle. Reproduction starts from the recorded code commit and obtains only permitted public reference assets through their documented provenance locations, with the recorded checksums verified locally. Reference masters or selected aggregate result tables require a separately reviewed release policy, provenance/licensing check, and safe destination names.
+The conservative builder rejects `data/`, `outputs/`, and core generated patient/claim-table filenames. The example is therefore a code/config/test package, not a standalone data bundle. Reproduction starts from the recorded code commit and may obtain only public reference assets whose exact source, version, acquisition terms, and redistribution rights have been cleared, with recorded checksums verified locally. [Data sources and rights](docs/DATA_SOURCES_AND_RIGHTS.md) records the present gaps; acquisition and redistribution remain blocked where those fields are unresolved. Reference masters or selected aggregate result tables require a separately reviewed release policy, provenance/licensing check, and safe destination names.
 
 ## Repository hygiene
 
@@ -493,7 +493,7 @@ Do not commit `outputs/`, `data/synthetic/`, local revision workspaces, compiled
 - Aggregate-reference agreement does not establish realistic high-dimensional dependencies.
 - Directly targeted reference dimensions are calibration evidence, not held-out validation.
 - Small-cell, k-anonymity, and source-linkage diagnostics are governance checks, not differential privacy or a guarantee against re-identification.
-- Provider de-linking and the marginal comparator reduce specified source/relational linkages but cannot prove the absence of every linkage attack.
+- Provider de-linking and the clinically stratified provider-permutation comparator reduce specified source/relational linkages but cannot prove the absence of every linkage attack.
 - Operational threshold costs are declared scenario assumptions, not measured investigation costs.
 - A single seed, a smoke run, or a successful unit test cannot support multi-seed manuscript claims.
 
@@ -507,4 +507,4 @@ Appropriate uses include synthetic benchmark development, software validation, c
 python main.py --patients 1000 --episodes 2000
 ```
 
-Use `jclaims` plus checked-in configs for auditable experiments. Additional operational documentation is available in `docs/RUNBOOK.md`, `docs/ARCHITECTURE_AND_ML_PROCESS.md`, `docs/data_inventory.csv`, and `docs/schema_inventory.csv`. Where those older documents conflict with the v12 scientific contract above, the executable config, manifests, reconciliation artifacts, and frozen-policy evidence are authoritative.
+Use `jclaims` plus checked-in configs for auditable experiments. Additional operational documentation is available in `docs/RUNBOOK.md`, `docs/ARCHITECTURE_AND_ML_PROCESS.md`, `docs/DATA_SOURCES_AND_RIGHTS.md`, `docs/data_inventory.csv`, and `docs/schema_inventory.csv`. The two checked-in inventories describe repository reference inputs only; they intentionally exclude generated tables. Exact clean and injected manuscript-run counts and hashes are recorded in each scenario's `clean_row_inventory.json` and `injected_row_inventory.json`. The executable config, run-bound manifests, reconciliation artifacts, and frozen-policy evidence are authoritative for manuscript results.

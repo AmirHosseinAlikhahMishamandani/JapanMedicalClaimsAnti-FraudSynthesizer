@@ -1,0 +1,32 @@
+# Normalize repository-authored text for stable diffs and generated hashes.
+* text=auto eol=lf
+*.py text eol=lf
+*.md text eol=lf
+*.toml text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
+*.json text eol=lf
+*.tex text eol=lf
+*.bib text eol=lf
+*.sh text eol=lf
+*.csv text eol=lf
+
+# Preserve imported reference CSV bytes (including any UTF-8 BOM) as supplied.
+data/*.csv -text !eol
+data/dpc_sheets/*.csv -text !eol
+data/ndb_open_data_10/*/*.csv -text !eol
+
+# Binary artifacts must never be line-ending normalized.
+*.pdf binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.zip binary
+*.gz binary
+*.parquet binary
+*.pkl binary
+*.joblib binary
+*.npy binary
+*.npz binary
+*.xlsx binary
+*.docx binary
