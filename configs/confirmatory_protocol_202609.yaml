@@ -1,0 +1,84 @@
+schema_version: "confirmatory-holdout-protocol-v1"
+protocol_id: "jdsa-404d6841-confirmatory-202609"
+
+scenario:
+  scenario_id: "confirmatory_seed_202609"
+  evidence_role: "independent_precommitted_confirmatory"
+  pooling_policy: "excluded_from_primary_multiseed_aggregate"
+  seed: 202609
+  n_patients: 50000
+  n_episodes: 150000
+  requested_mutation_event_rate: 0.03
+  composition_id: "equal_allocation"
+  generator_mode: "corrected_primary"
+
+bound_inputs:
+  generation_config: "configs/manuscript_generation_v12.yaml"
+  fraud_config: "configs/manuscript_fraud_v12.yaml"
+  validation_config: "configs/validation_config_v12.yaml"
+  ml_config: "configs/ml_manuscript_v12.yaml"
+  experiment_runner: "scripts/run_revision_experiments.py"
+  rule: "The launcher records SHA-256 for every bound input and the clean Git commit before generation."
+
+execution:
+  output_root_policy: "brand_new_absent_directory"
+  scenario_selection_policy: "confirmatory_must_be_the_only_selected_scenario"
+  resume_policy: "disabled_for_initial_execution"
+  inspection_policy: "no_intermediate_or_final_period_artifact_inspection_until_scenario_completion"
+  novelty_check: "no_existing_scenario_manifest_with_scenario_seed_202609"
+  novelty_scope: "complete scenario seed and same-role streams; numeric offset seeds may have occurred in other roles"
+  failure_after_final_access_reservation: "no_retry_and_report_reserved_or_failed_status"
+
+temporal_protocol:
+  protocol_version: "v12_frozen_temporal"
+  split_strategy: "temporal"
+  final_test_fraction: 0.20
+  calibration_fraction: 0.20
+  embargo_days: 30
+  outer_strategy: "temporal_blocked"
+  outer_folds: 5
+  inner_strategy: "temporal_blocked"
+  inner_folds: 3
+  inner_trials: 20
+  model_selection_objective: "fraud_amount_recovered_at_1pct"
+  calibration_method: "platt"
+  threshold_strategy: "cost_sensitive"
+  stable_tie_breaker: "claim_id"
+  final_test_access_limit: 1
+
+endpoints:
+  primary:
+    - "pr_auc"
+  secondary:
+    - "pr_auc_percentile_bootstrap_95pct_interval"
+    - "roc_auc"
+    - "brier_score"
+    - "expected_calibration_error"
+    - "precision_at_1pct"
+    - "recall_at_1pct"
+    - "fraud_amount_recovered_at_1pct"
+    - "cost_sensitive_threshold_precision"
+    - "cost_sensitive_threshold_recall"
+    - "cost_sensitive_threshold_false_positives"
+    - "cost_sensitive_threshold_fraud_amount_recovered_yen"
+  predeclared_supporting_outputs:
+    - "development_model_comparison"
+    - "top_k_review_budget_curve"
+    - "calibration_curve"
+    - "model_feature_importance"
+    - "permutation_importance"
+    - "per_mechanism_metrics"
+    - "amount_blind_metrics"
+    - "amount_matched_metrics"
+    - "development_feature_ablation"
+  success_threshold: "none; report the result regardless of direction or magnitude"
+
+reporting:
+  pooling_policy: "do_not_add_to_the_five_seed_primary_mean_or_ten_scenario_sensitivity_table"
+  principal_result_scope: "precommitted_new_seed_single_access_final_interval"
+  historical_r12_scope: "diagnostic_supporting_evidence_with_prior_campaign_access"
+  limitations:
+    - "internal synthetic confirmation, not real-claims or external validation"
+    - "single newly generated scenario does not characterize all generator uncertainty"
+    - "the access audit controls model-code access and records process attestations; it is not cryptographic proof of human blinding"
+    - "recurring patients and providers remain permitted across temporal partitions"

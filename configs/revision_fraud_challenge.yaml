@@ -1,0 +1,40 @@
+schema_version: "2.0"
+enabled: true
+experiment_mode: manuscript
+target_fraud_rate: 0.03
+target_requested_mutation_event_rate: 0.03
+allocation_basis: clean_claim_count
+requested_unit_definition: mutation_event
+fraud_difficulty_scenario: harder_challenge
+require_clinical_compatibility: true
+upcoding_max_amount_multiplier: 1.5
+drug_overprescribing_max_amount_multiplier: 1.75
+near_duplicate_max_amount_multiplier: 1.25
+near_duplicate_quantity_perturbation_probability: 0.10
+overuse_peer_rate_multiplier: 1.10
+overuse_max_tests_per_claim: 1
+fraud_type_weights:
+  duplicate_billing: 0.5
+  duplicate_near_claim: 3.0
+  upcoding: 1.0
+  excessive_testing: 3.0
+  drug_overprescribing: 3.0
+  dpc_severity_upcoding: 1.0
+  phantom_billing: 0.5
+  unbundling: 1.0
+  provider_collusion: 4.0
+minimum_fraud_labels: 1000
+minimum_fraud_labels_per_type: 100
+fraud_types:
+  - duplicate_billing
+  - duplicate_near_claim
+  - upcoding
+  - excessive_testing
+  - drug_overprescribing
+  - dpc_severity_upcoding
+  - phantom_billing
+  - unbundling
+  - provider_collusion
+max_mutations_per_claim: 1
+allow_multi_fraud_claims: false
+seed: 3030

@@ -551,7 +551,7 @@ test_no_repository_hygiene_artifacts_present
 Fix:
 
 ```bash
-deactivate 2>/dev/null || true
+deactivate || true
 rm -rf .venv
 ```
 

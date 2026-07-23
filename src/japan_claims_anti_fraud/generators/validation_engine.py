@@ -106,7 +106,7 @@ class ValidationEngine:
                 }
             )
 
-        patients, providers, specs, episodes, claims = t["patients"], t["providers"], t["provider_specialties"], t["episodes"], t["claims"]
+        patients, providers, episodes, claims = t["patients"], t["providers"], t["episodes"], t["claims"]
         diagnoses, procedures, drugs, dpc = t["claim_diagnoses"], t["claim_procedures"], t["claim_drugs"], t["claim_dpc"]
 
         primary_keys = {

@@ -21,6 +21,12 @@ CORE_MODELS = [
 
 OPTIONAL_MODELS = ["XGBoost", "LightGBM", "CatBoost"]
 
+# A dense float64 design matrix above this limit is already about 400 MB before
+# the estimator allocates working memory.  The guard is evaluated from the
+# development frame before fitting, so a production run fails with a precise
+# explanation instead of being killed while materialising one-hot columns.
+MAX_DENSE_PREPROCESSING_CELLS = 50_000_000
+
 
 class IsolationForestProbabilityAdapter:
     """Expose IsolationForest anomaly scores through a classifier-like API."""
@@ -149,13 +155,77 @@ def get_model(name: str, random_seed: int = 42):
     raise ValueError(f"Unknown model name: {name}")
 
 
-def make_tabular_pipeline(model, X: pd.DataFrame):
-    """Wrap a real estimator in preprocessing suitable for mixed-type marts."""
+def preprocessing_plan(
+    model,
+    X: pd.DataFrame,
+    *,
+    max_dense_cells: int = MAX_DENSE_PREPROCESSING_CELLS,
+) -> dict[str, object]:
+    """Return and enforce the bounded preprocessing plan for an estimator."""
+
+    categorical_columns = [
+        column
+        for column in X.columns
+        if X[column].dtype == object
+        or str(X[column].dtype).startswith("string")
+        or str(X[column].dtype).startswith("category")
+    ]
+    numeric_columns = [column for column in X.columns if column not in categorical_columns]
+    model_class = model.__class__.__name__
+    ordinal_dense = model_class in {"GaussianNB", "HistGradientBoostingClassifier"}
+    if ordinal_dense:
+        strategy = "bounded_ordinal_dense"
+        output_format = "dense_float64"
+        estimated_output_features = len(numeric_columns) + len(categorical_columns)
+        estimated_dense_cells = int(len(X) * estimated_output_features)
+    else:
+        strategy = "sparse_one_hot"
+        output_format = "sparse_csr" if categorical_columns else "dense_numeric_only"
+        estimated_output_features = len(numeric_columns) + sum(
+            max(int(X[column].nunique(dropna=True)), 1) for column in categorical_columns
+        )
+        estimated_dense_cells = (
+            0 if categorical_columns else int(len(X) * len(numeric_columns))
+        )
+    guard_status = (
+        "PASS"
+        if estimated_dense_cells <= int(max_dense_cells)
+        else "FAIL_PREDICTED_DENSE_ALLOCATION"
+    )
+    plan = {
+        "model_class": model_class,
+        "strategy": strategy,
+        "output_format": output_format,
+        "input_row_count": int(len(X)),
+        "input_feature_count": int(len(X.columns)),
+        "numeric_feature_count": int(len(numeric_columns)),
+        "categorical_feature_count": int(len(categorical_columns)),
+        "estimated_output_feature_count": int(estimated_output_features),
+        "estimated_dense_cells": int(estimated_dense_cells),
+        "maximum_dense_cells": int(max_dense_cells),
+        "guard_status": guard_status,
+    }
+    if guard_status != "PASS":
+        raise MemoryError(
+            "Preprocessing would materialise "
+            f"{estimated_dense_cells:,} dense cells for {model_class}, exceeding the "
+            f"predeclared limit of {int(max_dense_cells):,}."
+        )
+    return plan
+
+
+def make_tabular_pipeline(
+    model,
+    X: pd.DataFrame,
+    *,
+    max_dense_cells: int = MAX_DENSE_PREPROCESSING_CELLS,
+):
+    """Wrap a real estimator in bounded preprocessing for mixed-type marts."""
 
     from sklearn.compose import ColumnTransformer
     from sklearn.impute import SimpleImputer
     from sklearn.pipeline import Pipeline
-    from sklearn.preprocessing import OneHotEncoder, StandardScaler
+    from sklearn.preprocessing import OneHotEncoder, OrdinalEncoder, StandardScaler
 
     categorical_columns = [
         column
@@ -164,21 +234,42 @@ def make_tabular_pipeline(model, X: pd.DataFrame):
     ]
     numeric_columns = [column for column in X.columns if column not in categorical_columns]
 
-    encoder_kwargs = {"handle_unknown": "ignore"}
-    if "sparse_output" in inspect.signature(OneHotEncoder).parameters:
-        encoder_kwargs["sparse_output"] = False
+    plan = preprocessing_plan(model, X, max_dense_cells=max_dense_cells)
+    ordinal_dense = plan["strategy"] == "bounded_ordinal_dense"
+    if ordinal_dense:
+        categorical_encoder = OrdinalEncoder(
+            handle_unknown="use_encoded_value",
+            unknown_value=-1,
+            dtype=np.float64,
+        )
     else:
-        encoder_kwargs["sparse"] = False
+        encoder_kwargs = {"handle_unknown": "ignore"}
+        if "sparse_output" in inspect.signature(OneHotEncoder).parameters:
+            encoder_kwargs["sparse_output"] = True
+        else:
+            encoder_kwargs["sparse"] = True
+        categorical_encoder = OneHotEncoder(**encoder_kwargs)
 
     preprocessor = ColumnTransformer(
         transformers=[
             ("num", Pipeline([("imputer", SimpleImputer(strategy="median")), ("scaler", StandardScaler())]), numeric_columns),
-            ("cat", Pipeline([("imputer", SimpleImputer(strategy="most_frequent")), ("onehot", OneHotEncoder(**encoder_kwargs))]), categorical_columns),
+            (
+                "cat",
+                Pipeline(
+                    [
+                        ("imputer", SimpleImputer(strategy="most_frequent")),
+                        ("encoder", categorical_encoder),
+                    ]
+                ),
+                categorical_columns,
+            ),
         ],
         remainder="drop",
-        sparse_threshold=0.0,
+        sparse_threshold=0.0 if ordinal_dense else 1.0,
     )
-    return Pipeline([("preprocess", preprocessor), ("model", model)])
+    pipeline = Pipeline([("preprocess", preprocessor), ("model", model)])
+    pipeline.preprocessing_plan_ = plan
+    return pipeline
 
 
 def available_models(include_optional: bool = True) -> list[str]:

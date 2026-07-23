@@ -1,9 +1,12 @@
-"""Prior-only provider-patient graph features.
+"""Prior-only provider-patient and projected-provider graph features.
 
 The feature engine keeps a temporal bipartite graph of patient-provider claim
 relationships. Features for claims on date ``t`` are computed from edges with
 ``claim_date < t`` and the graph is updated only after all same-day claims have
-been scored.
+been scored. Expensive named projected-graph algorithms use deterministic,
+lagged calendar-month snapshots. Consequently, every named metric is an actual
+graph metric and never a degree-based surrogate, while remaining tractable for
+the manuscript-scale one-year benchmark.
 """
 
 from __future__ import annotations
@@ -16,6 +19,10 @@ import numpy as np
 import pandas as pd
 
 
+GRAPH_SNAPSHOT_CADENCE = "lagged_calendar_month"
+MAX_BETWEENNESS_PIVOTS = 64
+
+
 GRAPH_FEATURE_COLUMNS = [
     "provider_degree_prior",
     "patient_degree_prior",
@@ -23,6 +30,7 @@ GRAPH_FEATURE_COLUMNS = [
     "provider_pagerank_prior",
     "provider_betweenness_prior",
     "provider_clustering_projected_prior",
+    "max_shared_patient_edge_weight_prior",
     "shared_patient_count_with_peer_providers_prior",
     "provider_community_id_prior",
     "community_density_prior",
@@ -89,8 +97,21 @@ def add_prior_graph_features(df: pd.DataFrame, edges: pd.DataFrame | None = None
     work = work.sort_values(["_claim_date_ts", "claim_id"]).copy()
 
     state = _GraphState()
-    prior_claim_count = 0
+    snapshot_key: tuple[int, int] | None = None
+    snapshot_metrics: dict[str, dict[str, float]] = {}
     for _, same_day in work.groupby(work["_claim_date_ts"].dt.date, sort=True, dropna=False):
+        first_date = same_day["_claim_date_ts"].iloc[0]
+        current_snapshot_key = (
+            (int(first_date.year), int(first_date.month))
+            if pd.notna(first_date)
+            else None
+        )
+        if current_snapshot_key != snapshot_key:
+            # State contains only dates strictly earlier than this day's batch.
+            # Recomputing once per calendar month bounds the cost of PageRank
+            # and betweenness while keeping every snapshot prior-only.
+            snapshot_metrics = _provider_projection_metrics(state.projected_adjacency)
+            snapshot_key = current_snapshot_key
         updates: list[tuple[str, str, pd.Timestamp, float]] = []
         for idx, row in same_day.iterrows():
             pos = int(row_position.loc[idx])
@@ -107,12 +128,13 @@ def add_prior_graph_features(df: pd.DataFrame, edges: pd.DataFrame | None = None
             edge_age = 0 if first_seen is None or pd.isna(claim_date) else max(int((claim_date - first_seen).days), 0)
             provider_neighbors = state.projected_adjacency.get(provider_id, {})
             shared_max = max(provider_neighbors.values(), default=0)
-            projected_degree = len(provider_neighbors)
-            pagerank = float((weighted_degree + provider_degree) / max(prior_claim_count + 1, 1))
-            betweenness = float(log1p(shared_max) * log1p(projected_degree))
-            clustering = float(min(shared_max / max(weighted_degree, 1), 1.0)) if weighted_degree else 0.0
-            community = float(projected_degree) if provider_degree else -1.0
-            density = float(projected_degree / max(projected_degree + provider_degree, 1))
+            graph_metrics = snapshot_metrics.get(provider_id, {})
+            projected_degree = int(graph_metrics.get("degree", 0.0))
+            pagerank = float(graph_metrics.get("pagerank", 0.0))
+            betweenness = float(graph_metrics.get("betweenness", 0.0))
+            clustering = float(graph_metrics.get("clustering", 0.0))
+            community = float(graph_metrics.get("community", -1.0))
+            density = float(graph_metrics.get("community_density", 0.0))
             bridge = float(betweenness * (1.0 - clustering) * log1p(shared_max + provider_degree))
             distance = float(distance_by_pair.get(f"{patient_id}|{provider_id}", 0.0))
 
@@ -123,6 +145,9 @@ def add_prior_graph_features(df: pd.DataFrame, edges: pd.DataFrame | None = None
                 "provider_pagerank_prior": pagerank,
                 "provider_betweenness_prior": betweenness,
                 "provider_clustering_projected_prior": clustering,
+                "max_shared_patient_edge_weight_prior": int(shared_max),
+                # Backward-compatible ambiguous alias; feature policy excludes
+                # it in favor of max_shared_patient_edge_weight_prior.
                 "shared_patient_count_with_peer_providers_prior": int(shared_max),
                 "provider_community_id_prior": community,
                 "community_density_prior": density,
@@ -134,7 +159,7 @@ def add_prior_graph_features(df: pd.DataFrame, edges: pd.DataFrame | None = None
                 "provider_patient_degree": provider_degree,
                 "patient_provider_distance_proxy": distance,
                 "shared_patient_cluster_score": shared_max / max(provider_degree, 1),
-                "provider_graph_degree": provider_degree,
+                "provider_graph_degree": projected_degree,
                 "provider_graph_betweenness": betweenness,
                 "provider_graph_clustering_coefficient": clustering,
                 "provider_collusion_score": bridge,
@@ -146,7 +171,6 @@ def add_prior_graph_features(df: pd.DataFrame, edges: pd.DataFrame | None = None
 
         for patient_id, provider_id, claim_date, points in updates:
             state.update_claim(patient_id, provider_id, claim_date, points)
-        prior_claim_count += len(updates)
 
     for column, values in feature_values.items():
         out[column] = values
@@ -178,6 +202,7 @@ def _provider_projection_metrics(adjacency: dict[str, dict[str, int]]) -> dict[s
     clustering = {node: _clustering(adjacency, node) for node in nodes}
     return {
         node: {
+            "degree": float(len(adjacency.get(node, {}))),
             "pagerank": pagerank.get(node, 0.0),
             "betweenness": betweenness.get(node, 0.0),
             "clustering": clustering.get(node, 0.0),
@@ -217,7 +242,7 @@ def _component_density(adjacency: dict[str, dict[str, int]], component: list[str
     return float(edge_count / (n * (n - 1) / 2))
 
 
-def _pagerank(adjacency: dict[str, dict[str, int]], nodes: list[str], damping: float = 0.85, iterations: int = 30) -> dict[str, float]:
+def _pagerank(adjacency: dict[str, dict[str, int]], nodes: list[str], damping: float = 0.85, iterations: int = 50) -> dict[str, float]:
     n = len(nodes)
     if n == 0:
         return {}
@@ -242,7 +267,13 @@ def _pagerank(adjacency: dict[str, dict[str, int]], nodes: list[str], damping: f
 def _betweenness(adjacency: dict[str, dict[str, int]], nodes: list[str]) -> dict[str, float]:
     if len(nodes) <= 2:
         return {node: 0.0 for node in nodes}
-    pivots = nodes if len(nodes) <= 120 else nodes[:: max(1, len(nodes) // 120)]
+    if len(nodes) <= MAX_BETWEENNESS_PIVOTS:
+        pivots = nodes
+    else:
+        # Evenly spaced, deterministic source sampling.  The final scaling
+        # expands the sampled Brandes sum to the full node population.
+        positions = np.linspace(0, len(nodes) - 1, num=MAX_BETWEENNESS_PIVOTS, dtype=int)
+        pivots = [nodes[int(position)] for position in positions]
     bet = {node: 0.0 for node in nodes}
     for source in pivots:
         stack: list[str] = []
@@ -289,4 +320,4 @@ def _clustering(adjacency: dict[str, dict[str, int]], node: str) -> float:
     return float((links / 2) / (degree * (degree - 1) / 2))
 
 
-__all__ = ["GRAPH_FEATURE_COLUMNS", "add_prior_graph_features"]
+__all__ = ["GRAPH_FEATURE_COLUMNS", "GRAPH_SNAPSHOT_CADENCE", "add_prior_graph_features"]

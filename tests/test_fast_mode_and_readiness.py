@@ -3,6 +3,7 @@ import json
 import time
 
 import pandas as pd
+import pytest
 
 from japan_claims_anti_fraud.config import GenerationConfig, TEST_PROFILES
 from japan_claims_anti_fraud.ml.acceptance import model_beats_dummy_rule
@@ -14,6 +15,7 @@ from japan_claims_anti_fraud.validation.readiness import build_readiness_report
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
+@pytest.mark.requires_reference_data
 def test_tiny_pipeline_under_30_seconds(tmp_path):
     started = time.monotonic()
     out = run_pipeline(
@@ -32,6 +34,23 @@ def test_tiny_pipeline_under_30_seconds(tmp_path):
     assert time.monotonic() - started < 30
     assert not list(out.glob("*.parquet"))
     assert (out / "validation_report_v2.csv").exists()
+    assert (out / "validation_clean" / "validation_report_v2.json").exists()
+    assert (out / "validation_injected" / "validation_report_v2.json").exists()
+    assert json.loads(
+        (out / "validation_clean" / "validation_report_v2.json").read_text(encoding="utf-8")
+    )["dataset_kind"] == "clean"
+    assert json.loads(
+        (out / "validation_injected" / "validation_report_v2.json").read_text(encoding="utf-8")
+    )["dataset_kind"] == "fraud_injected"
+    for name in [
+        "provider_linkage_diagnostics.csv",
+        "provider_linkage_manifest.json",
+        "procedure_simulation_assumptions.json",
+        "drug_simulation_assumptions.json",
+    ]:
+        assert (out / name).exists()
+        assert (out / "clean" / name).exists()
+        assert (out / "fraud_injected" / name).exists()
     performance = json.loads((out / "performance_report.json").read_text(encoding="utf-8"))
     assert performance["gate_status"] in {"PASS", "REPORT_ONLY"}
     assert performance["stages"]
@@ -53,6 +72,7 @@ def test_quality_checks_use_tiny_profile_by_default():
     assert "write_parquet=False" in text
 
 
+@pytest.mark.requires_reference_data
 def test_reference_tables_cached_across_test_fixture():
     clear_reference_cache()
     path = PROJECT_ROOT / "data" / "medical_action_master.csv"

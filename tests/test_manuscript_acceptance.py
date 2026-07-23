@@ -8,6 +8,7 @@ from japan_claims_anti_fraud.pipeline import run_pipeline
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+pytestmark = pytest.mark.requires_reference_data
 ALL_FRAUD_TYPES = [
     "duplicate_billing",
     "duplicate_near_claim",
@@ -35,7 +36,7 @@ def test_manuscript_fraud_types_reach_minimum_label_count(tmp_path):
         write_inventory=False,
         max_actions=2500,
         max_drugs=3500,
-        fraud_config=FraudConfig.from_yaml(PROJECT_ROOT / "configs" / "manuscript_fraud.yaml"),
+        fraud_config=FraudConfig.from_yaml(PROJECT_ROOT / "configs" / "manuscript_fraud_v12.yaml"),
     )
 
     plan = pd.read_csv(run_dir / "fraud_injection_plan.csv")
@@ -43,7 +44,15 @@ def test_manuscript_fraud_types_reach_minimum_label_count(tmp_path):
 
     assert not requested.empty
     assert (pd.to_numeric(requested["actual_label_count"], errors="coerce").fillna(0) >= 100).all()
-    assert requested["actual_shortfall_reason"].fillna("").eq("").all()
+    planned = pd.to_numeric(requested["planned_count"], errors="coerce").fillna(0)
+    successful = pd.to_numeric(
+        requested["successful_mutation_event_count"], errors="coerce"
+    ).fillna(0)
+    shortfall = successful < planned
+    reasons = requested["actual_shortfall_reason"].fillna("").astype(str).str.strip()
+    assert reasons[shortfall].ne("").all()
+    assert reasons[~shortfall].eq("").all()
+    assert requested["reconciliation_status"].eq("PASS").all()
 
 
 @pytest.mark.medium

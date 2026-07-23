@@ -1,0 +1,50 @@
+protocol_version: "v12_frozen_temporal"
+target_col: "is_fraud"
+split_strategy: "temporal"
+experiment_mode: "manuscript"
+selection_objective: "fraud_amount_recovered_at_1pct"
+optional_model_policy: "fail"
+minimum_dataset_claims: 100000
+# Full generated-dataset fraud eligibility contract. FraudInjectionEngine enforces
+# these thresholds before the frozen ML protocol; ML does not reopen sealed final
+# labels to recompute them.
+minimum_fraud_labels: 1000
+minimum_fraud_labels_per_type: 100
+# Development-only eligibility gate, evaluated from the training/development
+# partition before model selection. It is deliberately scoped separately from the
+# full generated-dataset contract above.
+minimum_development_fraud_labels: 400
+minimum_development_fraud_labels_per_observed_mechanism: 40
+dummy_pr_auc_margin: 0.01
+final_test_fraction: 0.20
+calibration_fraction: 0.20
+provider_guard_mode: "identity_feature_exclusion"
+stable_id_col: "claim_id"
+calibration_method: "platt"
+threshold_strategy: "cost_sensitive"
+investigation_cost_yen: 1000.0
+false_positive_penalty_yen: 500.0
+final_test_access_limit: 1
+permutation_repeats: 5
+ablation_enabled: true
+ablation_outer_folds: 3
+models:
+  - DummyClassifier
+  - LogisticRegression
+  - RandomForest
+  - ExtraTrees
+  - HistGradientBoosting
+  - IsolationForest
+  - XGBoost
+  - LightGBM
+  - CatBoost
+cv:
+  enabled: true
+  outer_strategy: temporal_blocked
+  inner_strategy: temporal_blocked
+  group_col: ""
+  embargo_days: 30
+  outer_folds: 5
+  inner_folds: 3
+  inner_trials: 20
+  objective: "amount_recovered_at_1pct"

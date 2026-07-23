@@ -29,6 +29,7 @@ def test_generation_profiles_match_acceptance_contract():
     assert TEST_PROFILES["medium"] == {"n_patients": 2000, "n_episodes": 5000}
 
 
+@pytest.mark.requires_reference_data
 def test_same_seed_same_output_hashes(reproducible_runs):
     first, second, _ = reproducible_runs
     first_hashes = json.loads((first.output_dir / "file_hashes_data.json").read_text(encoding="utf-8"))
@@ -38,6 +39,7 @@ def test_same_seed_same_output_hashes(reproducible_runs):
     assert {name: first_hashes[name] for name in comparable} == {name: second_hashes[name] for name in comparable}
 
 
+@pytest.mark.requires_reference_data
 def test_different_seed_different_outputs(reproducible_runs):
     first, _, second = reproducible_runs
     first_patients = pd.read_csv(first.output_dir / "patients.csv")

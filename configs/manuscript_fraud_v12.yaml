@@ -1,0 +1,24 @@
+schema_version: "2.0"
+enabled: true
+experiment_mode: manuscript
+target_fraud_rate: 0.03
+target_requested_mutation_event_rate: 0.03
+allocation_basis: clean_claim_count
+requested_unit_definition: mutation_event
+fraud_difficulty_scenario: corrected_primary
+require_clinical_compatibility: true
+minimum_fraud_labels: 1000
+minimum_fraud_labels_per_type: 100
+fraud_types:
+  - duplicate_billing
+  - duplicate_near_claim
+  - upcoding
+  - excessive_testing
+  - drug_overprescribing
+  - dpc_severity_upcoding
+  - phantom_billing
+  - unbundling
+  - provider_collusion
+max_mutations_per_claim: 1
+allow_multi_fraud_claims: false
+seed: 3030

@@ -6,6 +6,7 @@ from pathlib import Path
 import json
 from functools import lru_cache
 
+import numpy as np
 import pandas as pd
 import yaml
 
@@ -37,6 +38,7 @@ def validate_clinical_plausibility(
         passed: bool,
         rows_failed: int = 0,
         severity: str = "high",
+        denominator: int | None = None,
         *,
         failed_rule_id: str = "",
         failed_rule_family: str = "",
@@ -53,6 +55,9 @@ def validate_clinical_plausibility(
         status = "PASS"
         if total_failed:
             status = "EXPECTED_FRAUD_SIGNAL" if unjustified_rows == 0 and expected_signal_rows > 0 else "FAIL"
+        evaluated = int(denominator if denominator is not None else max(total_failed, 0))
+        numerator = max(evaluated - int(unjustified_rows), 0)
+        pass_rate = float(numerator / evaluated) if evaluated else 1.0
         rows.append(
             {
                 "family": "clinical",
@@ -68,6 +73,17 @@ def validate_clinical_plausibility(
                 "failed_rule_family": failed_rule_family,
                 "failed_rows": int(rows_failed),
                 "example_rows": _examples_json(examples),
+                "evidence_class": "internal_clinical_rule_consistency",
+                "evidence_role": "software_validation",
+                "numerator": numerator,
+                "denominator": evaluated,
+                "metric_value": pass_rate,
+                "threshold": 1.0,
+                "interpretation": (
+                    "All evaluated clean rows must satisfy the rule; only violations explicitly "
+                    "allowed by the fraud policy may be reported as expected injected signals."
+                ),
+                "directly_targeted": False,
             }
         )
 
@@ -76,11 +92,70 @@ def validate_clinical_plausibility(
     normal_drugs = drugs.copy()
     normal_dpc = dpc.copy()
 
-    patient_context = patients[["patient_id", "age", "sex"]].copy() if {"patient_id", "age", "sex"}.issubset(patients.columns) else pd.DataFrame()
+    patient_columns = [
+        column
+        for column in ["patient_id", "age", "sex", "birth_year"]
+        if column in patients.columns
+    ]
+    patient_context = (
+        patients[patient_columns].copy()
+        if {"patient_id", "age", "sex"}.issubset(patient_columns)
+        else pd.DataFrame()
+    )
     dx = normal_diagnoses.merge(patient_context, on="patient_id", how="left") if not patient_context.empty else normal_diagnoses.copy()
-    code = dx.get("icd10_code", dx.get("diagnosis_code", pd.Series("", index=dx.index))).astype(str).str.upper()
-    age = pd.to_numeric(dx.get("age", 0), errors="coerce").fillna(0)
-    sex = dx.get("sex", pd.Series("", index=dx.index)).astype(str)
+    if {"claim_id", "patient_age_at_claim"}.issubset(claims.columns):
+        if claims["claim_id"].astype(str).duplicated().any():
+            raise ValueError("Clinical validation requires unique claim_id values.")
+        claim_columns = ["claim_id", "patient_age_at_claim"]
+        if "claim_date" in claims.columns:
+            claim_columns.append("claim_date")
+        claim_age_context = claims[claim_columns].rename(
+            columns={"patient_age_at_claim": "age_at_diagnosis"}
+        )
+        dx = dx.merge(claim_age_context, on="claim_id", how="left")
+        dx["age_at_diagnosis"] = pd.to_numeric(dx["age_at_diagnosis"], errors="coerce")
+    elif not strict_age and "age" in dx.columns:
+        dx["age_at_diagnosis"] = pd.to_numeric(dx["age"], errors="coerce")
+    else:
+        dx["age_at_diagnosis"] = pd.Series(np.nan, index=dx.index, dtype=float)
+    diagnosis_age = pd.to_numeric(dx["age_at_diagnosis"], errors="coerce")
+    age_context_fail = dx[diagnosis_age.isna() | (diagnosis_age < 0)]
+    if not strict_age:
+        age_context_fail = age_context_fail.head(0)
+    add(
+        "diagnosis age context completeness",
+        age_context_fail.empty,
+        len(age_context_fail),
+        denominator=len(dx),
+        failed_rule_id="diagnosis_age_context_required",
+        failed_rule_family="age_diagnosis",
+        examples=age_context_fail,
+        violation_id="age_diagnosis_context_missing",
+    )
+    temporal_age_fail = dx.head(0)
+    if {"claim_date", "birth_year"}.issubset(dx.columns):
+        service_year = pd.to_datetime(dx["claim_date"], errors="coerce").dt.year
+        birth_year = pd.to_numeric(dx["birth_year"], errors="coerce")
+        expected_age = service_year - birth_year
+        invalid_temporal_age = (
+            service_year.isna()
+            | birth_year.isna()
+            | diagnosis_age.isna()
+            | ~diagnosis_age.eq(expected_age)
+        )
+        temporal_age_fail = dx[invalid_temporal_age]
+    if not strict_age:
+        temporal_age_fail = temporal_age_fail.head(0)
+    add(
+        "claim age temporal consistency",
+        temporal_age_fail.empty,
+        len(temporal_age_fail),
+        denominator=len(dx) if {"claim_date", "birth_year"}.issubset(dx.columns) else 0,
+        failed_rule_id="claim_year_minus_birth_year",
+        failed_rule_family="age_context",
+        examples=temporal_age_fail,
+        violation_id="claim_age_temporal_inconsistency",
+    )
     age_fail = _age_rule_failures(dx, rules["icd_age_sex_constraints"])
     if not strict_age:
         age_fail = age_fail.head(0)
@@ -88,6 +163,7 @@ def validate_clinical_plausibility(
         "age-diagnosis compatibility",
         age_fail.empty,
         len(age_fail),
+        denominator=len(dx),
         failed_rule_id=_joined_rule_ids(age_fail),
         failed_rule_family="age_diagnosis",
         examples=age_fail,
@@ -98,6 +174,7 @@ def validate_clinical_plausibility(
         "sex-diagnosis compatibility",
         sex_fail.empty,
         len(sex_fail),
+        denominator=len(dx),
         failed_rule_id=_joined_rule_ids(sex_fail),
         failed_rule_family="sex_diagnosis",
         examples=sex_fail,
@@ -106,9 +183,14 @@ def validate_clinical_plausibility(
 
     if not procedures.empty and "care_setting" in procedures.columns and "procedure_category" in procedures.columns:
         bad_outpatient = (procedures["care_setting"].astype(str) == "outpatient") & (procedures["procedure_category"].astype(str) == "inpatient_base")
-        add("inpatient-only procedure not outpatient", not bad_outpatient.any(), int(bad_outpatient.sum()))
+        add(
+            "inpatient-only procedure not outpatient",
+            not bad_outpatient.any(),
+            int(bad_outpatient.sum()),
+            denominator=len(procedures),
+        )
     else:
-        add("inpatient-only procedure not outpatient", True, 0)
+        add("inpatient-only procedure not outpatient", True, 0, denominator=0)
 
     primary = normal_diagnoses[normal_diagnoses["diagnosis_role"].astype(str).str.upper() == "PRIMARY"] if "diagnosis_role" in normal_diagnoses.columns else pd.DataFrame()
     if not normal_dpc.empty and "mdc_code" in normal_dpc.columns and not primary.empty:
@@ -127,13 +209,14 @@ def validate_clinical_plausibility(
             "DPC-MDC-diagnosis compatibility",
             not bad_dpc.any(),
             int(bad_dpc.sum()),
+            denominator=len(dpc_ctx),
             failed_rule_id="dpc_mdc_icd_compatibility",
             failed_rule_family="dpc_mdc_icd",
             examples=dpc_ctx.loc[bad_dpc],
             violation_id="dpc_mdc_icd_compatibility",
         )
     else:
-        add("DPC-MDC-diagnosis compatibility", True, 0)
+        add("DPC-MDC-diagnosis compatibility", True, 0, denominator=0)
 
     if not normal_procedures.empty and not primary.empty:
         proc_ctx = normal_procedures.merge(primary[["claim_id", "icd10_code"]], on="claim_id", how="left")
@@ -145,6 +228,7 @@ def validate_clinical_plausibility(
             "diagnosis-procedure compatibility",
             not bad_proc.any(),
             int(bad_proc.sum()),
+            denominator=len(proc_ctx),
             failed_rule_id="diagnosis_procedure_compatibility",
             failed_rule_family="diagnosis_procedure",
             examples=proc_ctx.loc[bad_proc],
@@ -159,14 +243,15 @@ def validate_clinical_plausibility(
                 "provider-specialty-procedure compatibility",
                 not bad_specialty.any(),
                 int(bad_specialty.sum()),
+                denominator=len(proc_ctx),
                 failed_rule_id="provider_specialty_procedure_rules",
                 failed_rule_family="provider_specialty_procedure",
                 examples=proc_ctx.loc[bad_specialty],
                 violation_id="provider_specialty_procedure_compatibility",
             )
     else:
-        add("diagnosis-procedure compatibility", True, 0)
-        add("provider-specialty-procedure compatibility", True, 0)
+        add("diagnosis-procedure compatibility", True, 0, denominator=0)
+        add("provider-specialty-procedure compatibility", True, 0, denominator=0)
 
     if not normal_drugs.empty and not primary.empty:
         drug_ctx = normal_drugs.merge(primary[["claim_id", "icd10_code"]], on="claim_id", how="left")
@@ -178,13 +263,14 @@ def validate_clinical_plausibility(
             "diagnosis-drug compatibility",
             not bad_drug.any(),
             int(bad_drug.sum()),
+            denominator=len(drug_ctx),
             failed_rule_id="diagnosis_drug_compatibility",
             failed_rule_family="diagnosis_drug",
             examples=drug_ctx.loc[bad_drug],
             violation_id="diagnosis_drug_compatibility",
         )
     else:
-        add("diagnosis-drug compatibility", True, 0)
+        add("diagnosis-drug compatibility", True, 0, denominator=0)
     return pd.DataFrame(rows)
 
 
@@ -221,6 +307,25 @@ def load_fraud_expected_violation_policy(
     for fraud_type, config in payload.items():
         values = config.get("allowed_violations", []) if isinstance(config, dict) else []
         policy[str(fraud_type)] = {str(value) for value in values or []}
+        subtype_values = config.get("subtype_allowed_violations", {}) if isinstance(config, dict) else {}
+        if isinstance(subtype_values, dict):
+            for fraud_subtype, allowed in subtype_values.items():
+                policy[f"{fraud_type}:{fraud_subtype}"] = {
+                    str(value) for value in allowed or []
+                }
+        scenario_values = (
+            config.get("scenario_subtype_allowed_violations", {})
+            if isinstance(config, dict)
+            else {}
+        )
+        if isinstance(scenario_values, dict):
+            for scenario, subtype_policy in scenario_values.items():
+                if not isinstance(subtype_policy, dict):
+                    continue
+                for fraud_subtype, allowed in subtype_policy.items():
+                    policy[f"{fraud_type}:{fraud_subtype}@{scenario}"] = {
+                        str(value) for value in allowed or []
+                    }
     return policy
 
 
@@ -247,9 +352,44 @@ def _fraud_claim_allowed_violations(
     if fraud_labels is None or fraud_labels.empty or not {"claim_id", "fraud_type"}.issubset(fraud_labels.columns):
         return {}
     claim_policy: dict[str, set[str]] = {}
-    for row in fraud_labels[["claim_id", "fraud_type"]].itertuples(index=False):
+    columns = ["claim_id", "fraud_type"]
+    columns.extend(
+        column
+        for column in (
+            "fraud_subtype",
+            "fraud_difficulty_scenario",
+            "clinical_compatibility_enforced",
+        )
+        if column in fraud_labels.columns
+    )
+    for row in fraud_labels[columns].itertuples(index=False):
         claim_id = str(row.claim_id)
-        claim_policy.setdefault(claim_id, set()).update(policy.get(str(row.fraud_type), set()))
+        allowed = set(policy.get(str(row.fraud_type), set()))
+        raw_subtype = getattr(row, "fraud_subtype", "")
+        fraud_subtype = "" if pd.isna(raw_subtype) else str(raw_subtype)
+        if fraud_subtype:
+            allowed.update(policy.get(f"{row.fraud_type}:{fraud_subtype}", set()))
+        raw_scenario = getattr(row, "fraud_difficulty_scenario", "")
+        scenario = "" if pd.isna(raw_scenario) else str(raw_scenario)
+        compatibility_enforced = getattr(
+            row,
+            "clinical_compatibility_enforced",
+            None,
+        )
+        explicitly_disabled = (
+            isinstance(compatibility_enforced, (int, float, np.integer, np.floating))
+            and not isinstance(compatibility_enforced, (bool, np.bool_))
+            and np.isfinite(float(compatibility_enforced))
+            and float(compatibility_enforced) == 0.0
+        )
+        if fraud_subtype and scenario and explicitly_disabled:
+            allowed.update(
+                policy.get(
+                    f"{row.fraud_type}:{fraud_subtype}@{scenario}",
+                    set(),
+                )
+            )
+        claim_policy.setdefault(claim_id, set()).update(allowed)
     return claim_policy
 
 
@@ -392,16 +532,17 @@ def _age_rule_failures(dx: pd.DataFrame, rules: list[dict[str, object]]) -> pd.D
     if dx.empty:
         return dx.head(0)
     code = dx.get("icd10_code", dx.get("diagnosis_code", pd.Series("", index=dx.index))).astype(str).map(_normalize_icd10)
-    age = pd.to_numeric(dx.get("age", 0), errors="coerce").fillna(0)
+    age = pd.to_numeric(dx.get("age_at_diagnosis", dx.get("age", np.nan)), errors="coerce")
     failed = []
     for rule in rules:
         if "max_age_years" not in rule and "min_age_years" not in rule:
             continue
-        mask = _prefix_mask(code, rule.get("icd10_prefixes", []))
+        applies = _prefix_mask(code, rule.get("icd10_prefixes", []))
+        mask = applies & (age.isna() | (age < 0))
         if "max_age_years" in rule:
-            mask &= age > float(rule["max_age_years"])
+            mask |= applies & (age > float(rule["max_age_years"]))
         if "min_age_years" in rule:
-            mask &= age < float(rule["min_age_years"])
+            mask |= applies & (age < float(rule["min_age_years"]))
         if mask.any():
             part = dx.loc[mask].copy()
             part["failed_rule_id"] = str(rule.get("id", "age_rule"))
@@ -466,7 +607,7 @@ def _joined_rule_ids(failures: pd.DataFrame) -> str:
 def _examples_json(examples: pd.DataFrame | None, n: int = 3) -> str:
     if examples is None or examples.empty:
         return ""
-    keep = [c for c in ["claim_id", "patient_id", "provider_id", "icd10_code", "mdc_code", "procedure_category", "drug_class", "provider_specialty", "failed_rule_id"] if c in examples.columns]
+    keep = [c for c in ["claim_id", "patient_id", "provider_id", "icd10_code", "age_at_diagnosis", "claim_date", "birth_year", "mdc_code", "procedure_category", "drug_class", "provider_specialty", "failed_rule_id"] if c in examples.columns]
     if not keep:
         return ""
     return json.dumps(examples[keep].head(n).astype(str).to_dict(orient="records"), ensure_ascii=False)
