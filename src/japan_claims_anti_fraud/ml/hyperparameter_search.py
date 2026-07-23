@@ -4,11 +4,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+import numpy as np
 import pandas as pd
 
 from japan_claims_anti_fraud.ml.evaluate import pr_auc, roc_auc
 from japan_claims_anti_fraud.ml.models import get_model, make_tabular_pipeline
-from japan_claims_anti_fraud.ml.splitters import train_test_split_indices
 from japan_claims_anti_fraud.ml.topk_optimizer import amount_recovered_at_k, precision_at_k
 
 
@@ -90,6 +90,7 @@ def run_hyperparameter_search(
     objective: str = "maximize_pr_auc",
     outer_test_indices: set[int] | None = None,
     folds: list[tuple[np.ndarray, np.ndarray, dict[str, object]]] | None = None,
+    stable_ids=None,
 ) -> SearchResult:
     from sklearn.model_selection import ParameterSampler
     from sklearn.model_selection import StratifiedKFold
@@ -109,6 +110,7 @@ def run_hyperparameter_search(
     y_series = pd.Series(y).reset_index(drop=True)
     X_frame = pd.DataFrame(X).reset_index(drop=True)
     amount_series = pd.Series(fraud_amounts).reset_index(drop=True) if fraud_amounts is not None else pd.Series(0.0, index=y_series.index)
+    stable_id_series = pd.Series(stable_ids).reset_index(drop=True) if stable_ids is not None else pd.Series(X_frame.index.astype(str), index=y_series.index)
     trials: list[dict[str, object]] = []
     best_value = -float("inf")
     best_params: dict[str, object] = sampled[0]
@@ -130,7 +132,13 @@ def run_hyperparameter_search(
             model.set_params(**{key: value for key, value in params.items() if value is not None})
             model.fit(X_frame.loc[train_idx], y_series.loc[train_idx])
             scores = model.predict_proba(X_frame.loc[val_idx])[:, 1]
-            value = _objective_value(objective, y_series.loc[val_idx], scores, amount_series.loc[val_idx])
+            value = _objective_value(
+                objective,
+                y_series.loc[val_idx],
+                scores,
+                amount_series.loc[val_idx],
+                stable_ids=stable_id_series.loc[val_idx],
+            )
             fold_values.append(value)
             trials.append(
                 {
@@ -155,13 +163,13 @@ def run_hyperparameter_search(
     return SearchResult(model_name=model_name, best_params=best_params, best_value=float(best_value), trials=trials)
 
 
-def _objective_value(objective: str, y_true, scores, amounts) -> float:
+def _objective_value(objective: str, y_true, scores, amounts, *, stable_ids=None) -> float:
     if objective == "maximize_pr_auc":
         return pr_auc(y_true, scores)
     if objective == "maximize_roc_auc":
         return roc_auc(y_true, scores)
     if objective == "maximize_precision_at_1pct":
-        return precision_at_k(y_true, scores, 0.01)
+        return precision_at_k(y_true, scores, 0.01, stable_ids=stable_ids)
     if objective == "maximize_amount_recovered_at_1pct":
-        return amount_recovered_at_k(y_true, scores, amounts, 0.01)
+        return amount_recovered_at_k(y_true, scores, amounts, 0.01, stable_ids=stable_ids)
     return pr_auc(y_true, scores)

@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from japan_claims_anti_fraud.ml.topk_optimizer import amount_recovered_at_k, recall_at_k, top_k_metrics
+from japan_claims_anti_fraud.ml.topk_optimizer import amount_recovered_at_k, top_k_metrics
 
 
 def roc_auc(y_true, scores) -> float:
@@ -81,19 +81,36 @@ def classification_metrics(y_true, scores, threshold: float = 0.5) -> dict[str, 
     }
 
 
-def evaluate_scores(y_true, scores, fraud_amounts=None, k_values=None) -> tuple[dict[str, float], pd.DataFrame]:
+def evaluate_scores(y_true, scores, fraud_amounts=None, k_values=None, stable_ids=None) -> tuple[dict[str, float], pd.DataFrame]:
     metrics = classification_metrics(y_true, scores)
     if fraud_amounts is None:
         fraud_amounts = np.zeros(len(y_true))
-    metrics["recall_at_10_false_positives"] = recall_at_false_positive_budget(y_true, scores, false_positive_budget=10)
-    metrics["amount_recovered_at_1pct"] = amount_recovered_at_k(y_true, scores, fraud_amounts, 0.01)
-    return metrics, top_k_metrics(y_true, scores, fraud_amounts, k_values)
+    metrics["recall_at_10_false_positives"] = recall_at_false_positive_budget(
+        y_true,
+        scores,
+        false_positive_budget=10,
+        stable_ids=stable_ids,
+    )
+    metrics["amount_recovered_at_1pct"] = amount_recovered_at_k(
+        y_true,
+        scores,
+        fraud_amounts,
+        0.01,
+        stable_ids=stable_ids,
+    )
+    return metrics, top_k_metrics(y_true, scores, fraud_amounts, k_values, stable_ids=stable_ids)
 
 
-def recall_at_false_positive_budget(y_true, scores, false_positive_budget: int = 10) -> float:
+def recall_at_false_positive_budget(y_true, scores, false_positive_budget: int = 10, stable_ids=None) -> float:
     y = np.asarray(y_true, dtype=int)
     s = np.asarray(scores, dtype=float)
-    order = np.lexsort((np.arange(len(s)), -s))
+    if stable_ids is None:
+        order = np.lexsort((np.arange(len(s)), -s))
+    else:
+        ids = np.asarray(stable_ids).astype(str)
+        if len(ids) != len(s):
+            raise ValueError("stable_ids must have the same length as scores")
+        order = np.lexsort((np.arange(len(s)), ids, -s))
     fp = 0
     tp = 0
     for idx in order:

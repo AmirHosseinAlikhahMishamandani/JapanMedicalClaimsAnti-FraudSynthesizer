@@ -4,6 +4,8 @@ This complements the pytest suite for environments where pytest is not
 installed.
 """
 
+# ruff: noqa: E402
+
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -21,6 +23,60 @@ from japan_claims_anti_fraud.generators.diagnosis_assignment_generator import (
     DiagnosisAssignmentGenerator,
 )
 from japan_claims_anti_fraud.pipeline import run_pipeline
+
+REFERENCE_DATA_SENTINELS = (
+    ROOT / "data" / "japan_city_population_2020_ja.csv",
+    ROOT / "data" / "mhlw_hospital_master.csv",
+    ROOT / "data" / "disease_name_master.csv",
+    ROOT / "data" / "icd10_2019_master_bilingual_complete.csv",
+    ROOT / "data" / "medical_action_master.csv",
+    ROOT / "data" / "drug_master.csv",
+    ROOT
+    / "data"
+    / "ndb_open_data_10"
+    / "medical_patient_count"
+    / "Medical practice — Initial_follow-up consultation fees — number of patients by sex and age__入院.csv",
+    ROOT
+    / "data"
+    / "ndb_open_data_10"
+    / "medical_patient_count"
+    / "Medical practice — Initial_follow-up consultation fees — number of patients by sex and age__外来.csv",
+    ROOT
+    / "data"
+    / "ndb_open_data_10"
+    / "medical_patient_count"
+    / "Medical practice — Initial_follow-up consultation fees — number of patients by prefecture__入院.csv",
+    ROOT
+    / "data"
+    / "ndb_open_data_10"
+    / "medical_patient_count"
+    / "Medical practice — Initial_follow-up consultation fees — number of patients by prefecture__外来.csv",
+    ROOT
+    / "data"
+    / "ndb_open_data_10"
+    / "medical_procedure_billed_count"
+    / "Medical procedures —Initial_follow-up consultation fees — by month__入院.csv",
+    ROOT
+    / "data"
+    / "ndb_open_data_10"
+    / "medical_procedure_billed_count"
+    / "Medical procedures —Initial_follow-up consultation fees — by month__入院（加算）.csv",
+    ROOT
+    / "data"
+    / "ndb_open_data_10"
+    / "medical_procedure_billed_count"
+    / "Medical procedures —Initial_follow-up consultation fees — by month__外来.csv",
+    ROOT
+    / "data"
+    / "ndb_open_data_10"
+    / "medical_procedure_billed_count"
+    / "Medical procedures —Initial_follow-up consultation fees — by month__外来（加算）.csv",
+    ROOT / "data" / "dpc_sheets" / "01_mdc_names.csv",
+    ROOT / "data" / "dpc_sheets" / "02_classification_names.csv",
+    ROOT / "data" / "dpc_sheets" / "04_icd_mapping.csv",
+    ROOT / "data" / "dpc_sheets" / "11_dpc_points_table.csv",
+    ROOT / "data" / "dpc_sheets" / "12_conversion_table.csv",
+)
 
 
 def assert_true(condition: bool, message: str) -> None:
@@ -102,6 +158,13 @@ def run_checks(synthetic_dir: Path) -> None:
 
 
 def main() -> None:
+    missing = [path for path in REFERENCE_DATA_SENTINELS if not path.is_file()]
+    if missing:
+        print(
+            "quality checks skipped: external reference assets are not installed; "
+            "see docs/DATA_SOURCES_AND_RIGHTS.md"
+        )
+        return
     with TemporaryDirectory(prefix="jclaims_quality_") as tmp_dir:
         synthetic_dir = run_pipeline(
             n_patients=30,

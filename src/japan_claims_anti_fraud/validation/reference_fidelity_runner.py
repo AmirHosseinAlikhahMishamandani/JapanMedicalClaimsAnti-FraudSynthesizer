@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from pathlib import Path
 from typing import Iterable
 
 import pandas as pd
-import yaml
 
+from japan_claims_anti_fraud.config import ValidationConfig
 from japan_claims_anti_fraud.generators.diagnosis_assignment_generator import DiagnosisAssignmentGenerator
 from japan_claims_anti_fraud.generators.patient_generator import PatientGenerator
 from japan_claims_anti_fraud.validation.statistical_fidelity import (
@@ -32,11 +34,19 @@ JAPAN_PREFECTURES = {
 }
 
 
-def build_reference_fidelity_report(run_dir: str | Path, data_dir: str | Path, output_csv: str | Path | None = None, *, fast_mode: bool = False) -> pd.DataFrame:
+def build_reference_fidelity_report(
+    run_dir: str | Path,
+    data_dir: str | Path,
+    output_csv: str | Path | None = None,
+    *,
+    fast_mode: bool = False,
+    validation_config: ValidationConfig | None = None,
+) -> pd.DataFrame:
     run_dir = Path(run_dir)
     data_dir = Path(data_dir)
     patients = pd.read_csv(run_dir / "patients.csv") if (run_dir / "patients.csv").exists() else pd.DataFrame()
     providers = pd.read_csv(run_dir / "providers.csv") if (run_dir / "providers.csv").exists() else pd.DataFrame()
+    episodes = pd.read_csv(run_dir / "episodes.csv") if (run_dir / "episodes.csv").exists() else pd.DataFrame()
     claims = pd.read_csv(run_dir / "claims.csv") if (run_dir / "claims.csv").exists() else pd.DataFrame()
     diagnoses = pd.read_csv(run_dir / "claim_diagnoses.csv") if (run_dir / "claim_diagnoses.csv").exists() else pd.DataFrame()
     procedures = pd.read_csv(run_dir / "claim_procedures.csv") if (run_dir / "claim_procedures.csv").exists() else pd.DataFrame()
@@ -154,8 +164,24 @@ def build_reference_fidelity_report(run_dir: str | Path, data_dir: str | Path, o
             else:
                 rows.append(_metric_row("length_of_stay_distribution_for_dpc", "ks_statistic", 0.0, reference_status="SYNTHETIC_ONLY_CONTINUOUS"))
 
+    rows.extend(
+        _longitudinal_fidelity_rows(
+            episodes,
+            claims,
+            diagnoses,
+            procedures,
+            drugs,
+            providers,
+            dpc=dpc,
+        )
+    )
+
     report = pd.DataFrame(rows)
-    report = _apply_fidelity_thresholds(report, len(patients))
+    report = _apply_fidelity_thresholds(
+        report,
+        len(patients),
+        validation_config=validation_config,
+    )
     if output_csv is not None:
         output_csv = Path(output_csv)
         output_csv.parent.mkdir(parents=True, exist_ok=True)
@@ -168,14 +194,27 @@ def build_reference_fidelity_report(run_dir: str | Path, data_dir: str | Path, o
     return report
 
 
-def _apply_fidelity_thresholds(report: pd.DataFrame, patient_count: int, config_path: str | Path | None = None) -> pd.DataFrame:
+def _apply_fidelity_thresholds(
+    report: pd.DataFrame,
+    patient_count: int,
+    validation_config: ValidationConfig | None = None,
+) -> pd.DataFrame:
     if report.empty:
         return report
+    resolved_config = validation_config or ValidationConfig()
     out = report.copy()
-    thresholds = _load_fidelity_thresholds(config_path)
+    thresholds = resolved_config.fidelity_thresholds
+    out["validation_profile_version"] = resolved_config.profile_version
+    out["validation_config_sha256"] = _validation_config_sha256(resolved_config)
     out["status"] = "INFO"
     out["severity"] = "low"
     out["power_note"] = ""
+    if "threshold_warn" not in out.columns:
+        out["threshold_warn"] = pd.NA
+    if "threshold_fail" not in out.columns:
+        out["threshold_fail"] = pd.NA
+    if "threshold" not in out.columns:
+        out["threshold"] = ""
     low_power = int(patient_count) < 1_000
     for idx, row in out.iterrows():
         dimension = str(row.get("dimension", ""))
@@ -189,6 +228,9 @@ def _apply_fidelity_thresholds(report: pd.DataFrame, patient_count: int, config_
         dim_thresholds = thresholds.get(dimension, {})
         warn = dim_thresholds.get(f"{metric}_warn")
         fail = dim_thresholds.get(f"{metric}_fail")
+        out.loc[idx, "threshold_warn"] = warn
+        out.loc[idx, "threshold_fail"] = fail
+        out.loc[idx, "threshold"] = "" if warn is None or fail is None else f"warn>={warn};fail>={fail}"
         if warn is None or fail is None:
             out.loc[idx, ["status", "severity"]] = ["INFO", "low"]
             continue
@@ -201,15 +243,18 @@ def _apply_fidelity_thresholds(report: pd.DataFrame, patient_count: int, config_
             out.loc[idx, ["status", "severity"]] = ["WARN", "medium"]
         else:
             out.loc[idx, ["status", "severity"]] = ["PASS", "low"]
+    out["interpretation"] = out.apply(_fidelity_interpretation, axis=1)
     return out
 
 
-def _load_fidelity_thresholds(config_path: str | Path | None = None) -> dict[str, dict[str, float]]:
-    path = Path(config_path) if config_path is not None else Path(__file__).resolve().parents[3] / "configs" / "validation_config.yaml"
-    if not path.exists():
-        return {}
-    payload = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    return payload.get("fidelity_thresholds", {}) or {}
+def _validation_config_sha256(config: ValidationConfig) -> str:
+    payload = json.dumps(
+        config.to_dict(),
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
 
 
 def _internal_distribution_summary(
@@ -234,16 +279,35 @@ def _internal_distribution_summary(
 
 
 def _categorical_rows(dimension: str, reference: pd.Series, synthetic: pd.Series, reference_source: str = "") -> list[dict[str, object]]:
+    reference_total = float(pd.to_numeric(reference, errors="coerce").fillna(0).sum())
+    synthetic_total = float(pd.to_numeric(synthetic, errors="coerce").fillna(0).sum())
     return [
-        _metric_row(dimension, "js_divergence", jensen_shannon_divergence(reference, synthetic), reference_source=reference_source),
-        _metric_row(dimension, "total_variation", total_variation_distance(reference, synthetic), reference_source=reference_source),
-        _metric_row(dimension, "psi", population_stability_index(reference, synthetic), reference_source=reference_source),
-        _metric_row(dimension, "chi_square_goodness_of_fit", chi_square_goodness_of_fit(reference, synthetic), reference_source=reference_source),
-        _metric_row(dimension, "mutual_information_distance", mutual_information_distance(reference, synthetic), reference_source=reference_source),
+        _metric_row(dimension, "js_divergence", jensen_shannon_divergence(reference, synthetic), reference_source=reference_source, numerator=synthetic_total, denominator=reference_total),
+        _metric_row(dimension, "total_variation", total_variation_distance(reference, synthetic), reference_source=reference_source, numerator=synthetic_total, denominator=reference_total),
+        _metric_row(dimension, "psi", population_stability_index(reference, synthetic), reference_source=reference_source, numerator=synthetic_total, denominator=reference_total),
+        _metric_row(dimension, "chi_square_goodness_of_fit", chi_square_goodness_of_fit(reference, synthetic), reference_source=reference_source, numerator=synthetic_total, denominator=reference_total),
+        _metric_row(dimension, "mutual_information_distance", mutual_information_distance(reference, synthetic), reference_source=reference_source, numerator=synthetic_total, denominator=reference_total),
     ]
 
 
-def _metric_row(dimension: str, metric_name: str, value: object, reference_status: str = "REFERENCE_AVAILABLE", reference_source: str = "") -> dict[str, object]:
+def _metric_row(
+    dimension: str,
+    metric_name: str,
+    value: object,
+    reference_status: str = "REFERENCE_AVAILABLE",
+    reference_source: str = "",
+    *,
+    numerator: object = "",
+    denominator: object = "",
+    evidence_class: str | None = None,
+    directly_targeted: bool | None = None,
+) -> dict[str, object]:
+    evidence = evidence_class or _evidence_class_for_dimension(dimension, reference_status)
+    if evidence == "held_out_non_targeted_fidelity" and reference_status != "REFERENCE_AVAILABLE":
+        # Retain compatibility with callers using the earlier label without
+        # claiming that a synthetic-only diagnostic is held-out evidence.
+        evidence = "synthetic_only_diagnostic"
+    targeted = _directly_targeted_dimension(dimension) if directly_targeted is None else bool(directly_targeted)
     return {
         "dimension": dimension,
         "metric": metric_name,
@@ -251,11 +315,292 @@ def _metric_row(dimension: str, metric_name: str, value: object, reference_statu
         "reference_status": reference_status,
         "reference_source": reference_source,
         "value": value,
+        "numerator": numerator,
+        "denominator": denominator,
+        "evidence_class": evidence,
+        "evidence_role": evidence,
+        "directly_targeted": targeted,
+        "threshold": "",
+        "interpretation": "",
     }
 
 
 def _no_reference_row(dimension: str, metric_name: str = "NO_REFERENCE_AVAILABLE", value: object = "") -> dict[str, object]:
-    return _metric_row(dimension, metric_name, value, reference_status="NO_REFERENCE_AVAILABLE")
+    return _metric_row(
+        dimension,
+        metric_name,
+        value,
+        reference_status="NO_REFERENCE_AVAILABLE",
+        evidence_class="synthetic_only_diagnostic",
+        directly_targeted=False,
+    )
+
+
+def _directly_targeted_dimension(dimension: str) -> bool:
+    return str(dimension) in {
+        "patient_age_distribution",
+        "sex_distribution",
+        "age_sex_distribution",
+        "prefecture_distribution",
+        "provider_type_distribution",
+        "monthly_claim_distribution",
+        "inpatient_outpatient_ratio",
+    }
+
+
+def _evidence_class_for_dimension(dimension: str, reference_status: str) -> str:
+    if reference_status != "REFERENCE_AVAILABLE":
+        return "synthetic_only_diagnostic"
+    if _directly_targeted_dimension(dimension):
+        return "directly_calibrated_external"
+    return "indirectly_constrained_external"
+
+
+def _fidelity_interpretation(row: pd.Series) -> str:
+    evidence = str(row.get("evidence_class", ""))
+    dimension = str(row.get("dimension", ""))
+    metric = str(row.get("metric_name", row.get("metric", "")))
+    if evidence == "directly_calibrated_external":
+        return f"{metric} compares a directly calibrated {dimension} marginal with its named external aggregate."
+    if evidence == "indirectly_constrained_external":
+        return f"{metric} compares {dimension} with an external asset that also constrains generation; it is not held-out validation."
+    if evidence == "synthetic_only_diagnostic":
+        return f"{metric} is a synthetic-only diagnostic for {dimension}; it is not held-out evidence and no claim-microdata equivalence is implied."
+    return f"{metric} is non-targeted evidence for {dimension}; its source lineage must be interpreted explicitly."
+
+
+def _longitudinal_fidelity_rows(
+    episodes: pd.DataFrame,
+    claims: pd.DataFrame,
+    diagnoses: pd.DataFrame,
+    procedures: pd.DataFrame,
+    drugs: pd.DataFrame,
+    providers: pd.DataFrame,
+    dpc: pd.DataFrame | None = None,
+) -> list[dict[str, object]]:
+    rows: list[dict[str, object]] = []
+    if not procedures.empty and {"patient_id", "procedure_family"}.issubset(procedures.columns):
+        if "longitudinal_decision" in procedures.columns:
+            decision = procedures["longitudinal_decision"].astype(str)
+            continued = decision.eq("continued")
+            if "prior_same_procedure_family_count" in procedures.columns:
+                eligible = pd.to_numeric(
+                    procedures["prior_same_procedure_family_count"], errors="coerce"
+                ).fillna(0).gt(0)
+            else:
+                eligible = decision.isin({"continued", "switched_within_family"})
+        else:
+            eligible = procedures.duplicated(["patient_id", "procedure_family"], keep="first")
+            continued = eligible.copy()
+        eligible_count = int(eligible.sum())
+        continued_count = int((continued & eligible).sum())
+        rows.append(
+            _metric_row(
+                "procedure_longitudinal_continuity",
+                "continuity_rate",
+                float(continued_count / eligible_count) if eligible_count else 0.0,
+                reference_status="NO_REFERENCE_AVAILABLE",
+                numerator=continued_count,
+                denominator=eligible_count,
+                evidence_class="held_out_non_targeted_fidelity",
+                directly_targeted=False,
+            )
+        )
+        if "legitimate_hard_negative_flag" in procedures.columns:
+            hard_negative = pd.to_numeric(procedures["legitimate_hard_negative_flag"], errors="coerce").fillna(0).astype(int).eq(1)
+            rows.append(
+                _metric_row(
+                    "procedure_legitimate_hard_negatives",
+                    "flagged_rate",
+                    float(hard_negative.mean()),
+                    reference_status="NO_REFERENCE_AVAILABLE",
+                    numerator=int(hard_negative.sum()),
+                    denominator=int(len(hard_negative)),
+                    evidence_class="held_out_non_targeted_fidelity",
+                    directly_targeted=False,
+                )
+            )
+    if not drugs.empty and {"patient_id", "therapeutic_class"}.issubset(drugs.columns):
+        if "medication_continuity_state" in drugs.columns:
+            medication_state = drugs["medication_continuity_state"].astype(str)
+            continued = medication_state.eq("continued")
+            switched = medication_state.eq("switched")
+            if "prior_same_therapeutic_class_count" in drugs.columns:
+                eligible = pd.to_numeric(
+                    drugs["prior_same_therapeutic_class_count"], errors="coerce"
+                ).fillna(0).gt(0)
+            else:
+                eligible = medication_state.isin({"continued", "switched"})
+        else:
+            eligible = drugs.duplicated(["patient_id", "therapeutic_class"], keep="first")
+            continued = eligible.copy()
+            switched = pd.Series(False, index=drugs.index)
+        eligible_count = int(eligible.sum())
+        continued_count = int((continued & eligible).sum())
+        switched_count = int((switched & eligible).sum())
+        rows.extend(
+            [
+                _metric_row(
+                    "medication_longitudinal_continuity",
+                    "continuity_rate",
+                    float(continued_count / eligible_count) if eligible_count else 0.0,
+                    reference_status="NO_REFERENCE_AVAILABLE",
+                    numerator=continued_count,
+                    denominator=eligible_count,
+                    evidence_class="held_out_non_targeted_fidelity",
+                    directly_targeted=False,
+                ),
+                _metric_row(
+                    "medication_switching",
+                    "switch_rate",
+                    float(switched_count / eligible_count) if eligible_count else 0.0,
+                    reference_status="NO_REFERENCE_AVAILABLE",
+                    numerator=switched_count,
+                    denominator=eligible_count,
+                    evidence_class="held_out_non_targeted_fidelity",
+                    directly_targeted=False,
+                ),
+            ]
+        )
+        if "legitimate_hard_negative_flag" in drugs.columns:
+            hard_negative = pd.to_numeric(drugs["legitimate_hard_negative_flag"], errors="coerce").fillna(0).astype(int).eq(1)
+            rows.append(
+                _metric_row(
+                    "medication_legitimate_hard_negatives",
+                    "flagged_rate",
+                    float(hard_negative.mean()),
+                    reference_status="NO_REFERENCE_AVAILABLE",
+                    numerator=int(hard_negative.sum()),
+                    denominator=int(len(hard_negative)),
+                    evidence_class="held_out_non_targeted_fidelity",
+                    directly_targeted=False,
+                )
+            )
+    primary = (
+        diagnoses[diagnoses["diagnosis_role"].astype(str).str.upper().eq("PRIMARY")]
+        if not diagnoses.empty and "diagnosis_role" in diagnoses.columns
+        else diagnoses
+    )
+    if not primary.empty and "icd10_code" in primary.columns and not procedures.empty and "procedure_family" in procedures.columns:
+        joint = primary[["claim_id", "icd10_code"]].merge(procedures[["claim_id", "procedure_family"]], on="claim_id", how="inner")
+        diversity = joint.groupby(joint["icd10_code"].astype(str).str[:3])["procedure_family"].nunique()
+        if len(diversity):
+            rows.append(
+                _metric_row(
+                    "same_diagnosis_procedure_heterogeneity",
+                    "mean_unique_families_per_diagnosis_group",
+                    float(diversity.mean()),
+                    reference_status="NO_REFERENCE_AVAILABLE",
+                    numerator=int(diversity.sum()),
+                    denominator=int(len(diversity)),
+                    evidence_class="held_out_non_targeted_fidelity",
+                    directly_targeted=False,
+                )
+            )
+    if not episodes.empty and not claims.empty and {"episode_id"}.issubset(claims.columns):
+        counts = claims.groupby(claims["episode_id"].astype(str)).size()
+        if "episode_id" in episodes.columns:
+            episode_ids = episodes["episode_id"].dropna().astype(str).drop_duplicates()
+            counts = counts.reindex(episode_ids, fill_value=0)
+        rows.append(
+            _metric_row(
+                "episode_claim_count_distribution",
+                "mean_claims_per_episode",
+                float(counts.mean()),
+                reference_status="NO_REFERENCE_AVAILABLE",
+                numerator=int(counts.sum()),
+                denominator=int(len(counts)),
+                evidence_class="held_out_non_targeted_fidelity",
+                directly_targeted=False,
+            )
+        )
+    if not episodes.empty and {"episode_type", "duration_days"}.issubset(episodes.columns):
+        duration = pd.to_numeric(episodes["duration_days"], errors="coerce")
+        valid = episodes.assign(_duration=duration).dropna(subset=["_duration"])
+        by_type = valid.groupby("episode_type")["_duration"].mean()
+        if len(by_type):
+            rows.append(
+                _metric_row(
+                    "episode_duration_by_type",
+                    "mean_of_type_mean_duration_days",
+                    float(by_type.mean()),
+                    reference_status="NO_REFERENCE_AVAILABLE",
+                    numerator=float(valid["_duration"].sum()),
+                    denominator=int(len(valid)),
+                    evidence_class="held_out_non_targeted_fidelity",
+                    directly_targeted=False,
+                )
+            )
+    if not claims.empty and {"patient_id", "provider_id"}.issubset(claims.columns):
+        repeated_pair = claims.duplicated(["patient_id", "provider_id"], keep="first")
+        rows.append(
+            _metric_row(
+                "patient_provider_continuity",
+                "repeat_patient_provider_pair_rate",
+                float(repeated_pair.mean()),
+                reference_status="NO_REFERENCE_AVAILABLE",
+                numerator=int(repeated_pair.sum()),
+                denominator=int(len(repeated_pair)),
+                evidence_class="held_out_non_targeted_fidelity",
+                directly_targeted=False,
+            )
+        )
+    diagnosis_column = next(
+        (column for column in ["primary_diagnosis_code", "icd10_code"] if column in claims.columns),
+        None,
+    )
+    if diagnosis_column is not None and "patient_id" in claims.columns:
+        recurrence = claims.duplicated(["patient_id", diagnosis_column], keep="first")
+        rows.append(
+            _metric_row(
+                "longitudinal_diagnosis_recurrence",
+                "repeat_patient_diagnosis_rate",
+                float(recurrence.mean()),
+                reference_status="NO_REFERENCE_AVAILABLE",
+                numerator=int(recurrence.sum()),
+                denominator=int(len(recurrence)),
+                evidence_class="held_out_non_targeted_fidelity",
+                directly_targeted=False,
+            )
+        )
+    dpc = dpc if dpc is not None else pd.DataFrame()
+    if not dpc.empty and {"mdc_code", "length_of_stay"}.issubset(dpc.columns):
+        dpc_los = dpc.assign(
+            _los=pd.to_numeric(dpc["length_of_stay"], errors="coerce")
+        ).dropna(subset=["_los"])
+        mean_by_mdc = dpc_los.groupby("mdc_code")["_los"].mean()
+        if len(mean_by_mdc):
+            rows.append(
+                _metric_row(
+                    "dpc_los_by_mdc_relationship",
+                    "between_mdc_mean_los_coefficient_of_variation",
+                    float(mean_by_mdc.std(ddof=0) / mean_by_mdc.mean()) if mean_by_mdc.mean() else 0.0,
+                    reference_status="NO_REFERENCE_AVAILABLE",
+                    numerator=float(mean_by_mdc.std(ddof=0)),
+                    denominator=float(mean_by_mdc.mean()),
+                    evidence_class="held_out_non_targeted_fidelity",
+                    directly_targeted=False,
+                )
+            )
+    if not providers.empty and not claims.empty and "provider_id" in claims.columns:
+        counts = claims.groupby(claims["provider_id"].astype(str)).size()
+        if "provider_id" in providers.columns:
+            provider_ids = providers["provider_id"].dropna().astype(str).drop_duplicates()
+            counts = counts.reindex(provider_ids, fill_value=0)
+        coefficient = float(counts.std(ddof=0) / counts.mean()) if len(counts) and counts.mean() else 0.0
+        rows.append(
+            _metric_row(
+                "provider_utilization_variation",
+                "coefficient_of_variation",
+                coefficient,
+                reference_status="NO_REFERENCE_AVAILABLE",
+                numerator=float(counts.std(ddof=0)) if len(counts) else 0.0,
+                denominator=float(counts.mean()) if len(counts) else 0.0,
+                evidence_class="held_out_non_targeted_fidelity",
+                directly_targeted=False,
+            )
+        )
+    return rows
 
 
 def _reference_age_sex_counts(data_dir: Path) -> pd.DataFrame:

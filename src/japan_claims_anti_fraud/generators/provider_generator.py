@@ -25,6 +25,7 @@ Design principles
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Optional
@@ -57,6 +58,14 @@ class ProviderGeneratorConfig:
     risk_low_threshold: float = 0.45
     risk_high_threshold: float = 0.75
     max_providers: int | None = None
+
+    # Default release-safe behavior: synthesize from aggregate archetype strata
+    # rather than emitting one transformed row per public facility.
+    delink_source_rows: bool = True
+    bed_count_jitter_fraction: float = 0.12
+    specialty_resample_probability: float = 0.85
+    minimum_archetype_pool_size: int = 3
+    write_linkage_diagnostics: bool = True
 
     # If True, provider rows whose city is absent from city-population file are retained.
     # Recommended because hospital master city naming may include towns/villages not in a reduced city file.
@@ -126,6 +135,8 @@ class ProviderGenerator:
         "provider_volume_band",
         "provider_risk_score",
         "provider_risk_band",
+        "provider_archetype_id",
+        "provider_generation_method",
     ]
 
     PROVIDER_SPECIALTY_COLUMNS = [
@@ -206,7 +217,11 @@ class ProviderGenerator:
         if self.dpc_dir is not None and not self.dpc_dir.exists():
             raise FileNotFoundError(f"DPC directory not found: {self.dpc_dir}")
 
-        self.hospital_master = self._load_hospital_master()
+        # Keep an unsampled, cleaned copy for privacy linkage.  ``max_providers``
+        # is a generation-performance control and must never narrow the public
+        # reference against which release linkage is assessed.
+        self.full_hospital_master = self._load_hospital_master()
+        self.hospital_master = self._sample_hospital_master(self.full_hospital_master)
         self.city_reference = self._load_city_reference()
         self.dpc_available = self._validate_dpc_reference_available()
 
@@ -219,12 +234,17 @@ class ProviderGenerator:
         provider_specialties = self._build_provider_specialties(working)
         self._validate_provider_output(providers)
         self._validate_provider_specialties(provider_specialties, providers)
+        if self.config.delink_source_rows and not (
+            self.config.use_real_provider_ids or self.config.use_real_provider_names
+        ):
+            self._validate_no_exact_source_signatures(providers, provider_specialties)
         return providers, provider_specialties
 
     def generate_to_csv(
             self,
             providers_csv: str | Path,
             provider_specialties_csv: str | Path,
+            linkage_diagnostics_csv: str | Path | None = None,
     ) -> tuple[pd.DataFrame, pd.DataFrame]:
         """Generate both output tables and save them to CSV."""
         providers_csv = Path(providers_csv)
@@ -235,10 +255,32 @@ class ProviderGenerator:
         providers, provider_specialties = self.generate()
         providers.to_csv(providers_csv, index=False, encoding="utf-8-sig")
         provider_specialties.to_csv(provider_specialties_csv, index=False, encoding="utf-8-sig")
+        if self.config.write_linkage_diagnostics:
+            from japan_claims_anti_fraud.validation.privacy_validation import provider_linkage_diagnostics
+
+            diagnostics_path = Path(linkage_diagnostics_csv) if linkage_diagnostics_csv is not None else providers_csv.parent / "provider_linkage_diagnostics.csv"
+            diagnostics_path.parent.mkdir(parents=True, exist_ok=True)
+            diagnostics = provider_linkage_diagnostics(
+                providers,
+                self.full_hospital_master,
+                provider_specialties=provider_specialties,
+            )
+            diagnostics["reference_scope"] = "full_public_source"
+            diagnostics["source_reference_sha256"] = self._sha256(
+                self.mhlw_hospital_master_csv
+            )
+            diagnostics["source_reference_rows"] = int(len(self.full_hospital_master))
+            diagnostics.to_csv(diagnostics_path, index=False, encoding="utf-8-sig")
         return providers, provider_specialties
 
     def _build_working_provider_frame(self) -> pd.DataFrame:
-        df = self.hospital_master.copy().reset_index(drop=True)
+        source = self.hospital_master.copy().reset_index(drop=True)
+        if self.config.delink_source_rows and not (self.config.use_real_provider_ids or self.config.use_real_provider_names):
+            df = self._synthesize_provider_archetypes(source)
+            generation_method = "aggregate_archetype_resample"
+        else:
+            df = source
+            generation_method = "source_row_compatibility_mode"
         df["provider_type"] = df.apply(self._standardize_provider_type, axis=1)
         df["prefecture"] = df["Provider_Prefecture"].astype(str).str.strip()
         df["city"] = df["Provider_City"].astype(str).str.strip()
@@ -263,7 +305,386 @@ class ProviderGenerator:
 
         df["provider_id"] = [self._synthetic_provider_id(row, i + 1) for i, row in df.iterrows()]
         df["provider_name"] = [self._provider_name(row, i + 1) for i, row in df.iterrows()]
+        df["provider_archetype_id"] = df.apply(
+            lambda row: "|".join(
+                [
+                    str(row["provider_type"]),
+                    str(row["prefecture"]),
+                    str(row["bed_count_band"]),
+                    self._specialty_breadth_band(int(row["specialty_count_normalized"])),
+                    str(row["provider_volume_band"]),
+                ]
+            ),
+            axis=1,
+        )
+        df["provider_generation_method"] = generation_method
         return df
+
+    def _synthesize_provider_archetypes(self, source: pd.DataFrame) -> pd.DataFrame:
+        """Create de-linked providers from aggregate strata and independent donors."""
+
+        prepared = source.copy().reset_index(drop=True)
+        prepared["_provider_type"] = prepared.apply(self._standardize_provider_type, axis=1)
+        prepared["_prefecture"] = prepared["Provider_Prefecture"].astype(str).str.strip()
+        prepared["_bed_count"] = pd.to_numeric(prepared["Total_Beds"], errors="coerce").fillna(0).round().astype(int).clip(lower=0)
+        prepared["_bed_band"] = prepared["_bed_count"].map(self._bed_count_band)
+        prepared["_specialties"] = prepared["Specialties"].map(self._extract_normalized_specialties)
+        # ``max_providers`` is only a generation-size control.  Avoid signatures
+        # from the complete public reference so a small generation sample cannot
+        # collide with a source row that happened to be excluded from its donor pool.
+        source_signatures = self._source_provider_signatures(self.full_hospital_master)
+        pool_indices = self._archetype_pool_indices(prepared)
+        cities_by_prefecture = {
+            str(prefecture): group["city"].dropna().astype(str).drop_duplicates().tolist()
+            for prefecture, group in self.city_reference.groupby("prefecture", sort=False)
+        }
+        pool_summaries: dict[int, dict[str, object]] = {}
+        rows: list[dict[str, object]] = []
+        for sequence, base in prepared.iterrows():
+            positions = pool_indices[int(sequence)]
+            summary_key = id(positions)
+            summary = pool_summaries.get(summary_key)
+            if summary is None:
+                summary = self._summarize_archetype_pool(prepared, positions)
+                pool_summaries[summary_key] = summary
+            donor_position = int(positions[int(self.rng.integers(0, len(positions)))])
+            donor = prepared.iloc[donor_position]
+            provider_type = str(base["_provider_type"])
+            prefecture = str(base["_prefecture"])
+            bed_band = str(base["_bed_band"])
+            bed_count = self._jitter_bed_count(summary["bed_counts"], bed_band, int(donor["_bed_count"]))
+            city_candidates = cities_by_prefecture.get(prefecture, [])
+            city = self._sample_city(
+                prefecture,
+                str(donor.get("Provider_City", "")),
+                candidates=city_candidates,
+            )
+            specialties = self._sample_specialty_summary(summary, provider_type, bed_count)
+            # The source name is intentionally removed.  Resolve the type that
+            # will survive the later working-frame standardization before
+            # checking public-source signatures; otherwise a named high-bed
+            # clinic can be checked as a clinic and then released as a hospital.
+            released_provider_type = self._standardize_provider_type(
+                pd.Series(
+                    {
+                        "Provider_Name": "",
+                        "Provider_Type": provider_type,
+                        "Total_Beds": bed_count,
+                    }
+                )
+            )
+            city, bed_count, specialties = self._avoid_exact_source_signature(
+                released_provider_type,
+                prefecture,
+                city,
+                bed_count,
+                specialties,
+                bed_band,
+                source_signatures,
+                city_candidates=city_candidates,
+            )
+            rows.append(
+                {
+                    "Provider_ID": f"ARCHETYPE_SOURCE_{sequence + 1:06d}",
+                    "Provider_Name": "",
+                    "Provider_Type": released_provider_type,
+                    "Provider_Prefecture": prefecture,
+                    "Provider_City": city,
+                    "Specialties": "|".join(specialties),
+                    "Total_Beds": bed_count,
+                    "Open_Days_Count": self._sample_open_days_values(summary["open_days"], provider_type),
+                    "Provider_Claim_Volume_Band": "",
+                }
+            )
+        return pd.DataFrame(rows)
+
+    def _source_provider_signatures(
+        self,
+        reference: pd.DataFrame,
+    ) -> set[tuple[str, str, str, int, int]]:
+        """Return release-relevant signatures for the full public reference."""
+
+        signatures: set[tuple[str, str, str, int, int]] = set()
+        for _, row in reference.iterrows():
+            signature_prefix = (
+                self._standardize_provider_type(row),
+                str(row.get("Provider_Prefecture", "")).strip(),
+                str(row.get("Provider_City", "")).strip(),
+                max(self._safe_int(row.get("Total_Beds", 0)), 0),
+            )
+            # Treat both raw department breadth and released normalized breadth
+            # as observable.  Japanese department labels can collapse into one
+            # normalized specialty, while the hard gate uses the raw count.
+            signatures.add(
+                (
+                    *signature_prefix,
+                    len(self._extract_normalized_specialties(row.get("Specialties", ""))),
+                )
+            )
+            signatures.add(
+                (*signature_prefix, self._source_specialty_count(row.get("Specialties", "")))
+            )
+        return signatures
+
+    def _avoid_exact_source_signature(
+        self,
+        provider_type: str,
+        prefecture: str,
+        city: str,
+        bed_count: int,
+        specialties: list[str],
+        bed_band: str,
+        source_signatures: set[tuple[str, str, str, int, int]],
+        city_candidates: list[str] | None = None,
+    ) -> tuple[str, int, list[str]]:
+        signature = (provider_type, prefecture, city, int(bed_count), len(specialties))
+        if signature not in source_signatures:
+            return city, bed_count, specialties
+        candidates = city_candidates
+        if candidates is None:
+            candidates = self.city_reference.loc[
+                self.city_reference["prefecture"].astype(str) == str(prefecture), "city"
+            ].dropna().astype(str).drop_duplicates().tolist()
+        for candidate_city in candidates:
+            candidate = (provider_type, prefecture, candidate_city, int(bed_count), len(specialties))
+            if candidate not in source_signatures:
+                return candidate_city, bed_count, specialties
+        lower, upper = self._bed_band_bounds(bed_band)
+        for candidate_bed in [int(bed_count) + 1, int(bed_count) - 1]:
+            if lower <= candidate_bed <= upper:
+                candidate = (provider_type, prefecture, city, candidate_bed, len(specialties))
+                if candidate not in source_signatures:
+                    return city, candidate_bed, specialties
+        altered = list(specialties)
+        if len(altered) > 1:
+            altered = altered[:-1]
+        elif "general_medicine" not in altered:
+            altered.append("general_medicine")
+        else:
+            altered.append("other_specialty")
+        altered = list(dict.fromkeys(altered))
+        altered_signature = (provider_type, prefecture, city, int(bed_count), len(altered))
+        if altered_signature not in source_signatures:
+            return city, bed_count, altered
+
+        # A zero-bed clinic stratum can have neither a bed perturbation nor a
+        # spare municipality, and the source may contain both adjacent specialty
+        # counts.  Fall back to an explicitly generalized synthetic geography so
+        # the no-exact-linkage postcondition remains unconditional.
+        suffix = 1
+        generalized_city = f"{prefecture}内（合成地域）"
+        while (
+            provider_type,
+            prefecture,
+            generalized_city,
+            int(bed_count),
+            len(altered),
+        ) in source_signatures:
+            suffix += 1
+            generalized_city = f"{prefecture}内（合成地域{suffix}）"
+        return generalized_city, bed_count, altered
+
+    def _archetype_pool_indices(self, prepared: pd.DataFrame) -> dict[int, np.ndarray]:
+        """Resolve donor pools once instead of rescanning the source for every row."""
+
+        exact = prepared.groupby(
+            ["_provider_type", "_prefecture", "_bed_band"],
+            sort=False,
+            dropna=False,
+        ).indices
+        type_band = prepared.groupby(
+            ["_provider_type", "_bed_band"],
+            sort=False,
+            dropna=False,
+        ).indices
+        provider_type = prepared.groupby("_provider_type", sort=False, dropna=False).indices
+        minimum = max(int(self.config.minimum_archetype_pool_size), 1)
+        result: dict[int, np.ndarray] = {}
+        all_rows = np.arange(len(prepared), dtype=int)
+        for index, row in prepared.iterrows():
+            candidates = [
+                exact.get((row["_provider_type"], row["_prefecture"], row["_bed_band"])),
+                type_band.get((row["_provider_type"], row["_bed_band"])),
+                provider_type.get(row["_provider_type"]),
+            ]
+            selected = next(
+                (np.asarray(values, dtype=int) for values in candidates if values is not None and len(values) >= minimum),
+                None,
+            )
+            if selected is None:
+                selected = next(
+                    (np.asarray(values, dtype=int) for values in reversed(candidates) if values is not None and len(values)),
+                    all_rows,
+                )
+            result[int(index)] = selected
+        return result
+
+    @staticmethod
+    def _summarize_archetype_pool(
+        prepared: pd.DataFrame,
+        positions: np.ndarray,
+    ) -> dict[str, object]:
+        """Cache reusable donor-pool arrays for large provider masters."""
+
+        pool = prepared.iloc[positions]
+        specialty_sets = [
+            tuple(str(value) for value in values)
+            for values in pool["_specialties"]
+            if isinstance(values, list) and values
+        ]
+        flattened = [specialty for values in specialty_sets for specialty in values]
+        if flattened:
+            frequency = pd.Series(flattened).value_counts()
+            specialty_values = frequency.index.to_numpy(dtype=object)
+            specialty_probabilities = frequency.to_numpy(dtype=float)
+            specialty_probabilities /= specialty_probabilities.sum()
+        else:
+            specialty_values = np.asarray(["general_medicine"], dtype=object)
+            specialty_probabilities = np.asarray([1.0], dtype=float)
+        open_days = pd.to_numeric(
+            pool.get("Open_Days_Count", pd.Series(dtype=float)), errors="coerce"
+        ).dropna().clip(0, 7).to_numpy(dtype=int)
+        return {
+            "bed_counts": pool["_bed_count"].to_numpy(dtype=int),
+            "specialty_sets": specialty_sets or [("general_medicine",)],
+            "specialty_values": specialty_values,
+            "specialty_probabilities": specialty_probabilities,
+            "specialty_counts": np.asarray([len(values) for values in specialty_sets] or [1], dtype=int),
+            "open_days": open_days,
+        }
+
+    def _archetype_pool(self, prepared: pd.DataFrame, base: pd.Series) -> pd.DataFrame:
+        masks = [
+            (prepared["_provider_type"] == base["_provider_type"])
+            & (prepared["_prefecture"] == base["_prefecture"])
+            & (prepared["_bed_band"] == base["_bed_band"]),
+            (prepared["_provider_type"] == base["_provider_type"])
+            & (prepared["_bed_band"] == base["_bed_band"]),
+            prepared["_provider_type"] == base["_provider_type"],
+        ]
+        minimum = max(int(self.config.minimum_archetype_pool_size), 1)
+        for mask in masks:
+            pool = prepared.loc[mask]
+            if len(pool) >= minimum:
+                return pool
+        fallback = prepared.loc[masks[-1]]
+        return fallback if not fallback.empty else prepared
+
+    def _jitter_bed_count(self, values: object, band: str, donor_value: int) -> int:
+        numeric = np.asarray(values, dtype=float).reshape(-1)
+        numeric = numeric[np.isfinite(numeric)].astype(int)
+        sampled = int(numeric[int(self.rng.integers(0, len(numeric)))]) if len(numeric) else int(donor_value)
+        spread = max(int(round(max(sampled, 10) * float(self.config.bed_count_jitter_fraction))), 1)
+        jittered = sampled + int(self.rng.integers(-spread, spread + 1))
+        lower, upper = self._bed_band_bounds(band)
+        jittered = min(max(jittered, lower), upper)
+        if jittered == donor_value and lower < upper:
+            jittered = jittered + 1 if jittered < upper else jittered - 1
+        return max(int(jittered), 0)
+
+    def _sample_city(
+        self,
+        prefecture: str,
+        donor_city: str,
+        *,
+        candidates: list[str] | None = None,
+    ) -> str:
+        cities = candidates
+        if cities is None:
+            cities = self.city_reference.loc[
+                self.city_reference["prefecture"].astype(str) == str(prefecture), "city"
+            ].dropna().astype(str).drop_duplicates().tolist()
+        if not cities:
+            return str(donor_city)
+        candidates = [city for city in cities if city != str(donor_city)] or cities
+        return str(candidates[int(self.rng.integers(0, len(candidates)))])
+
+    def _sample_specialty_set(self, pool: pd.DataFrame, provider_type: str, bed_count: int) -> list[str]:
+        specialty_sets = [list(values) for values in pool["_specialties"] if isinstance(values, list) and values]
+        flattened = [specialty for values in specialty_sets for specialty in values]
+        if not flattened:
+            return ["general_medicine"]
+        frequency = pd.Series(flattened).value_counts()
+        counts = [len(values) for values in specialty_sets] or [1]
+        target_count = int(counts[int(self.rng.integers(0, len(counts)))])
+        if provider_type == "clinic":
+            target_count = min(target_count, 4)
+        elif bed_count >= 200:
+            target_count = max(target_count, 3)
+        target_count = min(max(target_count, 1), len(frequency))
+        probabilities = frequency.to_numpy(dtype=float)
+        probabilities /= probabilities.sum()
+        selected = self.rng.choice(
+            frequency.index.to_numpy(dtype=object),
+            size=target_count,
+            replace=False,
+            p=probabilities,
+        ).tolist()
+        if self.rng.random() >= float(self.config.specialty_resample_probability):
+            selected = list(specialty_sets[int(self.rng.integers(0, len(specialty_sets)))])
+        return list(dict.fromkeys(str(value) for value in selected)) or ["general_medicine"]
+
+    def _sample_specialty_summary(
+        self,
+        summary: dict[str, object],
+        provider_type: str,
+        bed_count: int,
+    ) -> list[str]:
+        specialty_sets = summary["specialty_sets"]
+        values = np.asarray(summary["specialty_values"], dtype=object)
+        probabilities = np.asarray(summary["specialty_probabilities"], dtype=float)
+        counts = np.asarray(summary["specialty_counts"], dtype=int)
+        target_count = int(counts[int(self.rng.integers(0, len(counts)))])
+        if provider_type == "clinic":
+            target_count = min(target_count, 4)
+        elif bed_count >= 200:
+            target_count = max(target_count, 3)
+        target_count = min(max(target_count, 1), len(values))
+        selected = self.rng.choice(
+            values,
+            size=target_count,
+            replace=False,
+            p=probabilities,
+        ).tolist()
+        if self.rng.random() >= float(self.config.specialty_resample_probability):
+            donor_set = specialty_sets[int(self.rng.integers(0, len(specialty_sets)))]
+            selected = list(donor_set)
+        return list(dict.fromkeys(str(value) for value in selected)) or ["general_medicine"]
+
+    def _sample_open_days(self, pool: pd.DataFrame, provider_type: str) -> int:
+        if "Open_Days_Count" not in pool.columns:
+            return 6 if provider_type == "clinic" else 7
+        values = pd.to_numeric(pool["Open_Days_Count"], errors="coerce").dropna().clip(0, 7).astype(int)
+        if values.empty:
+            return 6 if provider_type == "clinic" else 7
+        return int(values.iloc[int(self.rng.integers(0, len(values)))])
+
+    def _sample_open_days_values(self, values: object, provider_type: str) -> int:
+        numeric = np.asarray(values, dtype=int).reshape(-1)
+        if not len(numeric):
+            return 6 if provider_type == "clinic" else 7
+        return int(numeric[int(self.rng.integers(0, len(numeric)))])
+
+    @staticmethod
+    def _bed_band_bounds(band: str) -> tuple[int, int]:
+        return {
+            "0": (0, 0),
+            "1-19": (1, 19),
+            "20-99": (20, 99),
+            "100-199": (100, 199),
+            "200-499": (200, 499),
+            "500+": (500, 999),
+        }.get(str(band), (0, 999))
+
+    @staticmethod
+    def _specialty_breadth_band(count: int) -> str:
+        if count <= 1:
+            return "single"
+        if count <= 4:
+            return "limited"
+        if count <= 9:
+            return "broad"
+        return "tertiary"
 
     def _build_provider_specialties(self, working: pd.DataFrame) -> pd.DataFrame:
         rows: list[dict[str, object]] = []
@@ -293,6 +714,12 @@ class ProviderGenerator:
         df = df.dropna(subset=["Provider_ID", "Provider_Name", "Provider_Prefecture", "Provider_City"])
         df["Provider_ID"] = df["Provider_ID"].astype(str).str.strip()
         df = df.drop_duplicates(subset=["Provider_ID"], keep="first").reset_index(drop=True)
+        return df
+
+    def _sample_hospital_master(self, full_reference: pd.DataFrame) -> pd.DataFrame:
+        """Return the configured generation sample without narrowing linkage scope."""
+
+        df = full_reference.copy(deep=True)
         if self.config.max_providers is not None and len(df) > int(self.config.max_providers):
             dpc_like = df[pd.to_numeric(df.get("Total_Beds", 0), errors="coerce").fillna(0) >= self.config.dpc_min_beds_possible]
             sampled = df.sample(n=int(self.config.max_providers), random_state=self.config.random_seed)
@@ -375,13 +802,35 @@ class ProviderGenerator:
 
         normalized: list[str] = []
         seen: set[str] = set()
+        canonical_specialties = {mapped for _, mapped in self.SPECIALTY_PATTERNS}
+        canonical_specialties.update(
+            {
+                "general_medicine",
+                "other_specialty",
+                *self.config.higher_structural_risk_specialties,
+                *self.config.acute_specialties,
+            }
+        )
         for department in departments:
-            mapped = self._map_single_specialty(department)
+            # Archetype synthesis already emits normalized specialty tokens.  Keep
+            # those tokens intact when the working frame is standardized a second
+            # time instead of collapsing every English token to other_specialty.
+            mapped = department if department in canonical_specialties else self._map_single_specialty(department)
             if mapped not in seen:
                 normalized.append(mapped)
                 seen.add(mapped)
 
         return normalized or ["general_medicine"]
+
+    @staticmethod
+    def _source_specialty_count(specialties: object) -> int:
+        """Count raw source departments using the linkage diagnostic convention."""
+        raw = str(specialties or "").strip()
+        if not raw or raw.lower() in {"nan", "none"}:
+            return 1
+        for separator in ["，", ",", "、", "/", "／", ";", "；"]:
+            raw = raw.replace(separator, "|")
+        return max(len({value.strip() for value in raw.split("|") if value.strip()}), 1)
 
     def _map_single_specialty(self, department: str) -> str:
         text = str(department or "").strip()
@@ -535,6 +984,14 @@ class ProviderGenerator:
         if missing:
             raise FileNotFoundError(f"Missing required input file(s): {missing}")
 
+    @staticmethod
+    def _sha256(path: Path) -> str:
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+
     def _deduplicate_provider_ids(self, df: pd.DataFrame) -> pd.DataFrame:
         if not df["provider_id"].duplicated().any():
             return df
@@ -596,6 +1053,28 @@ class ProviderGenerator:
         min_ranks = df.groupby("provider_id")["specialty_rank"].min()
         if not (min_ranks == 1).all():
             raise ValueError("specialty_rank must start from 1 for every provider.")
+
+    def _validate_no_exact_source_signatures(
+        self,
+        providers: pd.DataFrame,
+        provider_specialties: pd.DataFrame,
+    ) -> None:
+        """Fail closed if release-safe synthesis reproduces a public signature."""
+
+        from japan_claims_anti_fraud.validation.privacy_validation import (
+            provider_source_exact_match_count,
+        )
+
+        exact_count = provider_source_exact_match_count(
+            providers,
+            self.full_hospital_master,
+            provider_specialties=provider_specialties,
+        )
+        if exact_count:
+            raise ValueError(
+                "Release-safe provider synthesis produced "
+                f"{exact_count} exact public-source signature match(es)."
+            )
 
 
 if __name__ == "__main__":

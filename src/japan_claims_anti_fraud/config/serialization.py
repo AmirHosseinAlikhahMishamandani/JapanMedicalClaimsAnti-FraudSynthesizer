@@ -1,19 +1,22 @@
-"""Small dependency-free JSON/YAML helpers for dataclass configs."""
+"""Deterministic JSON/YAML helpers for dataclass configs."""
 
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from dataclasses import fields
 from pathlib import Path
 from typing import Any, get_args, get_origin, get_type_hints
+
+import yaml
 
 
 class SerializableConfig:
     """Mixin for deterministic config serialization.
 
-    The YAML support intentionally covers the simple scalar/list shape of these
-    config dataclasses. It avoids adding a runtime dependency only for writing
-    reproducibility artifacts.
+    YAML is parsed with ``safe_load`` so nested validation thresholds and other
+    structured configuration remain part of the resolved reproducibility
+    contract instead of being flattened or silently discarded.
     """
 
     def to_dict(self) -> dict[str, Any]:
@@ -41,11 +44,24 @@ class SerializableConfig:
     def to_yaml(self, path: str | Path) -> None:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(_dump_simple_yaml(self.to_dict()), encoding="utf-8")
+        path.write_text(
+            yaml.safe_dump(
+                self.to_dict(),
+                allow_unicode=True,
+                default_flow_style=False,
+                sort_keys=False,
+            ),
+            encoding="utf-8",
+        )
 
     @classmethod
     def from_yaml(cls, path: str | Path):
-        return cls.from_dict(_load_simple_yaml(Path(path).read_text(encoding="utf-8")))
+        payload = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+        if payload is None:
+            payload = {}
+        if not isinstance(payload, Mapping):
+            raise ValueError(f"YAML configuration must contain a mapping, got {type(payload).__name__}.")
+        return cls.from_dict(dict(payload))
 
 
 def _serialize_value(value: Any) -> Any:
@@ -79,6 +95,12 @@ def _dump_simple_yaml(data: dict[str, Any]) -> str:
             lines.append(f"{key}:")
             for item in value:
                 lines.append(f"  - {_format_scalar(item)}")
+        elif isinstance(value, dict):
+            lines.append(f"{key}:")
+            for nested_key, nested_value in value.items():
+                if isinstance(nested_value, (list, dict)):
+                    raise ValueError("Simple YAML serialization supports one-level scalar mappings only.")
+                lines.append(f"  {nested_key}: {_format_scalar(nested_value)}")
         else:
             lines.append(f"{key}: {_format_scalar(value)}")
     return "\n".join(lines) + "\n"

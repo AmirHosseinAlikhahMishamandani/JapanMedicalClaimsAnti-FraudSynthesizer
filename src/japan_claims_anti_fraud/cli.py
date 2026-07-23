@@ -5,8 +5,6 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-import pandas as pd
-
 from japan_claims_anti_fraud.config import FraudConfig, GenerationConfig, MLConfig
 from japan_claims_anti_fraud.features.feature_mart_builder import FeatureMartBuilder
 from japan_claims_anti_fraud.fraud import FraudInjectionEngine
@@ -19,7 +17,6 @@ from japan_claims_anti_fraud.pipeline import (
     _write_json,
     _write_parquet_artifacts,
     run_pipeline_from_generation_config,
-    run_pipeline,
 )
 from japan_claims_anti_fraud.generators.validation_engine import ValidationEngine
 from japan_claims_anti_fraud.reporting.plots import write_experiment_report_pngs
@@ -72,7 +69,9 @@ def main(argv: list[str] | None = None) -> int:
                 write_inventory=False,
             )
         elif args.command == "validate":
-            build_validation_report(args.run_dir, Path(args.run_dir) / "validation_report_v2.json")
+            requested = Path(args.run_dir)
+            target = requested / "fraud_injected" if (requested / "fraud_injected").is_dir() else requested
+            build_validation_report(target, requested / "validation_report_v2.json")
         elif args.command == "inject-fraud":
             config = FraudConfig.from_yaml(args.config)
             run_dir = Path(args.run_dir) if args.run_dir else Path("data/synthetic")

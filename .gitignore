@@ -1,4 +1,5 @@
 # Byte-compiled / optimized / DLL files
+.DS_Store
 __pycache__/
 *.py[codz]
 *$py.class
@@ -218,7 +219,21 @@ __marimo__/
 .streamlit/secrets.toml
 
 # Project-generated artifacts
+# Third-party reference tables are acquired/verified locally and are not
+# redistributed until the provenance-and-rights register marks them cleared.
+data/*
+!data/rules/
+!data/rules/**
 data/synthetic/
 outputs/
+revision_work/
+revision_response/
+jdsa_manuscript_v11_final/
+jdsa_manuscript_v12_revision/
+japan_claims_manuscript_code_audit.html
+jdsa_major_revision_task_map.md
+revision_release/
+release/
+submission_package/
 *.prof
 *.pstats

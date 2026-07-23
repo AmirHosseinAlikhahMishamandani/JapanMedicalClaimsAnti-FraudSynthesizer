@@ -22,11 +22,17 @@ classifiers = [
   "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = [
-  "numpy>=1.24",
-  "pandas>=2.0",
-  "pyarrow>=14.0",
-  "PyYAML>=6.0",
-  "scikit-learn>=1.2",
+  "numpy==2.2.6",
+  "pandas==2.3.3",
+  "pyarrow==23.0.1",
+  "PyYAML==6.0.3",
+  "scikit-learn==1.7.2",
+  "scipy==1.16.3",
+  "matplotlib==3.10.7",
+  "networkx==3.6",
+  "joblib==1.5.2",
+  "psutil==7.1.3",
+  "pypdf==6.10.0",
 ]
 
 [project.scripts]
@@ -34,18 +40,17 @@ jclaims = "japan_claims_anti_fraud.cli:main"
 
 [project.optional-dependencies]
 dev = [
-  "pytest>=7.0",
+  "pytest==9.0.3",
+  "hypothesis==6.152.7",
+  "ruff==0.15.13",
 ]
 parquet = [
-  "pyarrow>=14.0",
-]
-performance = [
-  "polars>=0.20",
+  "pyarrow==23.0.1",
 ]
 boosting = [
-  "catboost>=1.2",
-  "lightgbm>=4.0",
-  "xgboost>=2.0",
+  "catboost==1.2.10",
+  "lightgbm==4.6.0",
+  "xgboost==3.2.0",
 ]
 
 [tool.setuptools.packages.find]
@@ -57,4 +62,9 @@ pythonpath = ["src"]
 markers = [
   "slow: manuscript-scale acceptance tests that are not suitable for routine CI",
   "medium: medium-size deterministic acceptance tests",
+  "requires_reference_data: integration tests requiring locally acquired, rights-cleared external reference assets",
 ]
+
+[tool.ruff.lint.per-file-ignores]
+# The legacy checkout entry point bootstraps ``src`` before importing the package.
+"main.py" = ["E402"]
