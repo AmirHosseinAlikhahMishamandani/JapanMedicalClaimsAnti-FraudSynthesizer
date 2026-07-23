@@ -1,4 +1,0 @@
-metric,value,ci_low,ci_high
-PR AUC,0.8777,0.8633,0.8908
-ROC AUC,0.9727,0.9681,0.9767
-Precision at top 1%,1.0,1.0,1.0

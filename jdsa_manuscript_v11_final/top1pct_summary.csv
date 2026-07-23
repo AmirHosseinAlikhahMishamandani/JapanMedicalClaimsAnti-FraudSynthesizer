@@ -1,9 +1,0 @@
-model,precision_at_1pct,recall_at_1pct,amount_at_1pct_yen
-LogisticRegression,1.0,0.327,108389973
-RandomForest,1.0,0.327,12478031
-ExtraTrees,0.984,0.322,1471391
-HistGradientBoosting,1.0,0.327,102867360
-IsolationForest,0.137,0.045,2437306
-XGBoost,1.0,0.327,82105189
-LightGBM,1.0,0.327,104831844
-CatBoost,1.0,0.327,43857095

@@ -1,9 +1,0 @@
-table,rows
-patients,50000
-providers,7640
-episodes,150000
-claims,250823
-claim_diagnoses,430286
-claim_procedures,320999
-claim_drugs,55110
-claim_dpc,12532
