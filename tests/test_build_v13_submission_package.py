@@ -166,7 +166,7 @@ def _production_release_items(
         {
             "schema_version": "confirmatory-evidence-export-v2",
             "validation_status": "PASS",
-            "scenario_id": "confirmatory_seed_202610",
+            "scenario_id": "confirmatory_seed_202611",
             "code_commit": code_commit,
             "run_ids": confirmatory_run_ids,
             "protocol_sha256": protocol_sha256,
@@ -237,7 +237,7 @@ def _production_release_items(
             ),
             [
                 {
-                    "scenario_id": "confirmatory_seed_202610",
+                    "scenario_id": "confirmatory_seed_202611",
                     "evidence_role": (
                         "independent_precommitted_confirmatory"
                     ),
@@ -277,7 +277,7 @@ def _production_release_items(
         / "confirmatory/evidence/confirmatory_selected_hyperparameters.json",
         {
             "schema_version": "confirmatory-selected-hyperparameters-v1",
-            "scenario_id": "confirmatory_seed_202610",
+            "scenario_id": "confirmatory_seed_202611",
             "scenario_seed": package.CONFIRMATORY_SEED,
             "run_id": confirmatory_run_id,
             "generation_run_id": confirmatory_run_ids["generation_run_id"],
@@ -378,7 +378,7 @@ def _production_release_items(
         [
             {
                 "run_id": confirmatory_run_id,
-                "scenario_id": "confirmatory_seed_202610",
+                "scenario_id": "confirmatory_seed_202611",
                 "evidence_role": "independent_precommitted_confirmatory",
                 "outer_fold": fold,
                 "model": selected_model,
@@ -1136,18 +1136,18 @@ def _legacy_fixture(tmp_path: Path) -> tuple[Path, dict[str, object]]:
         "source_to_table_figure_map": "source_map",
         "hashes_and_run_ids": "provenance",
     }
-    confirmatory_run_id = "v13-confirmatory-202610-test"
+    confirmatory_run_id = "v13-confirmatory-202611-test"
     historical_aggregate_run_id = "v13-corrected-historical-test"
     contents = {
         "confirmatory_result": (
             "scenario_id,scenario_seed,combined_run_id,pr_auc,"
             "pr_auc_definition\n"
-            f"confirmatory_seed_202610,202610,{confirmatory_run_id},0.81,"
+            f"confirmatory_seed_202611,202611,{confirmatory_run_id},0.81,"
             "sklearn_average_precision_score_non_interpolated\n"
         ),
         "development_model_comparison": (
             "run_id,scenario_id,model,selection_metric\n"
-            f"{confirmatory_run_id},confirmatory_seed_202610,logistic,"
+            f"{confirmatory_run_id},confirmatory_seed_202611,logistic,"
             "fraud_amount_recovered_at_1pct\n"
         ),
         "fold_summary": (
@@ -1238,7 +1238,7 @@ def _legacy_fixture(tmp_path: Path) -> tuple[Path, dict[str, object]]:
             _mapping(source, archive_path, role, aggregation_level)
         )
 
-    release_tag = "jdsa-v13-confirmatory-202610-test"
+    release_tag = "jdsa-v13-confirmatory-202611-test"
     release_input = _write(
         tmp_path / "release_input" / "README.md",
         "Aggregate-only test release.\n",
@@ -1557,7 +1557,7 @@ def _legacy_fixture(tmp_path: Path) -> tuple[Path, dict[str, object]]:
         },
         "readiness": {
             "selected_confirmatory_seed": package.CONFIRMATORY_SEED,
-            "confirmatory_run_id": "v13-confirmatory-202610-test",
+            "confirmatory_run_id": "v13-confirmatory-202611-test",
             "final_access": {
                 "status": "PASS",
                 "evidence": "single authorized access recorded and sealed",
@@ -1936,10 +1936,10 @@ def _fixture(tmp_path: Path) -> tuple[Path, dict[str, object]]:
     )
 
     confirmatory_run_ids = {
-        "generation_run_id": "generation-confirmatory-202610-test",
+        "generation_run_id": "generation-confirmatory-202611-test",
         "model_experiment_id": "model-confirmatory-test",
         "combined_run_id": (
-            "generation-confirmatory-202610-test:model-confirmatory-test"
+            "generation-confirmatory-202611-test:model-confirmatory-test"
         ),
     }
     confirmatory_run_id = confirmatory_run_ids["combined_run_id"]
@@ -1956,14 +1956,14 @@ def _fixture(tmp_path: Path) -> tuple[Path, dict[str, object]]:
             "scenario_id,scenario_seed,combined_run_id,selected_model,pr_auc,"
             "pr_auc_definition,final_test_access_count,"
             "final_test_access_limit,final_test_access_ledger_sha256\n"
-            "confirmatory_seed_202610,202610,"
+            "confirmatory_seed_202611,202611,"
             f"{confirmatory_run_id},logistic,0.81,"
             "sklearn_average_precision_score_non_interpolated,1,1,"
             f"{'c' * 64}\n"
         ),
         "development_model_comparison": (
             "run_id,scenario_id,model,selection_metric\n"
-            f"{confirmatory_run_id},confirmatory_seed_202610,logistic,"
+            f"{confirmatory_run_id},confirmatory_seed_202611,logistic,"
             "fraud_amount_recovered_at_1pct\n"
         ),
         "fold_summary": (
@@ -2118,7 +2118,7 @@ def _fixture(tmp_path: Path) -> tuple[Path, dict[str, object]]:
         )
     )
 
-    release_tag = "jdsa-v13-confirmatory-202610-test"
+    release_tag = "jdsa-v13-confirmatory-202611-test"
     release_url = (
         "https://github.com/example-org/example-repo/releases/tag/"
         f"{release_tag}"
@@ -3050,7 +3050,7 @@ def test_v13_package_rejects_non_home_local_absolute_paths(tmp_path):
 
 
 def test_release_inventory_rejects_readme_only_archive(tmp_path):
-    release_tag = "jdsa-v13-confirmatory-202610-incomplete"
+    release_tag = "jdsa-v13-confirmatory-202611-incomplete"
     readme = _write(tmp_path / "README.md", "Incomplete public release.\n")
     release_zip = tmp_path / f"{release_tag}.zip"
     build_revision_release(

@@ -538,7 +538,7 @@ def _validate_overlay_identity(manifest: dict[str, Any]) -> None:
         for key in required_strings
     ):
         raise ValueError("v13 overlay manifest identity fields are incomplete.")
-    if manifest.get("confirmatory_seed") != 202610:
+    if manifest.get("confirmatory_seed") != 202611:
         raise ValueError("v13 overlay confirmatory seed is invalid.")
     if (
         manifest.get("selection_metric")

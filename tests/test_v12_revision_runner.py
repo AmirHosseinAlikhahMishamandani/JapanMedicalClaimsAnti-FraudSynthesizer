@@ -296,7 +296,7 @@ def test_confirmatory_protocol_is_registered_last_and_excluded_from_primary_pool
     confirmatory = registered[-1]
 
     assert confirmatory.scenario_id == runner.CONFIRMATORY_SCENARIO_ID
-    assert confirmatory.seed == 202610
+    assert confirmatory.seed == 202611
     assert confirmatory.scenario_id not in {
         scenario.scenario_id for scenario in runner.primary_seed_scenarios()
     }
@@ -315,12 +315,15 @@ def test_confirmatory_protocol_is_registered_last_and_excluded_from_primary_pool
         "configs/manuscript_generation_v12.yaml",
         "configs/manuscript_fraud_v12.yaml",
         "configs/model_categorical_value_policy_v13.yaml",
-        "configs/confirmatory_seed_202610_novelty_audit.json",
+        "configs/confirmatory_seed_202611_novelty_audit.json",
         "configs/ml_manuscript_v12.yaml",
         "configs/validation_config_v12.yaml",
         "scripts/run_revision_experiments.py",
         "src/japan_claims_anti_fraud/features/categorical_provenance.py",
         "src/japan_claims_anti_fraud/features/feature_mart_builder.py",
+        "src/japan_claims_anti_fraud/features/graph_features.py",
+        "src/japan_claims_anti_fraud/features/leakage_scanner.py",
+        "src/japan_claims_anti_fraud/ml/frozen_protocol.py",
         "src/japan_claims_anti_fraud/ml/metric_contract.py",
     }
 

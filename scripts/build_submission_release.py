@@ -39,9 +39,9 @@ from japan_claims_anti_fraud.release_builder import (  # noqa: E402
 
 
 HISTORICAL_SCENARIOS = CORRECTED_HISTORICAL_SCENARIO_IDS
-CONFIRMATORY_SCENARIO = "confirmatory_seed_202610"
+CONFIRMATORY_SCENARIO = "confirmatory_seed_202611"
 RELEASE_ID_PATTERN = re.compile(
-    r"jdsa-404d6841-v13-confirmatory-202610-[0-9]{8}"
+    r"jdsa-404d6841-v13-confirmatory-202611-[0-9]{8}"
 )
 RELEASE_INVENTORY_SCHEMA = "v13-public-release-inventory-v2"
 RELEASE_PAYLOAD_GRAPH_SCHEMA = "v13-release-payload-graph-v1"
@@ -172,7 +172,7 @@ def build_submission_release(
     if RELEASE_ID_PATTERN.fullmatch(str(release_id)) is None:
         raise ValueError(
             "Release ID must include the v13 confirmatory seed and date: "
-            "jdsa-404d6841-v13-confirmatory-202610-YYYYMMDD"
+            "jdsa-404d6841-v13-confirmatory-202611-YYYYMMDD"
         )
     current_release_url = release_url or (
         f"{GITHUB_RELEASE_BASE_URL}/{release_id}"
@@ -723,7 +723,7 @@ def _v13_release_inventory(
             "private_source_sha256": _sha256(
                 confirmatory_manifest_path
             ),
-            "seed": 202610,
+            "seed": 202611,
             "run_ids": confirmatory_run_ids,
             "protocol_sha256": protocol_sha256,
             "freeze_sha256": freeze_sha256,

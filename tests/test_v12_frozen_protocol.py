@@ -84,10 +84,10 @@ def _config(**overrides) -> MLConfig:
 def _confirmatory_binding() -> dict[str, object]:
     return {
         "schema_version": "confirmatory-protocol-binding-v1",
-        "scenario_id": "confirmatory_seed_202610",
+        "scenario_id": "confirmatory_seed_202611",
         "evidence_role": "independent_precommitted_confirmatory",
         "pooling_policy": "excluded_from_primary_multiseed_aggregate",
-        "protocol_project_relative": "configs/confirmatory_protocol_202610.yaml",
+        "protocol_project_relative": "configs/confirmatory_protocol_202611.yaml",
         "protocol_sha256": "1" * 64,
         "preaccess_attestation_project_relative": (
             "confirmatory_preaccess_attestation.json"
@@ -543,7 +543,7 @@ def test_frozen_experiment_selects_before_single_final_access(tmp_path):
     assert access["access_count"] == 1
     assert access["status"] == "FINAL_TEST_EVALUATED_ONCE"
     assert access["evaluation_completed_at"]
-    assert access["confirmatory_scenario_id"] == "confirmatory_seed_202610"
+    assert access["confirmatory_scenario_id"] == "confirmatory_seed_202611"
     assert access["confirmatory_protocol_binding_sha256"]
     assert access == json.loads(external_ledger.read_text(encoding="utf-8"))
     assert (output / "final_test_claim_ids.csv").is_file()

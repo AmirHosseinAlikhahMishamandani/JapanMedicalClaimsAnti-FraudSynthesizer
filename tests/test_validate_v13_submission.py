@@ -68,7 +68,7 @@ def _asset_manifest(asset_root: Path) -> Path:
             "historical_aggregate_run_id": "ten-scenario-corrected-fixture",
             "primary_diagnostic_run_ids": {"combined_run_id": "historical-fixture"},
             "confirmatory_run_ids": {"combined_run_id": "confirmatory-fixture"},
-            "confirmatory_seed": 202610,
+            "confirmatory_seed": 202611,
             "selection_metric": "fraud_amount_recovered_at_1pct",
             "selection_metric_unit": "JPY",
             "pr_auc_definition": qa.PR_AUC_DEFINITION,
@@ -230,11 +230,11 @@ def _fixture_project(tmp_path: Path) -> dict[str, object]:
     current_hash = "b" * 64
     release_url = (
         "https://github.com/example/project/releases/tag/"
-        "jdsa-404d6841-v13-confirmatory-202610-test"
+        "jdsa-404d6841-v13-confirmatory-202611-test"
     )
-    artifact_path = "outputs/revision_runs/v13-confirmatory-202610-test"
+    artifact_path = "outputs/revision_runs/v13-confirmatory-202611-test"
     shared_provenance = (
-        f"Current seed 202610. Commit {current_commit}. "
+        f"Current seed 202611. Commit {current_commit}. "
         f"Protocol SHA-256 {current_hash}. "
         f"Release <{release_url}>. Artifact {artifact_path}.\n"
     )
@@ -474,7 +474,7 @@ def _fixture_project(tmp_path: Path) -> dict[str, object]:
         policy,
         {
             "schema_version": qa.POLICY_SCHEMA,
-            "current_confirmatory_seed": 202610,
+            "current_confirmatory_seed": 202611,
             "allowed_commit_ids": [current_commit],
             "allowed_sha256": [current_hash, evidence_sha],
             "allowed_urls": [release_url],
@@ -488,7 +488,7 @@ def _fixture_project(tmp_path: Path) -> dict[str, object]:
             ],
             "scan_files": scan_files,
             "required_occurrences": {
-                "202610": scan_files,
+                "202611": scan_files,
                 current_commit: [
                     "submission_ready_v13/UPLOAD_GUIDE.md",
                     "submission_ready_v13/FINAL_SUBMISSION_READINESS_REPORT.md",
@@ -925,7 +925,7 @@ def test_experiment_reconciliation_rejects_fabricated_rehashed_source_csv(
         },
         "confirmatory_manifest": {
             "schema_version": "confirmatory-evidence-export-v2",
-            "scenario_id": "confirmatory_seed_202610",
+            "scenario_id": "confirmatory_seed_202611",
             "code_commit": "c" * 40,
             "run_ids": confirmatory_run_ids,
             "source_artifact_sha256": confirmatory_source_hashes,
@@ -1002,7 +1002,7 @@ def test_experiment_reconciliation_rejects_fabricated_rehashed_source_csv(
                 diagnostic_run_ids
                 if root_key == "primary_diagnostic_scenario"
                 else {
-                    "scenario_id": "confirmatory_seed_202610",
+                    "scenario_id": "confirmatory_seed_202611",
                     **confirmatory_run_ids,
                 }
             )
@@ -1721,7 +1721,7 @@ def test_prepackage_release_gate_calls_archive_receipt_and_remote_verifier(
         "execution_commit": "1" * 40,
     }
     release_payload = {
-        "tag": "jdsa-v13-confirmatory-202610-test",
+        "tag": "jdsa-v13-confirmatory-202611-test",
         "url": "https://github.com/example/project/releases/tag/test",
     }
     _write_json(
@@ -1925,7 +1925,7 @@ def test_postpackage_verifier_binds_exact_bytes_and_double_build_receipt(
         },
     )
     release_recheck = {
-        "tag": "jdsa-v13-confirmatory-202610-test",
+        "tag": "jdsa-v13-confirmatory-202611-test",
         "url": "https://github.com/example/project/releases/tag/test",
         "zip_sha256": "2" * 64,
         "receipt_sha256": "3" * 64,
@@ -1957,7 +1957,7 @@ def test_postpackage_verifier_binds_exact_bytes_and_double_build_receipt(
         {"gate": "fixture", "status": "PASS", "evidence": "Fixture leakage audit."}
     ]
     prepackage_readiness = {
-        "selected_confirmatory_seed": 202610,
+        "selected_confirmatory_seed": 202611,
         "confirmatory_run_id": "confirmatory-fixture",
         "final_access": {"status": "PASS", "count": 1, "limit": 1},
         "final_model": {"name": "fixture-model"},

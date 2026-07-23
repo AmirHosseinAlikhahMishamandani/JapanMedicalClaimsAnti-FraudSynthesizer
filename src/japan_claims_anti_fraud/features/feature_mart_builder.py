@@ -1480,7 +1480,8 @@ def _lineage_spec(feature_name: str) -> dict[str, object]:
         "max_shared_patient_edge_weight_prior", "shared_patient_count_with_peer_providers_prior", "provider_community_id_prior",
         "community_density_prior", "suspicious_bridge_score_prior", "patient_provider_edge_age_days",
         "patient_provider_repeat_count_prior", "patient_provider_visit_count_prior",
-        "patient_provider_continuity_score", "provider_patient_degree", "shared_patient_cluster_score",
+        "patient_provider_continuity_score", "provider_patient_degree",
+        "max_projected_edge_weight_per_provider_degree_prior",
         "provider_graph_degree", "provider_graph_betweenness", "provider_graph_clustering_coefficient",
         "provider_collusion_score", "provider_community_id",
     }
@@ -1510,7 +1511,10 @@ def _lineage_spec(feature_name: str) -> dict[str, object]:
         "patient_provider_visit_count_prior": "Alias of patient_provider_repeat_count_prior.",
         "patient_provider_continuity_score": "Prior patient-provider claim count divided by all prior claims for the patient.",
         "provider_patient_degree": "Alias of the prior bipartite provider degree (distinct prior patients).",
-        "shared_patient_cluster_score": "Maximum shared-patient projected edge weight divided by prior bipartite provider degree.",
+        "max_projected_edge_weight_per_provider_degree_prior": (
+            "Maximum projected-provider edge weight divided by prior bipartite "
+            "provider degree."
+        ),
         "provider_graph_degree": "Projected-provider degree on the lagged projected graph.",
         "provider_graph_betweenness": "Alias of provider_betweenness_prior using the actual graph algorithm.",
         "provider_graph_clustering_coefficient": "Alias of provider_clustering_projected_prior using the actual graph algorithm.",

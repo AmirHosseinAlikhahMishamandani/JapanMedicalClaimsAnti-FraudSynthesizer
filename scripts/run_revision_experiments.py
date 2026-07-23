@@ -141,8 +141,8 @@ FROZEN_SPLIT_BOUNDARY_NAMES = (
     "final_test_start",
     "final_test_end",
 )
-CONFIRMATORY_SCENARIO_ID = "confirmatory_seed_202610"
-CONFIRMATORY_PROTOCOL_RELATIVE = Path("configs/confirmatory_protocol_202610.yaml")
+CONFIRMATORY_SCENARIO_ID = "confirmatory_seed_202611"
+CONFIRMATORY_PROTOCOL_RELATIVE = Path("configs/confirmatory_protocol_202611.yaml")
 CONFIRMATORY_ATTESTATION_NAME = "confirmatory_preaccess_attestation.json"
 
 
@@ -355,7 +355,7 @@ def _confirmatory_protocol_inputs(
     if (
         payload.get("schema_version") != "confirmatory-holdout-protocol-v2"
         or payload.get("protocol_id")
-        != "jdsa-404d6841-v13-confirmatory-202610"
+        != "jdsa-404d6841-v13-confirmatory-202611"
         or payload.get("scenario") != expected_scenario
     ):
         raise RuntimeError(
@@ -437,7 +437,10 @@ def _confirmatory_protocol_inputs(
         "ml_config",
         "experiment_runner",
         "feature_builder",
+        "graph_feature_builder",
         "categorical_audit",
+        "leakage_scanner",
+        "frozen_protocol",
         "metric_contract",
     }
     if set(bound) != expected_input_keys | {"rule"}:
@@ -464,7 +467,7 @@ def _confirmatory_protocol_inputs(
             novelty.get("candidate_seed") == scenario.seed,
             novelty.get("candidate_status")
             == "UNUSED_IN_EQUIVALENT_SCENARIO_OR_MASTER_ROLE",
-            novelty.get("decision") == "USE_SEED_202610",
+            novelty.get("decision") == "USE_SEED_202611",
             isinstance(novelty.get("local_audit"), dict),
             novelty.get("local_audit", {}).get("status") == "PASS",
             novelty.get("local_audit", {}).get(
@@ -498,11 +501,11 @@ def _build_confirmatory_preaccess_attestation(
         ) from exc
     if (
         not output_relative.startswith("outputs/")
-        or "202610" not in output_root.name
+        or "202611" not in output_root.name
     ):
         raise RuntimeError(
             "The confirmatory output root must be under outputs/ and include "
-            "the precommitted seed 202610 in its basename."
+            "the precommitted seed 202611 in its basename."
         )
     scenario = confirmatory_scenario()
     _, bound_hashes = _confirmatory_protocol_inputs(project_root, scenario)
@@ -543,7 +546,7 @@ def _build_confirmatory_preaccess_attestation(
         "prior_matching_scenario_manifest_count": 0,
         "scenario_seed_novelty_status": "PASS",
         "scenario_seed_novelty_scope": (
-            "No prior scenario manifest used 202610 as its scenario/master seed; "
+            "No prior scenario manifest used 202611 as its scenario/master seed; "
             "numeric offset seeds in other named roles are not claimed as novel."
         ),
         "inspection_status_at_launch": (

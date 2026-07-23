@@ -437,6 +437,13 @@ def test_graph_features_use_lagged_month_snapshot_and_same_day_batching():
     assert graph.loc["F2", "provider_graph_degree"] == 2
     assert graph.loc["F2", "provider_graph_betweenness"] == pytest.approx(1.0)
     assert graph.loc["F2", "max_shared_patient_edge_weight_prior"] == 1
+    assert (
+        graph.loc[
+            "F2", "max_projected_edge_weight_per_provider_degree_prior"
+        ]
+        == pytest.approx(0.5)
+    )
+    assert "shared_patient_cluster_score" not in graph.columns
     assert graph.loc["F2", "provider_pagerank_prior"] == pytest.approx(0.4864865, abs=5e-5)
     assert graph.loc["F1", "provider_clustering_projected_prior"] == 0
     assert graph.loc["F1", "provider_community_id_prior"] == 0

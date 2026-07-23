@@ -4,7 +4,7 @@
 The generator has two deliberately narrow inputs:
 
 * the corrected ten-scenario historical aggregate; and
-* the aggregate-only seed-202610 confirmatory evidence export.
+* the aggregate-only seed-202611 confirmatory evidence export.
 
 It never opens predictions, claim rows, labels, fold assignments, or identifiers.
 Every consumed file is hash-bound by its source manifest, and every generated file
@@ -41,8 +41,8 @@ ASSET_SCHEMA = "v13-manuscript-assets-v1"
 HISTORICAL_SCHEMA = "ten-scenario-corrected-aggregate-v1"
 COMPARISON_SCHEMA = "old-vs-corrected-leakage-comparison-v2"
 CONFIRMATORY_SCHEMA = "confirmatory-evidence-export-v2"
-CONFIRMATORY_SCENARIO_ID = "confirmatory_seed_202610"
-CONFIRMATORY_SEED = 202610
+CONFIRMATORY_SCENARIO_ID = "confirmatory_seed_202611"
+CONFIRMATORY_SEED = 202611
 CONFIRMATORY_ROLE = "independent_precommitted_confirmatory"
 CONFIRMATORY_POOLING = "excluded_from_primary_multiseed_aggregate"
 HISTORICAL_ROLE = "corrected_historical_diagnostic_supporting"
@@ -2193,10 +2193,10 @@ def _write_figure_caption_metadata(
             "figure_id": "Fig_v13_confirmatory_development",
             "stem": "Fig_v13_confirmatory_development",
             "source_stem": "Fig_v13_confirmatory_development",
-            "title": "Seed-202610 development model comparison",
+            "title": "Seed-202611 development model comparison",
             "caption": (
                 "Nested temporal development comparison for the precommitted "
-                "seed-202610 confirmation. Selection used exact top-1% recovered "
+                "seed-202611 confirmation. Selection used exact top-1% recovered "
                 "synthetic yen; no fallback metric was permitted."
             ),
             "plot_function": "_plot_development",
@@ -2216,7 +2216,7 @@ def _write_figure_caption_metadata(
             "figure_id": "Fig_v13_confirmatory_calibration",
             "stem": "Fig_v13_confirmatory_calibration",
             "source_stem": "Fig_v13_confirmatory_calibration",
-            "title": "Seed-202610 final-interval calibration",
+            "title": "Seed-202611 final-interval calibration",
             "caption": (
                 "Calibration of frozen calibrated probabilities on the single-"
                 "access confirmatory final interval. The curve is aggregate-only."
@@ -2567,7 +2567,7 @@ def _disclosures() -> dict[str, Any]:
                 "Diagnostic supporting evidence with prior final-period access; "
                 "not independent confirmation."
             ),
-            "confirmatory_seed_202610": (
+            "confirmatory_seed_202611": (
                 "Independent precommitted confirmatory evidence, excluded from "
                 "the historical aggregate."
             ),
@@ -2823,7 +2823,7 @@ def _plot_development(frame: pd.DataFrame, png: Path, pdf: Path) -> None:
     )
     axis.set_yticks(y, order["model"].astype(str))
     axis.set_xlabel("Development selection value (JPY millions at 1%)")
-    axis.set_title("Seed-202610 confirmatory development model comparison")
+    axis.set_title("Seed-202611 confirmatory development model comparison")
     axis.grid(axis="x", color="#DCE2EA", linewidth=0.7)
     axis.set_axisbelow(True)
     figure.tight_layout()
@@ -2848,7 +2848,7 @@ def _plot_calibration(frame: pd.DataFrame, png: Path, pdf: Path) -> None:
         ylim=(0, 1),
         xlabel="Mean predicted probability",
         ylabel="Observed fraud fraction",
-        title="Seed-202610 confirmatory final-interval calibration",
+        title="Seed-202611 confirmatory final-interval calibration",
     )
     axis.grid(color="#DCE2EA", linewidth=0.7)
     axis.set_axisbelow(True)

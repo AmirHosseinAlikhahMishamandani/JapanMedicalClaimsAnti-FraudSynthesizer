@@ -437,8 +437,8 @@ def _write_historical_manifest(
 def _confirmatory_fixture(tmp_path: Path) -> Path:
     root = tmp_path / "confirmatory"
     root.mkdir()
-    generation_run_id = "run_confirmatory_202610"
-    model_experiment_id = "exp_confirmatory_202610"
+    generation_run_id = "run_confirmatory_202611"
+    model_experiment_id = "exp_confirmatory_202611"
     combined_run_id = f"{generation_run_id}:{model_experiment_id}"
     result = pd.DataFrame(
         [
@@ -769,7 +769,7 @@ def test_generate_v13_assets_are_hash_bound_public_safe_and_deterministic(
     second_manifest = assets.generate_assets(historical, confirmatory, second)
 
     assert first_manifest["validation_status"] == "PASS"
-    assert first_manifest["confirmatory_seed"] == 202610
+    assert first_manifest["confirmatory_seed"] == 202611
     assert first_manifest["pr_auc_definition"] == assets.PR_AUC_DEFINITION
     assert first_manifest["generated_files"] == second_manifest["generated_files"]
     assert (first / "figures" / "Fig_v13_confirmatory_calibration.pdf").is_file()
@@ -809,7 +809,7 @@ def test_generate_v13_assets_are_hash_bound_public_safe_and_deterministic(
         if record["table_id"] == "Table_v13_confirmatory_result"
     )
     assert confirmatory_table["run_ids"]["combined_run_id"].endswith(
-        ":exp_confirmatory_202610"
+        ":exp_confirmatory_202611"
     )
     assert confirmatory_table["generation_script"] == (
         "scripts/generate_v13_manuscript_assets.py"

@@ -51,7 +51,7 @@ from japan_claims_anti_fraud.validation.v13_dod_contract import (  # noqa: E402
 
 SCHEMA_VERSION = "jdsa-v13-submission-package-spec-v1"
 SUBMISSION_ID = "404d6841-2545-4cd8-8142-bff6a08e3b1d"
-CONFIRMATORY_SEED = 202610
+CONFIRMATORY_SEED = 202611
 
 CLEAN_PDF = "01_Manuscript_Revised_Clean.pdf"
 RESPONSE_PDF = "02_Response_to_Editor_and_Reviewers.pdf"
@@ -1086,7 +1086,7 @@ def _validate_supplementary_csv_semantics(
     if role == "confirmatory_result":
         row = rows[0]
         if (
-            row["scenario_id"] != "confirmatory_seed_202610"
+            row["scenario_id"] != "confirmatory_seed_202611"
             or row["scenario_seed"] != str(CONFIRMATORY_SEED)
             or row["pr_auc_definition"]
             != "sklearn_average_precision_score_non_interpolated"
@@ -1104,7 +1104,7 @@ def _validate_supplementary_csv_semantics(
             )
     if role == "development_model_comparison" and (
         {row["scenario_id"] for row in rows}
-        != {"confirmatory_seed_202610"}
+        != {"confirmatory_seed_202611"}
         or {row["selection_metric"] for row in rows}
         != {"fraud_amount_recovered_at_1pct"}
     ):
@@ -1832,7 +1832,7 @@ def _project_release_supplementary_authorities(
         if (
             selected.get("schema_version")
             != "confirmatory-selected-hyperparameters-v1"
-            or selected.get("scenario_id") != "confirmatory_seed_202610"
+            or selected.get("scenario_id") != "confirmatory_seed_202611"
             or selected.get("scenario_seed") != CONFIRMATORY_SEED
             or selected.get("run_id") != confirmatory_run_id
             or selected.get("selection_metric")
@@ -1889,7 +1889,7 @@ def _project_release_supplementary_authorities(
             )
         result = result_rows[0]
         if (
-            result["scenario_id"] != "confirmatory_seed_202610"
+            result["scenario_id"] != "confirmatory_seed_202611"
             or result["scenario_seed"] != str(CONFIRMATORY_SEED)
             or result["combined_run_id"] != confirmatory_run_id
             or result["selected_model"] != selected_model
@@ -1946,7 +1946,7 @@ def _project_release_supplementary_authorities(
             [
                 {
                     "run_id": confirmatory_run_id,
-                    "scenario_id": "confirmatory_seed_202610",
+                    "scenario_id": "confirmatory_seed_202611",
                     "model": row["model"],
                     "selection_metric": row["selection_metric"],
                 }
@@ -2009,7 +2009,7 @@ def _project_release_supplementary_authorities(
             or {
                 row["scenario_id"] for row in fold_rows
             }
-            != {"confirmatory_seed_202610"}
+            != {"confirmatory_seed_202611"}
             or {
                 row.get("evaluation_scope") for row in fold_rows
             }
@@ -4676,7 +4676,7 @@ def _validate_v13_release_inventory(
             != "confirmatory-evidence-export-v2"
             or confirmatory_manifest.get("validation_status") != "PASS"
             or confirmatory_manifest.get("scenario_id")
-            != "confirmatory_seed_202610"
+            != "confirmatory_seed_202611"
             or confirmatory_manifest.get("code_commit") != code_commit
             or confirmatory_manifest.get("run_ids")
             != dict(confirmatory_run_ids)
@@ -4917,8 +4917,8 @@ def _validate_release(
         "release",
     )
     tag = _require_nonempty_string(release["tag"], "release.tag")
-    if "v13" not in tag or "202610" not in tag:
-        raise ValueError("release.tag must identify v13 and seed 202610.")
+    if "v13" not in tag or "202611" not in tag:
+        raise ValueError("release.tag must identify v13 and seed 202611.")
     url = _require_nonempty_string(release["url"], "release.url")
     url_match = _GITHUB_RELEASE_URL_RE.fullmatch(url)
     if url_match is None or url_match.group("tag") != tag:

@@ -26,7 +26,7 @@ def _evidence(tmp_path: Path) -> Path:
     evidence = tmp_path / "evidence"
     evidence.mkdir()
     result = {
-        "scenario_id": "confirmatory_seed_202610",
+        "scenario_id": "confirmatory_seed_202611",
         "pooling_policy": "excluded_from_primary_multiseed_aggregate",
         "evaluation_scope": "precommitted_new_seed_single_access_final_interval",
         "selected_model": "LogisticRegression",
@@ -127,7 +127,7 @@ def _evidence(tmp_path: Path) -> Path:
         json.dumps(
             {
                 "validation_status": "PASS",
-                "scenario_id": "confirmatory_seed_202610",
+                "scenario_id": "confirmatory_seed_202611",
                 "public_final_scope": "precommitted_new_seed_single_access_final_interval",
                 "exported_files": exported,
             }
@@ -182,7 +182,7 @@ def test_generate_confirmatory_manuscript_assets(tmp_path):
             manuscript / "figures" / "captions" / "Fig7_calibration_curve_caption.json"
         ).read_text(encoding="utf-8")
     )
-    assert caption["scenario_id"] == "confirmatory_seed_202610"
+    assert caption["scenario_id"] == "confirmatory_seed_202611"
 
 
 @pytest.mark.parametrize(

@@ -17,6 +17,10 @@ from japan_claims_anti_fraud.features.feature_mart_builder import (
     restore_source_clinical_episode_semantics,
 )
 from japan_claims_anti_fraud.features.leakage_scanner import scan_feature_columns
+from japan_claims_anti_fraud.ml.frozen_protocol import (
+    FrozenProtocolError,
+    _write_fitted_transformed_feature_audit,
+)
 from japan_claims_anti_fraud.ml.models import get_model, make_tabular_pipeline
 
 
@@ -395,7 +399,11 @@ def test_historical_inserted_episode_semantics_restore_from_clean_source():
 
 def test_fitted_encoder_names_do_not_contain_fraud_taxonomy():
     X = _projection(["C1", "C2"]).drop(columns=["_claim_id", "_is_fraud"])
-    X = X[MODEL_CATEGORICAL_FEATURES]
+    X["max_projected_edge_weight_per_provider_degree_prior"] = [0.0, 0.5]
+    X = X[
+        MODEL_CATEGORICAL_FEATURES
+        + ["max_projected_edge_weight_per_provider_degree_prior"]
+    ]
     y = pd.Series([0, 1])
     model = make_tabular_pipeline(get_model("LogisticRegression"), X)
     model.fit(X, y)
@@ -422,3 +430,50 @@ def test_fitted_encoder_names_do_not_contain_fraud_taxonomy():
             "unbundling",
         ]
     )
+
+
+def test_production_fitted_name_audit_blocks_subtype_alias_and_accepts_neutral_name(
+    tmp_path,
+):
+    y = pd.Series([0, 1, 0, 1])
+    ambiguous = pd.DataFrame(
+        {"shared_patient_cluster_score": [0.0, 0.5, 0.1, 0.8]}
+    )
+    ambiguous_model = make_tabular_pipeline(
+        get_model("LogisticRegression"),
+        ambiguous,
+    )
+    ambiguous_model.fit(ambiguous, y)
+    ambiguous_output = tmp_path / "ambiguous"
+    ambiguous_output.mkdir()
+    with pytest.raises(FrozenProtocolError, match="shared_patient_cluster_score"):
+        _write_fitted_transformed_feature_audit(
+            ambiguous_model,
+            list(ambiguous.columns),
+            ambiguous_output,
+        )
+
+    neutral = ambiguous.rename(
+        columns={
+            "shared_patient_cluster_score": (
+                "max_projected_edge_weight_per_provider_degree_prior"
+            )
+        }
+    )
+    neutral_model = make_tabular_pipeline(
+        get_model("LogisticRegression"),
+        neutral,
+    )
+    neutral_model.fit(neutral, y)
+    neutral_output = tmp_path / "neutral"
+    neutral_output.mkdir()
+    artifacts = _write_fitted_transformed_feature_audit(
+        neutral_model,
+        list(neutral.columns),
+        neutral_output,
+    )
+
+    assert set(artifacts) == {
+        "fitted_transformed_feature_audit_sha256",
+        "fitted_transformed_feature_contract_sha256",
+    }

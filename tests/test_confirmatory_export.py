@@ -43,7 +43,7 @@ def _tree_hashes(path: Path) -> dict[str, str]:
 
 
 def _refresh_model_checkpoint(output: Path) -> None:
-    scenario = output / "confirmatory_seed_202610"
+    scenario = output / "confirmatory_seed_202611"
     checkpoint_path = scenario / "checkpoints" / "model.json"
     checkpoint = json.loads(checkpoint_path.read_text(encoding="utf-8"))
     checkpoint["output_hashes"] = _tree_hashes(scenario / "model")
@@ -64,16 +64,16 @@ def _refresh_model_checkpoint(output: Path) -> None:
 def _fixture(tmp_path: Path) -> tuple[Path, Path]:
     project = tmp_path / "project"
     output = project / "outputs" / "confirmatory"
-    scenario = output / "confirmatory_seed_202610"
+    scenario = output / "confirmatory_seed_202611"
     model = scenario / "model"
     checkpoints = scenario / "checkpoints"
     model.mkdir(parents=True)
     checkpoints.mkdir()
     _write_json(
         scenario / "generate" / "manifest.json",
-        {"run_id": "run_confirmatory_202610"},
+        {"run_id": "run_confirmatory_202611"},
     )
-    protocol = project / "configs" / "confirmatory_protocol_202610.yaml"
+    protocol = project / "configs" / "confirmatory_protocol_202611.yaml"
     protocol.parent.mkdir(parents=True)
     protocol.write_text(
         "schema_version: confirmatory-holdout-protocol-v1\n", encoding="utf-8"
@@ -86,8 +86,8 @@ def _fixture(tmp_path: Path) -> tuple[Path, Path]:
     _write_json(output / "execution_identity.json", identity)
     attestation = {
         "schema_version": "confirmatory-preaccess-attestation-v1",
-        "scenario_id": "confirmatory_seed_202610",
-        "scenario_seed": 202610,
+        "scenario_id": "confirmatory_seed_202611",
+        "scenario_seed": 202611,
         "evidence_role": "independent_precommitted_confirmatory",
         "pooling_policy": "excluded_from_primary_multiseed_aggregate",
         "output_root_was_absent_before_launch": True,
@@ -106,8 +106,8 @@ def _fixture(tmp_path: Path) -> tuple[Path, Path]:
         output / "orchestration_plan.json",
         {
             "schema_version": "revision-experiment-plan-v2",
-            "selected_scenarios": ["confirmatory_seed_202610"],
-            "confirmatory_scenario": "confirmatory_seed_202610",
+            "selected_scenarios": ["confirmatory_seed_202611"],
+            "confirmatory_scenario": "confirmatory_seed_202611",
             "confirmatory_pooling_policy": "excluded_from_primary_multiseed_aggregate",
         },
     )
@@ -120,8 +120,8 @@ def _fixture(tmp_path: Path) -> tuple[Path, Path]:
         },
     )
     scenario_payload = {
-        "scenario_id": "confirmatory_seed_202610",
-        "seed": 202610,
+        "scenario_id": "confirmatory_seed_202611",
+        "seed": 202611,
         "n_patients": 50_000,
         "n_episodes": 150_000,
         "requested_mutation_event_rate": 0.03,
@@ -149,7 +149,7 @@ def _fixture(tmp_path: Path) -> tuple[Path, Path]:
         _write_json(
             path,
             {
-                "scenario_id": "confirmatory_seed_202610",
+                "scenario_id": "confirmatory_seed_202611",
                 "stage": stage,
                 "status": "COMPLETE",
                 "input_fingerprint": identity["fingerprint_sha256"],
@@ -160,7 +160,7 @@ def _fixture(tmp_path: Path) -> tuple[Path, Path]:
     _write_json(
         scenario / "scenario_completion.json",
         {
-            "scenario_id": "confirmatory_seed_202610",
+            "scenario_id": "confirmatory_seed_202611",
             "status": "COMPLETE",
             "stages": stages,
             "stage_checkpoint_sha256": checkpoint_hashes,
@@ -168,10 +168,10 @@ def _fixture(tmp_path: Path) -> tuple[Path, Path]:
     )
     binding = {
         "schema_version": "confirmatory-protocol-binding-v1",
-        "scenario_id": "confirmatory_seed_202610",
+        "scenario_id": "confirmatory_seed_202611",
         "evidence_role": "independent_precommitted_confirmatory",
         "pooling_policy": "excluded_from_primary_multiseed_aggregate",
-        "protocol_project_relative": "configs/confirmatory_protocol_202610.yaml",
+        "protocol_project_relative": "configs/confirmatory_protocol_202611.yaml",
         "protocol_sha256": _sha(protocol),
         "preaccess_attestation_project_relative": "confirmatory_preaccess_attestation.json",
         "preaccess_attestation_sha256": _sha(attestation_path),
@@ -469,7 +469,7 @@ def _fixture(tmp_path: Path) -> tuple[Path, Path]:
         "access_limit": 1,
         "access_count": 1,
         "freeze_sha256": _sha(freeze_path),
-        "confirmatory_scenario_id": "confirmatory_seed_202610",
+        "confirmatory_scenario_id": "confirmatory_seed_202611",
         "confirmatory_protocol_binding_sha256": binding_hash,
         "final_feature_contract_sha256": feature_artifact_hashes[
             "final_feature_contract_sha256"
@@ -501,7 +501,7 @@ def _fixture(tmp_path: Path) -> tuple[Path, Path]:
     _write_json(
         model / "experiment_manifest.json",
         {
-            "experiment_id": "exp_confirmatory_202610",
+            "experiment_id": "exp_confirmatory_202611",
             "confirmatory_protocol_binding": binding,
             "confirmatory_protocol_binding_sha256": binding_hash,
             "freeze_sha256": _sha(freeze_path),
@@ -654,7 +654,7 @@ def _fixture(tmp_path: Path) -> tuple[Path, Path]:
         _write_json(
             checkpoint_path,
             {
-                "scenario_id": "confirmatory_seed_202610",
+                "scenario_id": "confirmatory_seed_202611",
                 "stage": stage,
                 "status": "COMPLETE",
                 "input_fingerprint": identity["fingerprint_sha256"],
@@ -667,7 +667,7 @@ def _fixture(tmp_path: Path) -> tuple[Path, Path]:
     _write_json(
         scenario / "scenario_completion.json",
         {
-            "scenario_id": "confirmatory_seed_202610",
+            "scenario_id": "confirmatory_seed_202611",
             "status": "COMPLETE",
             "stage_count": len(stages),
             "stages": stages,
@@ -685,15 +685,15 @@ def test_export_confirmatory_evidence_validates_and_projects(tmp_path):
 
     result = pd.read_csv(destination / "confirmatory_result.csv").iloc[0]
     assert manifest["validation_status"] == "PASS"
-    assert result["scenario_id"] == "confirmatory_seed_202610"
+    assert result["scenario_id"] == "confirmatory_seed_202611"
     assert result["selection_metric"] == "fraud_amount_recovered_at_1pct"
     assert result["selection_metric_unit"] == "JPY"
     assert result["pr_auc_definition"] == (
         "sklearn_average_precision_score_non_interpolated"
     )
     assert manifest["pr_auc_definition"] == result["pr_auc_definition"]
-    assert result["generation_run_id"] == "run_confirmatory_202610"
-    assert result["model_experiment_id"] == "exp_confirmatory_202610"
+    assert result["generation_run_id"] == "run_confirmatory_202611"
+    assert result["model_experiment_id"] == "exp_confirmatory_202611"
     assert result["pr_auc"] == 0.8
     assert result["evaluation_scope"] == (
         "precommitted_new_seed_single_access_final_interval"
@@ -751,13 +751,13 @@ def test_export_confirmatory_evidence_validates_and_projects(tmp_path):
 
 def test_export_confirmatory_evidence_rejects_protocol_or_ledger_tampering(tmp_path):
     project, output = _fixture(tmp_path)
-    protocol = project / "configs" / "confirmatory_protocol_202610.yaml"
+    protocol = project / "configs" / "confirmatory_protocol_202611.yaml"
     protocol.write_text("tampered: true\n", encoding="utf-8")
     with pytest.raises(ConfirmatoryEvidenceError, match="attestation is stale"):
         export_confirmatory_evidence(project, output, tmp_path / "bad-protocol")
 
     project, output = _fixture(tmp_path / "second")
-    mirror = output / "confirmatory_seed_202610" / "model" / "final_test_access.json"
+    mirror = output / "confirmatory_seed_202611" / "model" / "final_test_access.json"
     payload = json.loads(mirror.read_text(encoding="utf-8"))
     payload["access_count"] = 2
     _write_json(mirror, payload)
@@ -770,7 +770,7 @@ def test_export_confirmatory_evidence_rejects_metric_value_mismatch(tmp_path):
     project, output = _fixture(tmp_path)
     comparison_path = (
         output
-        / "confirmatory_seed_202610"
+        / "confirmatory_seed_202611"
         / "model"
         / "model_comparison.csv"
     )
@@ -788,7 +788,7 @@ def test_export_confirmatory_evidence_rejects_metric_value_mismatch(tmp_path):
 
 def test_export_confirmatory_evidence_rejects_unbound_access_audit(tmp_path):
     project, output = _fixture(tmp_path)
-    scenario = output / "confirmatory_seed_202610"
+    scenario = output / "confirmatory_seed_202611"
     ledger_path = scenario / "checkpoints" / "final_test_access.json"
     mirror_path = scenario / "model" / "final_test_access.json"
     experiment_path = scenario / "model" / "experiment_manifest.json"

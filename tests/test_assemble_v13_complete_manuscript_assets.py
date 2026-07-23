@@ -203,7 +203,7 @@ def _overlay_fixture(tmp_path: Path) -> Path:
     historical_aggregate_root = tmp_path / "historical_aggregate"
     primary_root = tmp_path / "primary_seed_202604"
     confirmatory_public_root = tmp_path / "confirmatory_public"
-    confirmatory_root = tmp_path / "confirmatory_seed_202610"
+    confirmatory_root = tmp_path / "confirmatory_seed_202611"
     for directory in (
         historical_aggregate_root,
         primary_root,
@@ -393,8 +393,8 @@ def _overlay_fixture(tmp_path: Path) -> Path:
             "confirmatory_evidence_role": (
                 "independent_precommitted_confirmatory"
             ),
-            "confirmatory_scenario_id": "confirmatory_seed_202610",
-            "confirmatory_seed": 202610,
+            "confirmatory_scenario_id": "confirmatory_seed_202611",
+            "confirmatory_seed": 202611,
             "historical_aggregate_run_id": "historical-aggregate-run",
             "primary_diagnostic_run_ids": primary_run_ids,
             "confirmatory_run_ids": confirmatory_run_ids,
@@ -412,7 +412,7 @@ def _overlay_fixture(tmp_path: Path) -> Path:
                     "run_ids": confirmatory_run_ids,
                 },
                 "confirmatory_scenario": {
-                    "project_relative": "confirmatory_seed_202610",
+                    "project_relative": "confirmatory_seed_202611",
                     "run_ids": confirmatory_run_ids,
                 },
                 "v13_overlay_assets": {

@@ -380,8 +380,8 @@ def confirmatory_scenario() -> ScenarioSpec:
     """Return the separately precommitted, non-pooled confirmatory scenario."""
 
     return ScenarioSpec(
-        scenario_id="confirmatory_seed_202610",
-        seed=202610,
+        scenario_id="confirmatory_seed_202611",
+        seed=202611,
         n_patients=50_000,
         n_episodes=150_000,
         requested_mutation_event_rate=0.03,
@@ -391,7 +391,7 @@ def confirmatory_scenario() -> ScenarioSpec:
             "required_for_manuscript": True,
             "evidence_role": "independent_precommitted_confirmatory",
             "pooling_policy": "excluded_from_primary_multiseed_aggregate",
-            "protocol_config": "configs/confirmatory_protocol_202610.yaml",
+            "protocol_config": "configs/confirmatory_protocol_202611.yaml",
             "fresh_output_root_required": True,
         },
     )

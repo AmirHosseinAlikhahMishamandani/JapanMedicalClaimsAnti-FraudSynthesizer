@@ -224,7 +224,7 @@ def test_build_submission_release_is_compact_public_safe_and_double_built(
         evidence,
         release_dir,
         release_zip,
-        release_id="jdsa-404d6841-v13-confirmatory-202610-20260723",
+        release_id="jdsa-404d6841-v13-confirmatory-202611-20260723",
     )
 
     assert result["archive_validation"]["status"] == "PASS"
@@ -271,7 +271,7 @@ def test_build_submission_release_is_compact_public_safe_and_double_built(
         )
         assert inventory["schema_version"] == release.RELEASE_INVENTORY_SCHEMA
         assert inventory["release_tag"] == (
-            "jdsa-404d6841-v13-confirmatory-202610-20260723"
+            "jdsa-404d6841-v13-confirmatory-202611-20260723"
         )
         assert inventory["archive_graph"]["archive_paths"] == sorted(names)
         assert inventory["archive_graph"]["archive_file_count"] == len(names)
@@ -300,10 +300,10 @@ def test_build_submission_release_is_compact_public_safe_and_double_built(
     )
     consumed = package._validate_v13_release_inventory(
         release_zip,
-        tag="jdsa-404d6841-v13-confirmatory-202610-20260723",
+        tag="jdsa-404d6841-v13-confirmatory-202611-20260723",
         url=(
             f"{release.GITHUB_RELEASE_BASE_URL}/"
-            "jdsa-404d6841-v13-confirmatory-202610-20260723"
+            "jdsa-404d6841-v13-confirmatory-202611-20260723"
         ),
         code_commit="4" * 40,
         git_tree="5" * 40,

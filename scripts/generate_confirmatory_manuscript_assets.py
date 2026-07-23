@@ -23,7 +23,7 @@ import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
 
-SCENARIO_ID = "confirmatory_seed_202610"
+SCENARIO_ID = "confirmatory_seed_202611"
 PUBLIC_SCOPE = "precommitted_new_seed_single_access_final_interval"
 SELECTION_METRIC = "fraud_amount_recovered_at_1pct"
 SELECTION_METRIC_UNIT = "JPY"
@@ -154,7 +154,7 @@ def generate_assets(
             "title": "Precommitted confirmatory development model comparison",
             "caption": (
                 "Development-only selection on five nested temporal outer folds for the "
-                "precommitted seed-202610 confirmatory analysis. The final interval is "
+                "precommitted seed-202611 confirmatory analysis. The final interval is "
                 "excluded."
             ),
             "source_csv": "figures/source_data/Fig2_model_comparison_source.csv",
@@ -406,7 +406,7 @@ def _table4_tex(frame: pd.DataFrame) -> str:
     body = "\n".join(rows)
     return (
         "\\begin{table*}[t]\n\\centering\n"
-        "\\caption{Precommitted seed-202610 development selection and separate single-access confirmatory result.}"
+        "\\caption{Precommitted seed-202611 development selection and separate single-access confirmatory result.}"
         "\\label{tab:model_comparison}\n"
         "\\small\n"
         "\\setlength{\\tabcolsep}{3.5pt}\n"
@@ -415,7 +415,7 @@ def _table4_tex(frame: pd.DataFrame) -> str:
         f"{body}\n"
         "\\hline\n"
         "\\end{tabular}%\n}\n"
-        "\\begin{minipage}{0.98\\textwidth}\\footnotesize Development rows use only pre-final nested temporal folds. The final row reports the newly generated, precommitted seed-202610 interval after model, calibration, and threshold freeze; PR AUC is accompanied by a predeclared percentile-bootstrap interval in the source CSV. The confirmatory seed is not pooled into the five-seed historical mean.\\end{minipage}\n"
+        "\\begin{minipage}{0.98\\textwidth}\\footnotesize Development rows use only pre-final nested temporal folds. The final row reports the newly generated, precommitted seed-202611 interval after model, calibration, and threshold freeze; PR AUC is accompanied by a predeclared percentile-bootstrap interval in the source CSV. The confirmatory seed is not pooled into the five-seed historical mean.\\end{minipage}\n"
         "\\end{table*}\n"
     )
 
@@ -448,7 +448,7 @@ def _table5_tex(frame: pd.DataFrame) -> str:
     body = "\n".join(rows)
     return (
         "\\begin{table*}[t]\n\\centering\n"
-        "\\caption{Frozen threshold and predeclared review budgets in the precommitted seed-202610 confirmatory analysis.}"
+        "\\caption{Frozen threshold and predeclared review budgets in the precommitted seed-202611 confirmatory analysis.}"
         "\\label{tab:top1}\n"
         "\\small\n"
         "\\setlength{\\tabcolsep}{3.5pt}\n"
@@ -497,7 +497,7 @@ def _plot_calibration(frame: pd.DataFrame, png: Path, pdf: Path) -> None:
     )
     ax.set_xlabel("Mean predicted probability")
     ax.set_ylabel("Observed fraction")
-    ax.set_title("Precommitted seed-202610 confirmatory calibration")
+    ax.set_title("Precommitted seed-202611 confirmatory calibration")
     ax.set_xlim(0, 1)
     ax.set_ylim(0, 1)
     ax.grid(alpha=0.20)

@@ -22,7 +22,7 @@ from japan_claims_anti_fraud.ml.metric_contract import (
 )
 
 
-SCENARIO_ID = "confirmatory_seed_202610"
+SCENARIO_ID = "confirmatory_seed_202611"
 EVIDENCE_ROLE = "independent_precommitted_confirmatory"
 POOLING_POLICY = "excluded_from_primary_multiseed_aggregate"
 PUBLIC_FINAL_SCOPE = "precommitted_new_seed_single_access_final_interval"
@@ -118,7 +118,7 @@ def export_confirmatory_evidence(
     project_root = Path(project_root).resolve()
     output_root = Path(output_root).resolve()
     destination = Path(destination).resolve()
-    protocol_path = project_root / "configs" / "confirmatory_protocol_202610.yaml"
+    protocol_path = project_root / "configs" / "confirmatory_protocol_202611.yaml"
     scenario_dir = output_root / SCENARIO_ID
 
     identity = _read_json(output_root / "execution_identity.json")
@@ -246,7 +246,7 @@ def export_confirmatory_evidence(
         "scenario_id": SCENARIO_ID,
         "evidence_role": EVIDENCE_ROLE,
         "pooling_policy": POOLING_POLICY,
-        "scenario_seed": 202610,
+        "scenario_seed": 202611,
         "generation_run_id": generation_run_id,
         "model_experiment_id": model_experiment_id,
         "combined_run_id": combined_run_id,
@@ -386,7 +386,7 @@ def export_confirmatory_evidence(
                     "confirmatory-selected-hyperparameters-v1"
                 ),
                 "scenario_id": SCENARIO_ID,
-                "scenario_seed": 202610,
+                "scenario_seed": 202611,
                 "run_id": combined_run_id,
                 "generation_run_id": generation_run_id,
                 "model_experiment_id": model_experiment_id,
@@ -502,7 +502,7 @@ def _validate_root_contract(
     if (
         attestation.get("schema_version") != "confirmatory-preaccess-attestation-v1"
         or attestation.get("scenario_id") != SCENARIO_ID
-        or attestation.get("scenario_seed") != 202610
+        or attestation.get("scenario_seed") != 202611
         or attestation.get("evidence_role") != EVIDENCE_ROLE
         or attestation.get("pooling_policy") != POOLING_POLICY
         or attestation.get("output_root_was_absent_before_launch") is not True
@@ -536,7 +536,7 @@ def _validate_root_contract(
         raise ConfirmatoryEvidenceError("Scenario manifest lacks a scenario mapping.")
     expected = {
         "scenario_id": SCENARIO_ID,
-        "seed": 202610,
+        "seed": 202611,
         "n_patients": 50_000,
         "n_episodes": 150_000,
         "requested_mutation_event_rate": 0.03,

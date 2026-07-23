@@ -147,10 +147,10 @@ def _validated_confirmatory_protocol_binding(
     if normalized.get("schema_version") != CONFIRMATORY_BINDING_SCHEMA:
         raise FrozenProtocolError("Unsupported confirmatory protocol binding schema.")
     expected_strings = {
-        "scenario_id": "confirmatory_seed_202610",
+        "scenario_id": "confirmatory_seed_202611",
         "evidence_role": "independent_precommitted_confirmatory",
         "pooling_policy": "excluded_from_primary_multiseed_aggregate",
-        "protocol_project_relative": "configs/confirmatory_protocol_202610.yaml",
+        "protocol_project_relative": "configs/confirmatory_protocol_202611.yaml",
         "preaccess_attestation_project_relative": "confirmatory_preaccess_attestation.json",
     }
     for key, expected in expected_strings.items():

@@ -417,7 +417,7 @@ def test_corrected_historical_scenario_contract_is_exact_and_excludes_confirmato
         "marginal_comparator_seed_202604",
     )
     assert len(set(aggregate.CORRECTED_HISTORICAL_SCENARIO_IDS)) == 10
-    assert "confirmatory_seed_202610" not in (
+    assert "confirmatory_seed_202611" not in (
         aggregate.CORRECTED_HISTORICAL_SCENARIO_IDS
     )
 

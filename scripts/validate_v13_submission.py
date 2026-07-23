@@ -584,7 +584,7 @@ def _load_policy(path: Path, project_root: Path) -> dict[str, Any]:
         )
     if (
         policy["schema_version"] != POLICY_SCHEMA
-        or policy["current_confirmatory_seed"] != 202610
+        or policy["current_confirmatory_seed"] != 202611
     ):
         raise ValueError("v13 QA policy schema/current seed identity is invalid")
     _validate_hex_list(
@@ -1337,7 +1337,7 @@ def _derive_definition_of_done(
     )
     pdf_ok = render_result.get("status") == "PASS"
     no_placeholders = not placeholders
-    seed_ok = manifest.get("confirmatory_seed") == 202610
+    seed_ok = manifest.get("confirmatory_seed") == 202611
     pr_auc_ok = manifest.get("pr_auc_definition") == PR_AUC_DEFINITION
     historical_ok = (
         isinstance(manifest.get("historical_aggregate_run_id"), str)
@@ -1432,7 +1432,7 @@ def _derive_definition_of_done(
         (asset_ok and source_ok, "Retained injected-only categories are bound to the verified feature contract.", anchors["asset"]),
         (asset_ok and source_ok, "The fitted transformed matrix passed source-bound leakage reconciliation.", anchors["asset"]),
         (test_ok and asset_ok, "Selection and ablation missing-metric behavior passed the sealed test profile.", anchors["test"] | anchors["asset"]),
-        (seed_ok and confirmatory_ok, "The verified confirmatory identity uses seed 202610.", anchors["confirmatory"]),
+        (seed_ok and confirmatory_ok, "The verified confirmatory identity uses seed 202611.", anchors["confirmatory"]),
         (release_ok and confirmatory_ok, "Protocol and execution commits are verified by the published release identity.", anchors["release"] | anchors["confirmatory"]),
         (repository_snapshot.get("clean") is True, "The sealed repository snapshot records a clean launch tree.", anchors["repository"]),
         (release_ok and confirmatory_ok, "The confirmatory source root and published manifest bind the new run.", anchors["confirmatory"] | anchors["release"]),
@@ -1618,8 +1618,8 @@ def _valid_source_hashes(value: object) -> bool:
 
 def _validate_asset_manifest_identity(manifest: dict[str, Any]) -> list[str]:
     errors: list[str] = []
-    if manifest.get("confirmatory_seed") != 202610:
-        errors.append("asset manifest confirmatory seed is not 202610")
+    if manifest.get("confirmatory_seed") != 202611:
+        errors.append("asset manifest confirmatory seed is not 202611")
     if manifest.get("pr_auc_definition") != PR_AUC_DEFINITION:
         errors.append("asset manifest PR-AUC definition is invalid")
     if manifest.get("selection_metric") != "fraud_amount_recovered_at_1pct":
