@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import replace
+from datetime import datetime, timezone
 from functools import lru_cache
 import hashlib
 import importlib.metadata
@@ -18,6 +19,7 @@ import sys
 import time
 
 import pandas as pd
+import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -41,6 +43,7 @@ from japan_claims_anti_fraud.experiments.revision_orchestrator import (
     ResumableScenarioOrchestrator,
     ScenarioSpec,
     StageSpec,
+    confirmatory_scenario,
     primary_seed_scenarios,
     sensitivity_scenarios,
 )
@@ -136,6 +139,9 @@ FROZEN_SPLIT_BOUNDARY_NAMES = (
     "final_test_start",
     "final_test_end",
 )
+CONFIRMATORY_SCENARIO_ID = "confirmatory_seed_202609"
+CONFIRMATORY_PROTOCOL_RELATIVE = Path("configs/confirmatory_protocol_202609.yaml")
+CONFIRMATORY_ATTESTATION_NAME = "confirmatory_preaccess_attestation.json"
 
 
 def _observation_contract_date(value: object, field: str) -> pd.Timestamp:
@@ -256,8 +262,7 @@ def _validate_model_observation_contract(
         or audit_dates["clean_observed_end_date"] != configured_end
         or audit_dates["final_claim_date_min"]
         != audit_dates["clean_observed_start_date"]
-        or audit_dates["final_claim_date_max"]
-        != audit_dates["clean_observed_end_date"]
+        or audit_dates["final_claim_date_max"] != audit_dates["clean_observed_end_date"]
         or observed_start != audit_dates["final_claim_date_min"]
         or observed_end != audit_dates["final_claim_date_max"]
     ):
@@ -310,6 +315,224 @@ def _validate_model_observation_contract(
     return result
 
 
+def _confirmatory_protocol_inputs(
+    project_root: Path,
+    scenario: ScenarioSpec,
+) -> tuple[dict[str, object], dict[str, str]]:
+    protocol_path = project_root / CONFIRMATORY_PROTOCOL_RELATIVE
+    if not protocol_path.is_file():
+        raise RuntimeError(f"Missing confirmatory protocol: {protocol_path}")
+    payload = yaml.safe_load(protocol_path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise RuntimeError("The confirmatory protocol must contain a YAML mapping.")
+    expected_scenario = {
+        "scenario_id": scenario.scenario_id,
+        "evidence_role": "independent_precommitted_confirmatory",
+        "pooling_policy": "excluded_from_primary_multiseed_aggregate",
+        "seed": scenario.seed,
+        "n_patients": scenario.n_patients,
+        "n_episodes": scenario.n_episodes,
+        "requested_mutation_event_rate": scenario.requested_mutation_event_rate,
+        "composition_id": scenario.composition_id,
+        "generator_mode": scenario.generator_mode,
+    }
+    if (
+        payload.get("schema_version") != "confirmatory-holdout-protocol-v1"
+        or payload.get("protocol_id") != "jdsa-404d6841-confirmatory-202609"
+        or payload.get("scenario") != expected_scenario
+    ):
+        raise RuntimeError(
+            "The confirmatory protocol does not match the registered scenario."
+        )
+    execution = payload.get("execution")
+    reporting = payload.get("reporting")
+    endpoints = payload.get("endpoints")
+    if (
+        not isinstance(execution, dict)
+        or execution.get("output_root_policy") != "brand_new_absent_directory"
+        or execution.get("scenario_selection_policy")
+        != "confirmatory_must_be_the_only_selected_scenario"
+        or execution.get("resume_policy") != "disabled_for_initial_execution"
+        or execution.get("failure_after_final_access_reservation")
+        != "no_retry_and_report_reserved_or_failed_status"
+        or not isinstance(reporting, dict)
+        or reporting.get("pooling_policy")
+        != "do_not_add_to_the_five_seed_primary_mean_or_ten_scenario_sensitivity_table"
+        or not isinstance(endpoints, dict)
+        or endpoints.get("primary") != ["pr_auc"]
+        or endpoints.get("success_threshold")
+        != "none; report the result regardless of direction or magnitude"
+    ):
+        raise RuntimeError(
+            "The confirmatory execution, non-pooling, or reporting contract is invalid."
+        )
+    temporal = payload.get("temporal_protocol")
+    ml = MLConfig.from_yaml(project_root / "configs" / "ml_manuscript_v12.yaml")
+    expected_temporal = {
+        "protocol_version": ml.protocol_version,
+        "split_strategy": ml.split_strategy,
+        "final_test_fraction": ml.final_test_fraction,
+        "calibration_fraction": ml.calibration_fraction,
+        "embargo_days": ml.embargo_days,
+        "outer_strategy": ml.outer_strategy,
+        "outer_folds": ml.outer_folds,
+        "inner_strategy": ml.inner_strategy,
+        "inner_folds": ml.inner_folds,
+        "inner_trials": ml.inner_trials,
+        "model_selection_objective": ml.selection_objective,
+        "calibration_method": ml.calibration_method,
+        "threshold_strategy": ml.threshold_strategy,
+        "stable_tie_breaker": ml.stable_id_col,
+        "final_test_access_limit": ml.final_test_access_limit,
+    }
+    if temporal != expected_temporal:
+        raise RuntimeError(
+            "The confirmatory protocol differs from the resolved frozen temporal configuration."
+        )
+    bound = payload.get("bound_inputs")
+    if not isinstance(bound, dict):
+        raise RuntimeError("The confirmatory protocol lacks bound inputs.")
+    expected_input_keys = {
+        "generation_config",
+        "fraud_config",
+        "validation_config",
+        "ml_config",
+        "experiment_runner",
+    }
+    if set(bound) != expected_input_keys | {"rule"}:
+        raise RuntimeError("The confirmatory protocol bound-input schema is invalid.")
+    hashes: dict[str, str] = {}
+    for key in sorted(expected_input_keys):
+        relative = Path(str(bound[key]))
+        if relative.is_absolute() or ".." in relative.parts:
+            raise RuntimeError(
+                "Confirmatory bound-input paths must be project-relative."
+            )
+        path = project_root / relative
+        if not path.is_file():
+            raise RuntimeError(f"Missing confirmatory bound input: {relative}")
+        hashes[relative.as_posix()] = _sha256(path)
+    return payload, hashes
+
+
+def _build_confirmatory_preaccess_attestation(
+    project_root: Path,
+    output_root: Path,
+    execution_identity: dict[str, object],
+) -> dict[str, object]:
+    try:
+        output_relative = output_root.relative_to(project_root).as_posix()
+    except ValueError as exc:
+        raise RuntimeError(
+            "The confirmatory output root must be inside the project workspace."
+        ) from exc
+    scenario = confirmatory_scenario()
+    _, bound_hashes = _confirmatory_protocol_inputs(project_root, scenario)
+    manifests_checked = 0
+    prior_matching: list[str] = []
+    outputs_dir = project_root / "outputs"
+    if outputs_dir.is_dir():
+        for path in sorted(outputs_dir.rglob("scenario_manifest.json")):
+            if not path.is_file() or ".git" in path.parts:
+                continue
+            manifests_checked += 1
+            try:
+                manifest = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+                raise RuntimeError(
+                    f"Cannot audit prior scenario manifest for confirmatory novelty: {path}"
+                ) from exc
+            recorded = manifest.get("scenario")
+            if isinstance(recorded, dict) and (
+                recorded.get("scenario_id") == CONFIRMATORY_SCENARIO_ID
+                or recorded.get("seed") == scenario.seed
+            ):
+                prior_matching.append(path.relative_to(project_root).as_posix())
+    if prior_matching:
+        raise RuntimeError(
+            "The confirmatory scenario/master seed already exists in prior output manifests: "
+            + ", ".join(prior_matching)
+        )
+    protocol_path = project_root / CONFIRMATORY_PROTOCOL_RELATIVE
+    return {
+        "schema_version": "confirmatory-preaccess-attestation-v1",
+        "scenario_id": scenario.scenario_id,
+        "scenario_seed": scenario.seed,
+        "evidence_role": "independent_precommitted_confirmatory",
+        "pooling_policy": "excluded_from_primary_multiseed_aggregate",
+        "attested_at": datetime.now(timezone.utc).isoformat(),
+        "output_root_project_relative": output_relative,
+        "output_root_was_absent_before_launch": True,
+        "prior_scenario_manifests_checked": manifests_checked,
+        "prior_matching_scenario_manifest_count": 0,
+        "scenario_seed_novelty_status": "PASS",
+        "scenario_seed_novelty_scope": (
+            "No prior scenario manifest used 202609 as its scenario/master seed; "
+            "numeric offset seeds in other named roles are not claimed as novel."
+        ),
+        "inspection_status_at_launch": (
+            "No confirmatory artifacts existed because the required output root was absent."
+        ),
+        "execution_commitment": (
+            "The scenario will execute continuously without inspecting intermediate or "
+            "final-period artifacts before scenario completion."
+        ),
+        "human_blinding_claim": "NOT_CLAIMED; process attestation and model-code access audit only",
+        "protocol_project_relative": CONFIRMATORY_PROTOCOL_RELATIVE.as_posix(),
+        "protocol_sha256": _sha256(protocol_path),
+        "bound_input_sha256": bound_hashes,
+        "execution_git_commit": execution_identity["git_commit"],
+        "execution_git_tree": execution_identity["git_tree"],
+        "execution_fingerprint_sha256": execution_identity["fingerprint_sha256"],
+    }
+
+
+def _confirmatory_protocol_binding(
+    project_root: Path,
+    context,
+) -> dict[str, object]:
+    scenario = context.scenario
+    if scenario.scenario_id != CONFIRMATORY_SCENARIO_ID:
+        raise RuntimeError("Confirmatory binding requested for the wrong scenario.")
+    _, bound_hashes = _confirmatory_protocol_inputs(project_root, scenario)
+    root = context.scenario_dir.parent
+    attestation_path = root / CONFIRMATORY_ATTESTATION_NAME
+    attestation = _read_json_if_exists(attestation_path)
+    identity = _revision_execution_identity(project_root)
+    protocol_path = project_root / CONFIRMATORY_PROTOCOL_RELATIVE
+    checks = [
+        attestation.get("schema_version") == "confirmatory-preaccess-attestation-v1",
+        attestation.get("scenario_id") == scenario.scenario_id,
+        attestation.get("scenario_seed") == scenario.seed,
+        attestation.get("scenario_seed_novelty_status") == "PASS",
+        attestation.get("output_root_was_absent_before_launch") is True,
+        attestation.get("protocol_sha256") == _sha256(protocol_path),
+        attestation.get("bound_input_sha256") == bound_hashes,
+        attestation.get("execution_git_commit") == identity["git_commit"],
+        attestation.get("execution_git_tree") == identity["git_tree"],
+        attestation.get("execution_fingerprint_sha256")
+        == identity["fingerprint_sha256"],
+    ]
+    if not all(checks):
+        raise RuntimeError(
+            "The confirmatory pre-access attestation or its bound inputs changed before model freeze."
+        )
+    return {
+        "schema_version": "confirmatory-protocol-binding-v1",
+        "scenario_id": scenario.scenario_id,
+        "evidence_role": "independent_precommitted_confirmatory",
+        "pooling_policy": "excluded_from_primary_multiseed_aggregate",
+        "protocol_project_relative": CONFIRMATORY_PROTOCOL_RELATIVE.as_posix(),
+        "protocol_sha256": _sha256(protocol_path),
+        "preaccess_attestation_project_relative": CONFIRMATORY_ATTESTATION_NAME,
+        "preaccess_attestation_sha256": _sha256(attestation_path),
+        "execution_git_commit": identity["git_commit"],
+        "execution_git_tree": identity["git_tree"],
+        "execution_fingerprint_sha256": identity["fingerprint_sha256"],
+        "bound_input_sha256": bound_hashes,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--output-root", required=True)
@@ -325,9 +548,11 @@ def main(argv: list[str] | None = None) -> int:
 
     output_root = Path(args.output_root).resolve()
     project_root = Path(args.project_root).resolve()
+    output_root_was_absent = not output_root.exists()
     execution_identity = _revision_execution_identity(project_root)
+    revision_scenarios = _revision_scenarios()
     all_scenarios = _all_scenarios()
-    scenarios = list(all_scenarios)
+    scenarios = list(revision_scenarios)
     selected_names = set(args.scenario)
     if selected_names:
         unknown = sorted(
@@ -338,12 +563,54 @@ def main(argv: list[str] | None = None) -> int:
         scenarios = [
             scenario for scenario in scenarios if scenario.scenario_id in selected_names
         ]
+        scenarios = [
+            scenario
+            for scenario in all_scenarios
+            if scenario.scenario_id in selected_names
+        ]
+    confirmatory_selected = any(
+        scenario.scenario_id == CONFIRMATORY_SCENARIO_ID for scenario in scenarios
+    )
+    if confirmatory_selected:
+        if [scenario.scenario_id for scenario in scenarios] != [
+            CONFIRMATORY_SCENARIO_ID
+        ]:
+            parser.error(
+                "The confirmatory scenario must be the only selected scenario."
+            )
+        if not args.no_resume:
+            parser.error(
+                "The confirmatory scenario requires --no-resume for its initial execution."
+            )
+        if not output_root_was_absent:
+            parser.error(
+                "The confirmatory scenario requires a brand-new absent output root."
+            )
+        attestation = _build_confirmatory_preaccess_attestation(
+            project_root,
+            output_root,
+            execution_identity,
+        )
+    else:
+        attestation = None
     output_root.mkdir(parents=True, exist_ok=True)
     _write_or_verify_execution_identity(output_root, execution_identity)
+    if attestation is not None:
+        _write_json_atomic(
+            output_root / CONFIRMATORY_ATTESTATION_NAME,
+            attestation,
+        )
     plan = {
-        "schema_version": "revision-experiment-plan-v1",
+        "schema_version": "revision-experiment-plan-v2",
         "execution_fingerprint_sha256": execution_identity["fingerprint_sha256"],
-        "all_required_scenarios": [scenario.scenario_id for scenario in all_scenarios],
+        "all_required_scenarios": [
+            scenario.scenario_id for scenario in revision_scenarios
+        ],
+        "all_registered_scenarios": [
+            scenario.scenario_id for scenario in all_scenarios
+        ],
+        "confirmatory_scenario": CONFIRMATORY_SCENARIO_ID,
+        "confirmatory_pooling_policy": ("excluded_from_primary_multiseed_aggregate"),
         "selected_scenarios": [scenario.scenario_id for scenario in scenarios],
         "selection_was_explicit_subset": bool(selected_names),
         "peak_memory_measurement_protocol": (
@@ -363,10 +630,18 @@ def main(argv: list[str] | None = None) -> int:
             else _stage_specs(project_root)
         )
         results.append(orchestrator.run_scenario(scenario, stages))
-    aggregation = _aggregate_primary_if_complete(output_root)
+    aggregation = (
+        {
+            "status": "NOT_APPLICABLE_CONFIRMATORY_NON_POOLED",
+            "scenario_id": CONFIRMATORY_SCENARIO_ID,
+            "pooling_policy": "excluded_from_primary_multiseed_aggregate",
+        }
+        if confirmatory_selected
+        else _aggregate_primary_if_complete(output_root)
+    )
     incomplete_required = [
         scenario.scenario_id
-        for scenario in all_scenarios
+        for scenario in revision_scenarios
         if _read_json_if_exists(
             output_root / scenario.scenario_id / "scenario_completion.json"
         ).get("status")
@@ -387,6 +662,12 @@ def main(argv: list[str] | None = None) -> int:
             ),
             "selected_scenarios": [scenario.scenario_id for scenario in scenarios],
             "missing_or_incomplete_required_scenarios": incomplete_required,
+            "confirmatory_scope_status": (
+                "COMPLETE" if confirmatory_selected else "NOT_SELECTED"
+            ),
+            "confirmatory_pooling_policy": (
+                "excluded_from_primary_multiseed_aggregate"
+            ),
             "scenarios": results,
             "primary_seed_aggregation": aggregation,
         },
@@ -473,6 +754,11 @@ def _stage_specs(project_root: Path) -> list[StageSpec]:
             final_test_ledger_path=context.scenario_dir
             / "checkpoints"
             / "final_test_access.json",
+            confirmatory_protocol_binding=(
+                _confirmatory_protocol_binding(project_root, context)
+                if context.scenario.scenario_id == CONFIRMATORY_SCENARIO_ID
+                else None
+            ),
         )
         temporal_contract = _validate_model_observation_contract(
             feature_mart,
@@ -930,13 +1216,17 @@ def _marginal_comparator_scenario() -> ScenarioSpec:
     )
 
 
-def _all_scenarios() -> list[ScenarioSpec]:
+def _revision_scenarios() -> list[ScenarioSpec]:
     return [
         *primary_seed_scenarios(),
         *sensitivity_scenarios(),
         _legacy_scenario(),
         _marginal_comparator_scenario(),
     ]
+
+
+def _all_scenarios() -> list[ScenarioSpec]:
+    return [*_revision_scenarios(), confirmatory_scenario()]
 
 
 def _aggregate_primary_if_complete(output_root: Path) -> dict[str, object]:

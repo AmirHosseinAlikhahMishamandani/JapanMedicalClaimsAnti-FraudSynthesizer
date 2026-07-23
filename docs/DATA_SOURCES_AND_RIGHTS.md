@@ -2,13 +2,13 @@
 
 ## Scope and current release decision
 
-This repository contains no real claim microdata and no observed provider-level fraud labels. Real employer or insurer claim data are neither required for this project nor permitted in a public release. The checked-in `data/` directory instead contains third-party reference masters, public aggregate tables, transformed classification material, and project-authored rules.
+This repository contains no real claim microdata and no observed provider-level fraud labels. Real employer or insurer claim data are neither required for this project nor permitted in a public release. The local `data/` directory may contain third-party reference masters, public aggregate tables, transformed classification material, and project-authored rules. Rights-unresolved reference tables were removed from the current distributable Git tree on 23 July 2026 and are ignored; only the small project-authored `data/rules/` files remain eligible for the source snapshot. Historical Git objects and prior deposits may still contain earlier copies and must not be treated as the corrected release.
 
 The repository `LICENSE` applies the MIT License to original project software and documentation. It does **not** relicense third-party data, names, classifications, translations, or fee-table content. A public GitHub repository, manuscript supplement, or release asset must preserve the terms that apply to each source separately.
 
 The current source record is incomplete. Unless a row below is marked `PROJECT_AUTHORED`, its redistribution status is `REVIEW_REQUIRED`: do not add that data family to a new public archive until its exact source version, download URL, retrieval date, original checksum, transformation lineage, required attribution, and redistribution basis have been recorded and reviewed. The official links below are verification starting points, not proof that a particular local file came from that page.
 
-## Repository source register
+## Local reference source register
 
 | Repository path or family | Evidence present in the repository | Version and retrieval record | Transformation record | Redistribution status and required action |
 | --- | --- | --- | --- | --- |
@@ -23,7 +23,7 @@ The current source record is incomplete. Unless a row below is marked `PROJECT_A
 
 ## Provider identity and risk boundary
 
-The checked-in facility master contains real public facility identifiers and names; it is reference data, not a synthetic output and not evidence of fraud. Release-safe generated outputs must use `use_real_provider_ids=False`, `use_real_provider_names=False`, and `delink_source_rows=True`. Under those settings, the generator emits synthetic IDs/names from de-linked provider archetypes.
+The local facility master contains real public facility identifiers and names; it is reference data, not a synthetic output and not evidence of fraud. It is excluded from the current distributable tree and release. Release-safe generated outputs must use `use_real_provider_ids=False`, `use_real_provider_names=False`, and `delink_source_rows=True`. Under those settings, the generator emits synthetic IDs/names from de-linked provider archetypes.
 
 `provider_risk_score` and `provider_risk_band` are simulated structural/utilization state. They must be computed after de-linking, must never be described as an observed property of a named facility, and must never be used to imply real provider misconduct. Compatibility settings that emit real provider IDs or names are not suitable for a public synthetic-data release.
 

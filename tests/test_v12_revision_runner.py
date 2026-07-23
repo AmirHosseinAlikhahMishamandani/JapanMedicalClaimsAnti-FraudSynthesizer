@@ -48,9 +48,7 @@ def _write_observation_audit(
     fraud_dir.mkdir(parents=True, exist_ok=True)
     path = fraud_dir / "fraud_prevalence_reconciliation.json"
     path.write_text(
-        json.dumps(
-            {"observation_window_audit": audit or _observation_audit()}
-        ),
+        json.dumps({"observation_window_audit": audit or _observation_audit()}),
         encoding="utf-8",
     )
     return path
@@ -139,9 +137,7 @@ def test_comparator_uses_bound_primary_generation_window(tmp_path):
         end_date="2025-03-31",
         output_dir=tmp_path / "project-output",
     )
-    project_config.to_yaml(
-        project_root / "configs" / "manuscript_generation_v12.yaml"
-    )
+    project_config.to_yaml(project_root / "configs" / "manuscript_generation_v12.yaml")
     source_config = runner.GenerationConfig(
         n_patients=75,
         n_episodes=225,
@@ -193,7 +189,9 @@ def test_readiness_copy_preserves_both_validation_scopes_and_binding_files(tmp_p
         "ml_config.yaml",
         "validation_config.yaml",
     ]:
-        (generation / name).write_text("{}" if name.endswith(".json") else "value: 1\n", encoding="utf-8")
+        (generation / name).write_text(
+            "{}" if name.endswith(".json") else "value: 1\n", encoding="utf-8"
+        )
     (features / "feature_lineage.csv").write_text("feature\nx\n", encoding="utf-8")
     (model / "experiment_manifest.json").write_text("{}", encoding="utf-8")
 
@@ -221,9 +219,9 @@ def test_readiness_copy_uses_real_ml_topology_for_observation_contract(tmp_path)
         output_dir=tmp_path / "published",
     ).to_yaml(generation / "generation_config.yaml")
     _write_observation_audit(generation)
-    pd.DataFrame(
-        {"claim_date": ["2024-04-01", "2024-10-01", "2025-03-31"]}
-    ).to_csv(features / "feature_mart_claim_level.csv", index=False)
+    pd.DataFrame({"claim_date": ["2024-04-01", "2024-10-01", "2025-03-31"]}).to_csv(
+        features / "feature_mart_claim_level.csv", index=False
+    )
     pd.DataFrame([{"model": "placeholder", "pr_auc": 0.5}]).to_csv(
         model / "metrics_summary.csv",
         index=False,
@@ -239,10 +237,7 @@ def test_readiness_copy_uses_real_ml_topology_for_observation_contract(tmp_path)
         mode="manuscript",
         source_evidence_root=generation,
     )
-    statuses = {
-        str(row["check"]): str(row["status"])
-        for row in report["checks"]
-    }
+    statuses = {str(row["check"]): str(row["status"]) for row in report["checks"]}
     assert (destination / "ml" / "metrics_summary.csv").is_file()
     assert statuses["ml_final_test_within_observation_window:ml"] == "PASS"
 
@@ -256,7 +251,10 @@ def test_comparator_validation_manifests_are_rewritten_to_published_paths(tmp_pa
         (directory / "dataset_manifest.json").write_text(
             json.dumps(
                 {
-                    "target_dir": str(staging / ("clean" if scope == "validation_clean" else "fraud_injected")),
+                    "target_dir": str(
+                        staging
+                        / ("clean" if scope == "validation_clean" else "fraud_injected")
+                    ),
                     "files": [{"file": str(staging / "claims.csv"), "sha256": "abc"}],
                 }
             ),
@@ -292,6 +290,36 @@ def test_execution_identity_contains_complete_installed_distribution_freeze():
     assert installed["pandas"]
 
 
+def test_confirmatory_protocol_is_registered_last_and_excluded_from_primary_pool():
+    registered = runner._all_scenarios()
+    revision = runner._revision_scenarios()
+    confirmatory = registered[-1]
+
+    assert confirmatory.scenario_id == runner.CONFIRMATORY_SCENARIO_ID
+    assert confirmatory.seed == 202609
+    assert confirmatory.scenario_id not in {
+        scenario.scenario_id for scenario in runner.primary_seed_scenarios()
+    }
+    assert confirmatory.scenario_id not in {
+        scenario.scenario_id for scenario in revision
+    }
+    protocol, bound_hashes = runner._confirmatory_protocol_inputs(
+        runner.ROOT,
+        confirmatory,
+    )
+    assert protocol["scenario"]["pooling_policy"] == (
+        "excluded_from_primary_multiseed_aggregate"
+    )
+    assert protocol["endpoints"]["primary"] == ["pr_auc"]
+    assert set(bound_hashes) == {
+        "configs/manuscript_generation_v12.yaml",
+        "configs/manuscript_fraud_v12.yaml",
+        "configs/ml_manuscript_v12.yaml",
+        "configs/validation_config_v12.yaml",
+        "scripts/run_revision_experiments.py",
+    }
+
+
 def test_model_observation_contract_rejects_feature_or_split_tail(tmp_path):
     generation_dir = tmp_path / "generation"
     generation_dir.mkdir()
@@ -305,9 +333,9 @@ def test_model_observation_contract_rejects_feature_or_split_tail(tmp_path):
     ).to_yaml(generation_config)
     _write_observation_audit(generation_dir)
     feature_mart = tmp_path / "feature_mart_claim_level.csv"
-    pd.DataFrame(
-        {"claim_date": ["2024-04-01", "2025-03-31"]}
-    ).to_csv(feature_mart, index=False)
+    pd.DataFrame({"claim_date": ["2024-04-01", "2025-03-31"]}).to_csv(
+        feature_mart, index=False
+    )
     split_manifest = tmp_path / "split_manifest.json"
     split_manifest.write_text(
         json.dumps({"boundaries": _split_boundaries()}),
@@ -322,22 +350,20 @@ def test_model_observation_contract_rejects_feature_or_split_tail(tmp_path):
     assert result["status"] == "PASS"
     assert result["final_test_end_date"] == "2025-03-31"
 
-    pd.DataFrame(
-        {"claim_date": ["2024-04-01", "2025-04-01"]}
-    ).to_csv(feature_mart, index=False)
+    pd.DataFrame({"claim_date": ["2024-04-01", "2025-04-01"]}).to_csv(
+        feature_mart, index=False
+    )
     with pytest.raises(RuntimeError, match="feature mart exceeds"):
         runner._validate_model_observation_contract(
             feature_mart,
             generation_config,
         )
 
-    pd.DataFrame(
-        {"claim_date": ["2024-04-01", "2025-03-31"]}
-    ).to_csv(feature_mart, index=False)
+    pd.DataFrame({"claim_date": ["2024-04-01", "2025-03-31"]}).to_csv(
+        feature_mart, index=False
+    )
     split_manifest.write_text(
-        json.dumps(
-            {"boundaries": _split_boundaries(final_test_end="2025-04-01")}
-        ),
+        json.dumps({"boundaries": _split_boundaries(final_test_end="2025-04-01")}),
         encoding="utf-8",
     )
     with pytest.raises(RuntimeError, match="frozen split boundaries"):
@@ -348,9 +374,7 @@ def test_model_observation_contract_rejects_feature_or_split_tail(tmp_path):
         )
 
     split_manifest.write_text(
-        json.dumps(
-            {"boundaries": _split_boundaries(final_test_end="2025-03-30")}
-        ),
+        json.dumps({"boundaries": _split_boundaries(final_test_end="2025-03-30")}),
         encoding="utf-8",
     )
     with pytest.raises(RuntimeError, match="frozen split boundaries"):
@@ -375,18 +399,20 @@ def test_model_observation_contract_rejects_in_window_mart_truncation(tmp_path):
     _write_observation_audit(generation_dir)
     feature_mart = tmp_path / "feature_mart_claim_level.csv"
 
-    pd.DataFrame(
-        {"claim_date": ["2024-04-01", "2025-03-30"]}
-    ).to_csv(feature_mart, index=False)
-    with pytest.raises(RuntimeError, match="must support the configured generation end"):
+    pd.DataFrame({"claim_date": ["2024-04-01", "2025-03-30"]}).to_csv(
+        feature_mart, index=False
+    )
+    with pytest.raises(
+        RuntimeError, match="must support the configured generation end"
+    ):
         runner._validate_model_observation_contract(
             feature_mart,
             generation_config,
         )
 
-    pd.DataFrame(
-        {"claim_date": ["2024-04-02", "2025-03-31"]}
-    ).to_csv(feature_mart, index=False)
+    pd.DataFrame({"claim_date": ["2024-04-02", "2025-03-31"]}).to_csv(
+        feature_mart, index=False
+    )
     with pytest.raises(RuntimeError, match="bounds do not reconcile"):
         runner._validate_model_observation_contract(
             feature_mart,
@@ -429,9 +455,9 @@ def test_model_observation_contract_rejects_invalid_source_audit(
         audit["boundary_semantics"] = "inclusive"
     _write_observation_audit(generation_dir, audit)
     feature_mart = tmp_path / "feature_mart_claim_level.csv"
-    pd.DataFrame(
-        {"claim_date": ["2024-04-01", "2025-03-31"]}
-    ).to_csv(feature_mart, index=False)
+    pd.DataFrame({"claim_date": ["2024-04-01", "2025-03-31"]}).to_csv(
+        feature_mart, index=False
+    )
 
     with pytest.raises(RuntimeError, match=message):
         runner._validate_model_observation_contract(
@@ -473,9 +499,9 @@ def test_model_observation_contract_normalizes_malformed_split_failures(
     ).to_yaml(generation_config)
     _write_observation_audit(generation_dir)
     feature_mart = tmp_path / "feature_mart_claim_level.csv"
-    pd.DataFrame(
-        {"claim_date": ["2024-04-01", "2025-03-31"]}
-    ).to_csv(feature_mart, index=False)
+    pd.DataFrame({"claim_date": ["2024-04-01", "2025-03-31"]}).to_csv(
+        feature_mart, index=False
+    )
     split_manifest = tmp_path / "split_manifest.json"
     split_manifest.write_text(payload, encoding="utf-8")
 

@@ -9,11 +9,29 @@ from japan_claims_anti_fraud.experiments.revision_orchestrator import (
     ResumableScenarioOrchestrator,
     ScenarioSpec,
     StageSpec,
+    confirmatory_scenario,
 )
 
 
 def _scenario():
     return ScenarioSpec("test_seed_1", 1, 10, 20, 0.03)
+
+
+def test_confirmatory_scenario_is_exact_and_non_pooled():
+    scenario = confirmatory_scenario()
+
+    assert scenario.scenario_id == "confirmatory_seed_202609"
+    assert scenario.seed == 202609
+    assert scenario.n_patients == 50_000
+    assert scenario.n_episodes == 150_000
+    assert scenario.requested_mutation_event_rate == 0.03
+    assert scenario.generator_mode == "corrected_primary"
+    assert scenario.metadata["evidence_role"] == (
+        "independent_precommitted_confirmatory"
+    )
+    assert scenario.metadata["pooling_policy"] == (
+        "excluded_from_primary_multiseed_aggregate"
+    )
 
 
 def test_orchestrator_atomically_publishes_and_resumes(tmp_path):
@@ -30,7 +48,10 @@ def test_orchestrator_atomically_publishes_and_resumes(tmp_path):
         (context.staging_dir / "result.json").write_text("{}", encoding="utf-8")
         return {"ok": True}
 
-    stages = [StageSpec("generate", first, minimum_free_gb=0), StageSpec("model", second, minimum_free_gb=0)]
+    stages = [
+        StageSpec("generate", first, minimum_free_gb=0),
+        StageSpec("model", second, minimum_free_gb=0),
+    ]
     runner = ResumableScenarioOrchestrator(tmp_path)
     runner.run_scenario(_scenario(), stages)
     completion_path = tmp_path / "test_seed_1" / "scenario_completion.json"
@@ -39,15 +60,22 @@ def test_orchestrator_atomically_publishes_and_resumes(tmp_path):
     runner.run_scenario(_scenario(), stages)
 
     assert calls == ["generate", "model"]
-    assert (tmp_path / "test_seed_1" / "generate" / "artifact.txt").read_text(encoding="utf-8") == "immutable"
+    assert (tmp_path / "test_seed_1" / "generate" / "artifact.txt").read_text(
+        encoding="utf-8"
+    ) == "immutable"
     completion = json.loads(completion_path.read_text(encoding="utf-8"))
     assert completion["status"] == "COMPLETE"
     assert completion_path.read_bytes() == first_completion_bytes
-    assert hashlib.sha256(completion_path.read_bytes()).hexdigest() == first_completion_sha256
+    assert (
+        hashlib.sha256(completion_path.read_bytes()).hexdigest()
+        == first_completion_sha256
+    )
     assert completion["process_lifetime_peak_memory_mb"] >= 0
     assert "after every stage" in completion["peak_memory_measurement_scope"]
     scenario_manifest = json.loads(
-        (tmp_path / "test_seed_1" / "scenario_manifest.json").read_text(encoding="utf-8")
+        (tmp_path / "test_seed_1" / "scenario_manifest.json").read_text(
+            encoding="utf-8"
+        )
     )
     assert scenario_manifest["schema_version"] == "revision-orchestration-v2"
     assert scenario_manifest["deterministic_stage_seeds"] == {}
@@ -62,13 +90,24 @@ def test_orchestrator_refuses_to_resume_with_changed_input_fingerprint(tmp_path)
     runner = ResumableScenarioOrchestrator(tmp_path)
     runner.run_scenario(
         _scenario(),
-        [StageSpec("generate", stage, minimum_free_gb=0, input_fingerprint="fingerprint-a")],
+        [
+            StageSpec(
+                "generate", stage, minimum_free_gb=0, input_fingerprint="fingerprint-a"
+            )
+        ],
     )
 
     with pytest.raises(ValueError, match="Scenario manifest differs"):
         runner.run_scenario(
             _scenario(),
-            [StageSpec("generate", stage, minimum_free_gb=0, input_fingerprint="fingerprint-b")],
+            [
+                StageSpec(
+                    "generate",
+                    stage,
+                    minimum_free_gb=0,
+                    input_fingerprint="fingerprint-b",
+                )
+            ],
         )
 
 
@@ -88,10 +127,14 @@ def test_orchestrator_records_only_declared_runner_seed_roles(tmp_path):
         ],
     )
     manifest = json.loads(
-        (tmp_path / "test_seed_1" / "scenario_manifest.json").read_text(encoding="utf-8")
+        (tmp_path / "test_seed_1" / "scenario_manifest.json").read_text(
+            encoding="utf-8"
+        )
     )
     checkpoint = json.loads(
-        (tmp_path / "test_seed_1" / "checkpoints" / "generate.json").read_text(encoding="utf-8")
+        (tmp_path / "test_seed_1" / "checkpoints" / "generate.json").read_text(
+            encoding="utf-8"
+        )
     )
 
     assert manifest["deterministic_stage_seeds"]["generate"] == {
@@ -115,7 +158,11 @@ def test_orchestrator_preserves_failed_stage_artifacts(tmp_path):
     failures = list((tmp_path / "test_seed_1" / "failures").glob("generate-*"))
     assert len(failures) == 1
     assert (failures[0] / "partial.log").exists()
-    failed = json.loads((tmp_path / "test_seed_1" / "checkpoints" / "generate.failed.json").read_text(encoding="utf-8"))
+    failed = json.loads(
+        (tmp_path / "test_seed_1" / "checkpoints" / "generate.failed.json").read_text(
+            encoding="utf-8"
+        )
+    )
     assert failed["error"] == "deliberate failure"
 
 

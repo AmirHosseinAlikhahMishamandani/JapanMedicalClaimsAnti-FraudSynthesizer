@@ -219,6 +219,11 @@ __marimo__/
 .streamlit/secrets.toml
 
 # Project-generated artifacts
+# Third-party reference tables are acquired/verified locally and are not
+# redistributed until the provenance-and-rights register marks them cleared.
+data/*
+!data/rules/
+!data/rules/**
 data/synthetic/
 outputs/
 revision_work/

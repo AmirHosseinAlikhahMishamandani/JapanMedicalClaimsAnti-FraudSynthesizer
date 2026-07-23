@@ -31,8 +31,14 @@ class ScenarioSpec:
     metadata: dict[str, object] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        if not self.scenario_id or any(character not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_" for character in self.scenario_id):
-            raise ValueError("scenario_id may contain only letters, numbers, hyphen, and underscore")
+        if not self.scenario_id or any(
+            character
+            not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
+            for character in self.scenario_id
+        ):
+            raise ValueError(
+                "scenario_id may contain only letters, numbers, hyphen, and underscore"
+            )
         if self.n_patients <= 0 or self.n_episodes <= 0:
             raise ValueError("Scenario patient and episode counts must be positive")
         if not 0 <= float(self.requested_mutation_event_rate) <= 1:
@@ -62,20 +68,36 @@ class StageSpec:
     external_artifact_paths: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        if not self.name or any(character not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_" for character in self.name):
-            raise ValueError("stage name may contain only letters, numbers, hyphen, and underscore")
+        if not self.name or any(
+            character
+            not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
+            for character in self.name
+        ):
+            raise ValueError(
+                "stage name may contain only letters, numbers, hyphen, and underscore"
+            )
         if self.minimum_free_gb < 0:
             raise ValueError("minimum_free_gb must be non-negative")
-        if self.input_fingerprint and any(character.isspace() for character in self.input_fingerprint):
+        if self.input_fingerprint and any(
+            character.isspace() for character in self.input_fingerprint
+        ):
             raise ValueError("input_fingerprint must not contain whitespace")
-        object.__setattr__(self, "seed_offsets", {str(key): int(value) for key, value in self.seed_offsets.items()})
+        object.__setattr__(
+            self,
+            "seed_offsets",
+            {str(key): int(value) for key, value in self.seed_offsets.items()},
+        )
         if any(not key for key in self.seed_offsets):
             raise ValueError("seed_offsets role names must not be empty")
-        normalized_external_paths = tuple(str(path) for path in self.external_artifact_paths)
+        normalized_external_paths = tuple(
+            str(path) for path in self.external_artifact_paths
+        )
         for path in normalized_external_paths:
             relative = Path(path)
             if not path or relative.is_absolute() or ".." in relative.parts:
-                raise ValueError("external_artifact_paths must be safe scenario-relative paths")
+                raise ValueError(
+                    "external_artifact_paths must be safe scenario-relative paths"
+                )
         object.__setattr__(self, "external_artifact_paths", normalized_external_paths)
 
 
@@ -87,7 +109,9 @@ class ResumableScenarioOrchestrator:
         self.resume = bool(resume)
         self.root_dir.mkdir(parents=True, exist_ok=True)
 
-    def run_scenario(self, scenario: ScenarioSpec, stages: list[StageSpec]) -> dict[str, object]:
+    def run_scenario(
+        self, scenario: ScenarioSpec, stages: list[StageSpec]
+    ) -> dict[str, object]:
         scenario_dir = self.root_dir / scenario.scenario_id
         checkpoints = scenario_dir / "checkpoints"
         failures = scenario_dir / "failures"
@@ -109,7 +133,9 @@ class ResumableScenarioOrchestrator:
                 expected_external_artifact_paths=stage.external_artifact_paths,
             ):
                 completed[stage.name] = stage_dir
-                stage_records.append(json.loads(checkpoint_path.read_text(encoding="utf-8")))
+                stage_records.append(
+                    json.loads(checkpoint_path.read_text(encoding="utf-8"))
+                )
                 continue
             all_stages_resumed = False
             if stage_dir.exists():
@@ -150,8 +176,12 @@ class ResumableScenarioOrchestrator:
                 "completed_prerequisite_stages": list(completed),
                 "prerequisite_bindings": prerequisite_bindings,
             }
-            _write_json_atomic(checkpoints / f"{stage.name}.running.json", running_record)
-            context = StageContext(scenario, scenario_dir, stage.name, staging, dict(completed))
+            _write_json_atomic(
+                checkpoints / f"{stage.name}.running.json", running_record
+            )
+            context = StageContext(
+                scenario, scenario_dir, stage.name, staging, dict(completed)
+            )
             try:
                 result = stage.runner(context) or {}
                 if not any(staging.iterdir()):
@@ -184,7 +214,10 @@ class ResumableScenarioOrchestrator:
                 completed[stage.name] = stage_dir
                 stage_records.append(record)
             except Exception as exc:
-                failed_dir = failures / f"{stage.name}-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid4().hex[:6]}"
+                failed_dir = (
+                    failures
+                    / f"{stage.name}-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid4().hex[:6]}"
+                )
                 if staging.exists():
                     os.replace(staging, failed_dir)
                 failed_record = {
@@ -195,16 +228,22 @@ class ResumableScenarioOrchestrator:
                     "error": str(exc),
                     "traceback": traceback.format_exc(),
                     "completed_stages": list(completed),
-                    "failed_artifacts_dir": str(failed_dir) if failed_dir.exists() else "",
+                    "failed_artifacts_dir": str(failed_dir)
+                    if failed_dir.exists()
+                    else "",
                 }
-                _write_json_atomic(checkpoints / f"{stage.name}.failed.json", failed_record)
+                _write_json_atomic(
+                    checkpoints / f"{stage.name}.failed.json", failed_record
+                )
                 (checkpoints / f"{stage.name}.running.json").unlink(missing_ok=True)
                 raise
         checkpoint_hashes = {
             stage.name: _sha256(checkpoints / f"{stage.name}.json") for stage in stages
         }
         stage_peak_values = [
-            float(record.get("process_lifetime_peak_memory_mb_at_stage_end", 0.0) or 0.0)
+            float(
+                record.get("process_lifetime_peak_memory_mb_at_stage_end", 0.0) or 0.0
+            )
             for record in stage_records
         ]
         summary = {
@@ -271,7 +310,9 @@ class ResumableScenarioOrchestrator:
         if path.exists():
             existing = json.loads(path.read_text(encoding="utf-8"))
             if existing != payload:
-                raise ValueError(f"Scenario manifest differs from existing isolated run: {path}")
+                raise ValueError(
+                    f"Scenario manifest differs from existing isolated run: {path}"
+                )
             return
         _write_json_atomic(path, payload)
 
@@ -303,11 +344,14 @@ class ResumableScenarioOrchestrator:
         return (
             checkpoint.get("status") == "COMPLETE"
             and checkpoint.get("input_fingerprint", "") == expected_input_fingerprint
-            and checkpoint.get("prerequisite_bindings", {}) == expected_prerequisite_bindings
+            and checkpoint.get("prerequisite_bindings", {})
+            == expected_prerequisite_bindings
             and checkpoint.get("output_hashes") == _tree_hashes(stage_dir)
             and checkpoint.get("external_artifact_hashes", {})
             == _external_artifact_hashes(
-                stage_dir.parent, expected_external_artifact_paths, missing_is_invalid=True
+                stage_dir.parent,
+                expected_external_artifact_paths,
+                missing_is_invalid=True,
             )
         )
 
@@ -326,8 +370,31 @@ def primary_seed_scenarios() -> list[ScenarioSpec]:
             generator_mode="corrected_primary",
             metadata={"required_for_manuscript": True, "seed_ordinal": ordinal},
         )
-        for ordinal, seed in enumerate([202604, 202605, 202606, 202607, 202608], start=1)
+        for ordinal, seed in enumerate(
+            [202604, 202605, 202606, 202607, 202608], start=1
+        )
     ]
+
+
+def confirmatory_scenario() -> ScenarioSpec:
+    """Return the separately preregistered, non-pooled confirmatory scenario."""
+
+    return ScenarioSpec(
+        scenario_id="confirmatory_seed_202609",
+        seed=202609,
+        n_patients=50_000,
+        n_episodes=150_000,
+        requested_mutation_event_rate=0.03,
+        composition_id="equal_allocation",
+        generator_mode="corrected_primary",
+        metadata={
+            "required_for_manuscript": True,
+            "evidence_role": "independent_precommitted_confirmatory",
+            "pooling_policy": "excluded_from_primary_multiseed_aggregate",
+            "protocol_config": "configs/confirmatory_protocol_202609.yaml",
+            "fresh_output_root_required": True,
+        },
+    )
 
 
 def sensitivity_scenarios() -> list[ScenarioSpec]:
@@ -340,8 +407,18 @@ def sensitivity_scenarios() -> list[ScenarioSpec]:
         "generator_mode": "corrected_primary",
     }
     return [
-        ScenarioSpec("rate_01_seed_202604", requested_mutation_event_rate=0.01, composition_id="equal_allocation", **base),
-        ScenarioSpec("rate_05_seed_202604", requested_mutation_event_rate=0.05, composition_id="equal_allocation", **base),
+        ScenarioSpec(
+            "rate_01_seed_202604",
+            requested_mutation_event_rate=0.01,
+            composition_id="equal_allocation",
+            **base,
+        ),
+        ScenarioSpec(
+            "rate_05_seed_202604",
+            requested_mutation_event_rate=0.05,
+            composition_id="equal_allocation",
+            **base,
+        ),
         ScenarioSpec(
             "composition_longitudinal_challenge_seed_202604",
             requested_mutation_event_rate=0.03,
@@ -376,7 +453,9 @@ def _prerequisite_bindings(
         canonical_tree = json.dumps(tree, sort_keys=True, separators=(",", ":"))
         bindings[str(stage)] = {
             "checkpoint_sha256": _sha256(checkpoint_path),
-            "output_tree_sha256": hashlib.sha256(canonical_tree.encode("utf-8")).hexdigest(),
+            "output_tree_sha256": hashlib.sha256(
+                canonical_tree.encode("utf-8")
+            ).hexdigest(),
         }
     return bindings
 
@@ -410,7 +489,9 @@ def _tree_hashes(directory: Path) -> dict[str, str]:
     }
 
 
-def _completion_matches(existing: dict[str, object], current: dict[str, object]) -> bool:
+def _completion_matches(
+    existing: dict[str, object], current: dict[str, object]
+) -> bool:
     """Compare immutable completion evidence while ignoring its original timestamp."""
 
     keys = {
@@ -447,5 +528,7 @@ def _sha256(path: Path) -> str:
 def _write_json_atomic(path: Path, payload: dict[str, object]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.tmp-{uuid4().hex[:8]}")
-    temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
     os.replace(temporary, path)

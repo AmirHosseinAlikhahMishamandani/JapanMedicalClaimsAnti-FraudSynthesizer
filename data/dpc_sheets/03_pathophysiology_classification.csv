@@ -1,5 +1,0 @@
-﻿mdc_code,classification_code,mapping_code,pathophysiology_flag,age_from,age_to,pneumonia_category,pneumonia_category_name_ja,change_type,effective_start_date,abolition_date,updated_date
-04,0080,1,1,000,015,,,0,20260601,99999999,00000000
-04,0080,0,0,015,999,3,院内肺炎インナイハイエン,0,20260601,99999999,00000000
-04,0080,2,2,015,999,5,市中肺炎シチュウハイエン,0,20260601,99999999,00000000
-04,0080,0,0,015,999,8,肺炎以外ハイエンイガイ,0,20260601,99999999,00000000

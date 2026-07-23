@@ -52,7 +52,7 @@ Do not describe the 500,000/1,000,000 defaults as the v12 experimental cohort. D
 
 ```text
 configs/                         Generation, fraud, validation, and ML profiles
-data/                            Reference masters, lookup tables, and clinical rules
+data/                            Locally acquired reference inputs (ignored) plus tracked project-authored rules
 docs/                            Runbook, architecture notes, and inventories
 src/japan_claims_anti_fraud/     Installable Python package
 tests/                           Pytest suite and lightweight quality runner
@@ -360,7 +360,7 @@ The comparator function alone does not inject fraud or train models. The `margin
 
 ## Independent seeds, sensitivity runs, and aggregation
 
-`japan_claims_anti_fraud.experiments.revision_orchestrator` provides atomic stage publication, SHA-256 checkpoints, resume validation, failure retention, isolated scenario directories, and a free-disk guard. `primary_seed_scenarios()` declares five 50,000-patient/150,000-episode scenarios with seeds 202604–202608. `sensitivity_scenarios()` declares the 1%, 5%, and harder-composition scenarios.
+`japan_claims_anti_fraud.experiments.revision_orchestrator` provides atomic stage publication, SHA-256 checkpoints, resume validation, failure retention, isolated scenario directories, and a free-disk guard. `primary_seed_scenarios()` declares five 50,000-patient/150,000-episode scenarios with seeds 202604–202608. `sensitivity_scenarios()` declares the 1%, 5%, and harder-composition scenarios. `confirmatory_scenario()` separately declares seed 202609 as precommitted confirmatory evidence; it is never added to the five-seed aggregate.
 
 The executable revision runner wires generation, feature construction, frozen modeling, report rendering, and manuscript readiness into those APIs. It runs the five primary seeds, 1% and 5% rate sensitivities, the harder composition, the legacy-compatible diagnostic, and the clinically stratified provider-permutation comparator by default. Legacy API and scenario names containing `marginal` are retained for execution provenance; the comparator is not an independently sampled marginal generator:
 
@@ -378,6 +378,17 @@ python scripts/run_revision_experiments.py \
 ```
 
 Available scenario IDs are written to `orchestration_plan.json`. Use `--no-resume` only with a new output root; the orchestrator refuses to overwrite existing uncheckpointed stage outputs. The runner records that the 500,000/1,000,000 constructor-default scale is not run by this script.
+
+The confirmatory scenario is opt-in and fail-closed. Its protocol fixes the scenario, inputs, endpoints, temporal selection/calibration/threshold rules, one-access policy, failure policy, and non-pooling rule before execution. The launcher requires the scenario to be the sole selection, requires a brand-new absent output root, checks prior scenario manifests for the master seed, and records a clean-commit pre-access attestation before generation:
+
+```bash
+python scripts/run_revision_experiments.py \
+  --output-root outputs/revision_runs/jdsa-404d6841-confirmatory-202609 \
+  --scenario confirmatory_seed_202609 \
+  --no-resume
+```
+
+Do not inspect that root until the scenario command completes. The model-stage vault atomically reserves the final interval only after development selection, calibration, threshold fitting, and policy freeze. The ledger audits model-code access; it is not represented as cryptographic proof of human blinding. Export only aggregate evidence with `scripts/export_confirmatory_evidence.py` after completion.
 
 The checked-in runner requires at least 25 GiB free before generation, 10 GiB before feature construction and modeling, and 1 GiB before report/readiness stages. These are pre-stage safety floors, not estimates of actual disk use.
 

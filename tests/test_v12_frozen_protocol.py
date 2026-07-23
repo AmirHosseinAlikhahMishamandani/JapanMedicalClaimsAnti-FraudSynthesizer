@@ -39,7 +39,9 @@ def _dated_feature_mart(days: int = 72, rows_per_day: int = 4) -> pd.DataFrame:
                     "provider_id": f"PRV-{row_id % 18:03d}",
                     "claim_date": date.strftime("%Y-%m-%d"),
                     "is_fraud": is_fraud,
-                    "fraud_type_label": ("type_a" if day % 2 == 0 else "type_b") if is_fraud else "",
+                    "fraud_type_label": ("type_a" if day % 2 == 0 else "type_b")
+                    if is_fraud
+                    else "",
                     "fraud_subtype_label": (
                         "exact_duplicate" if day % 2 == 0 else "higher_cost_same_family"
                     )
@@ -76,6 +78,25 @@ def _config(**overrides) -> MLConfig:
     }
     values.update(overrides)
     return MLConfig(**values)
+
+
+def _confirmatory_binding() -> dict[str, object]:
+    return {
+        "schema_version": "confirmatory-protocol-binding-v1",
+        "scenario_id": "confirmatory_seed_202609",
+        "evidence_role": "independent_precommitted_confirmatory",
+        "pooling_policy": "excluded_from_primary_multiseed_aggregate",
+        "protocol_project_relative": "configs/confirmatory_protocol_202609.yaml",
+        "protocol_sha256": "1" * 64,
+        "preaccess_attestation_project_relative": (
+            "confirmatory_preaccess_attestation.json"
+        ),
+        "preaccess_attestation_sha256": "2" * 64,
+        "execution_git_commit": "3" * 40,
+        "execution_git_tree": "4" * 40,
+        "execution_fingerprint_sha256": "5" * 64,
+        "bound_input_sha256": {"configs/example.yaml": "6" * 64},
+    }
 
 
 def test_dense_only_models_use_bounded_ordinal_encoding_and_guard():
@@ -143,7 +164,10 @@ def test_development_gate_is_separate_from_full_generation_contract_and_uses_no_
     gates = _enforce_development_minimums(full_without_labels, development, config)
 
     assert gates["full_generated_dataset"]["minimum_total_fraud_labels"] == 1000
-    assert gates["full_generated_dataset"]["minimum_fraud_labels_per_configured_mechanism"] == 100
+    assert (
+        gates["full_generated_dataset"]["minimum_fraud_labels_per_configured_mechanism"]
+        == 100
+    )
     assert gates["full_generated_dataset"]["rechecked_in_ml"] is False
     assert gates["development_partition"]["observed_total_fraud_labels"] == 72
     assert gates["development_partition"]["observed_mechanism_counts"] == {
@@ -158,7 +182,9 @@ def test_production_v12_development_gate_passes_exact_scope_without_full_labels(
     mechanism_labels = np.repeat(mechanisms, 45)
     development = pd.DataFrame(
         {
-            "is_fraud": np.r_[np.ones(len(mechanism_labels), dtype=int), np.zeros(95, dtype=int)],
+            "is_fraud": np.r_[
+                np.ones(len(mechanism_labels), dtype=int), np.zeros(95, dtype=int)
+            ],
             "fraud_type_label": np.r_[mechanism_labels, np.repeat("", 95)],
         }
     )
@@ -171,16 +197,23 @@ def test_production_v12_development_gate_passes_exact_scope_without_full_labels(
     )
 
     assert gates["development_partition"]["minimum_total_fraud_labels"] == 400
-    assert gates["development_partition"]["minimum_fraud_labels_per_observed_mechanism"] == 40
+    assert (
+        gates["development_partition"]["minimum_fraud_labels_per_observed_mechanism"]
+        == 40
+    )
     assert gates["development_partition"]["observed_total_fraud_labels"] == 405
-    assert set(gates["development_partition"]["observed_mechanism_counts"].values()) == {45}
+    assert set(
+        gates["development_partition"]["observed_mechanism_counts"].values()
+    ) == {45}
 
 
 def test_development_gate_rejects_insufficient_total_or_observed_mechanism_support():
     development = _dated_feature_mart()
     full_without_labels = development.drop(columns=["is_fraud"])
 
-    with pytest.raises(FrozenProtocolError, match="Development-only eligibility gate requires"):
+    with pytest.raises(
+        FrozenProtocolError, match="Development-only eligibility gate requires"
+    ):
         _enforce_development_minimums(
             full_without_labels,
             development,
@@ -198,7 +231,12 @@ def test_temporal_protocol_split_has_two_embargoes_and_disjoint_rows():
     frame = _dated_feature_mart()
     split = temporal_protocol_split(frame, _config())
 
-    partitions = [set(split.train_idx), set(split.calibration_idx), set(split.final_test_idx), set(split.excluded_idx)]
+    partitions = [
+        set(split.train_idx),
+        set(split.calibration_idx),
+        set(split.final_test_idx),
+        set(split.excluded_idx),
+    ]
     assert set.union(*partitions) == set(frame.index)
     for left in range(len(partitions)):
         for right in range(left + 1, len(partitions)):
@@ -264,11 +302,18 @@ def test_final_test_vault_rejects_second_access_across_new_instances(tmp_path):
     assert reserved["status"] == "FINAL_TEST_ACCESS_RESERVED"
     assert reserved["access_count"] == 1
     assert reserved["freeze_sha256"] == _sha256(freeze)
-    assert reserved["split_manifest_sha256"] == _sha256(tmp_path / "split_manifest.json")
-    assert reserved["resolved_ml_config_sha256"] == _sha256(tmp_path / "resolved_ml_config.json")
+    assert reserved["split_manifest_sha256"] == _sha256(
+        tmp_path / "split_manifest.json"
+    )
+    assert reserved["resolved_ml_config_sha256"] == _sha256(
+        tmp_path / "resolved_ml_config.json"
+    )
     assert reserved["feature_mart_sha256"] == _sha256(tmp_path / "feature_mart.csv")
     freeze_payload = json.loads(freeze.read_text(encoding="utf-8"))
-    assert reserved["input_fingerprint_sha256"] == freeze_payload["input_fingerprint_sha256"]
+    assert (
+        reserved["input_fingerprint_sha256"]
+        == freeze_payload["input_fingerprint_sha256"]
+    )
 
     # A process-equivalent new vault cannot reopen a reservation left by a
     # failed post-open evaluation.
@@ -311,6 +356,7 @@ def test_frozen_experiment_selects_before_single_final_access(tmp_path):
         output,
         config,
         final_test_ledger_path=external_ledger,
+        confirmatory_protocol_binding=_confirmatory_binding(),
     )
 
     assert manifest["protocol_version"] == "v12_frozen_temporal"
@@ -319,25 +365,52 @@ def test_frozen_experiment_selects_before_single_final_access(tmp_path):
     assert access["access_count"] == 1
     assert access["status"] == "FINAL_TEST_EVALUATED_ONCE"
     assert access["evaluation_completed_at"]
+    assert access["confirmatory_scenario_id"] == "confirmatory_seed_202609"
+    assert access["confirmatory_protocol_binding_sha256"]
     assert access == json.loads(external_ledger.read_text(encoding="utf-8"))
     freeze = json.loads((output / "frozen_policy.json").read_text(encoding="utf-8"))
     assert freeze["final_test_labels_examined_before_freeze"] is False
+    assert freeze["confirmatory_protocol_binding"] == _confirmatory_binding()
+    assert (
+        freeze["input_fingerprints"]["confirmatory_protocol_binding_sha256"]
+        == access["confirmatory_protocol_binding_sha256"]
+    )
+    assert manifest["confirmatory_protocol_binding"] == _confirmatory_binding()
+    assert (
+        manifest["confirmatory_protocol_binding_sha256"]
+        == access["confirmatory_protocol_binding_sha256"]
+    )
     assert freeze["eligibility_gates"] == manifest["eligibility_gates"]
     assert freeze["eligibility_gates"]["development_partition"]["status"] == "PASS"
-    assert freeze["eligibility_gates"]["development_partition"]["final_test_labels_examined"] is False
+    assert (
+        freeze["eligibility_gates"]["development_partition"][
+            "final_test_labels_examined"
+        ]
+        is False
+    )
     assert freeze["provider_guard"]["provider_disjoint_partitions_required"] is False
     assert freeze["resolved_ml_config"] == config.to_dict()
-    assert freeze["resolved_ml_config_sha256"] == _sha256(output / "resolved_ml_config.json")
-    assert freeze["input_fingerprints"]["ablation_metrics_sha256"] == _sha256(output / "ablation_metrics.csv")
-    preprocessing_plans = json.loads((output / "preprocessing_plans.json").read_text(encoding="utf-8"))
+    assert freeze["resolved_ml_config_sha256"] == _sha256(
+        output / "resolved_ml_config.json"
+    )
+    assert freeze["input_fingerprints"]["ablation_metrics_sha256"] == _sha256(
+        output / "ablation_metrics.csv"
+    )
+    preprocessing_plans = json.loads(
+        (output / "preprocessing_plans.json").read_text(encoding="utf-8")
+    )
     assert preprocessing_plans["all_candidate_guards_passed"] is True
     assert set(preprocessing_plans["candidate_models"]) == set(config.models)
     assert all(
         plan["guard_status"] == "PASS"
         for plan in preprocessing_plans["candidate_models"].values()
     )
-    assert freeze["preprocessing_plans_sha256"] == _sha256(output / "preprocessing_plans.json")
-    assert manifest["preprocessing_plans_sha256"] == _sha256(output / "preprocessing_plans.json")
+    assert freeze["preprocessing_plans_sha256"] == _sha256(
+        output / "preprocessing_plans.json"
+    )
+    assert manifest["preprocessing_plans_sha256"] == _sha256(
+        output / "preprocessing_plans.json"
+    )
     assert freeze["input_fingerprint_sha256"]
     assert {"ablation.py", "calibration.py", "datasets.py", "models.py"}.issubset(
         freeze["frozen_evaluation_code_sha256"]
@@ -348,11 +421,20 @@ def test_frozen_experiment_selects_before_single_final_access(tmp_path):
     assert ablation_plan["amount_only_condition_declared"] is True
     assert "only_amount" in ablation_plan["experiments"]
     assert ablation_plan["metrics_sha256"] == _sha256(output / "ablation_metrics.csv")
-    assert "only_amount" in set(pd.read_csv(output / "ablation_metrics.csv")["ablation_group"])
-    split_manifest = json.loads((output / "split_manifest.json").read_text(encoding="utf-8"))
-    assert split_manifest["partitions"]["final_test"]["label_status"] == "SEALED_UNTIL_FINAL_TEST_ACCESS"
+    assert "only_amount" in set(
+        pd.read_csv(output / "ablation_metrics.csv")["ablation_group"]
+    )
+    split_manifest = json.loads(
+        (output / "split_manifest.json").read_text(encoding="utf-8")
+    )
+    assert (
+        split_manifest["partitions"]["final_test"]["label_status"]
+        == "SEALED_UNTIL_FINAL_TEST_ACCESS"
+    )
     assert "positives" not in split_manifest["partitions"]["final_test"]
-    frozen_features = json.loads((output / "frozen_feature_list.json").read_text(encoding="utf-8"))
+    frozen_features = json.loads(
+        (output / "frozen_feature_list.json").read_text(encoding="utf-8")
+    )
     assert "future_only_feature" not in frozen_features["features"]
     assert "provider_id" not in frozen_features["features"]
     assert "patient_id" not in frozen_features["features"]
@@ -366,22 +448,36 @@ def test_frozen_experiment_selects_before_single_final_access(tmp_path):
     assert provider_guard["recurring_providers_retained_across_partitions"] is True
     overlap = pd.read_csv(output / "entity_overlap_audit.csv")
     assert set(overlap["entity"]) == {"provider", "patient"}
-    assert set(overlap["comparison"]) == {"train_vs_calibration", "development_vs_final_test"}
+    assert set(overlap["comparison"]) == {
+        "train_vs_calibration",
+        "development_vs_final_test",
+    }
     assert overlap["computed_without_target_labels"].all()
     assert not overlap["used_for_model_selection"].any()
-    assert overlap.loc[
-        (overlap["entity"] == "provider")
-        & (overlap["comparison"] == "development_vs_final_test"),
-        "overlap_unique_entities",
-    ].iloc[0] > 0
-    final_evidence = json.loads((output / "final_test_partition_evidence.json").read_text(encoding="utf-8"))
+    assert (
+        overlap.loc[
+            (overlap["entity"] == "provider")
+            & (overlap["comparison"] == "development_vs_final_test"),
+            "overlap_unique_entities",
+        ].iloc[0]
+        > 0
+    )
+    final_evidence = json.loads(
+        (output / "final_test_partition_evidence.json").read_text(encoding="utf-8")
+    )
     assert final_evidence["partition"]["label_status"] == "AVAILABLE"
     comparison = pd.read_csv(output / "model_comparison.csv")
     assert set(comparison["evaluation_scope"]) == {"development_nested_temporal_cv"}
     final_metrics = pd.read_csv(output / "metrics_summary.csv")
-    assert set(final_metrics["evaluation_scope"]) == {"untouched_final_temporal_interval"}
+    assert set(final_metrics["evaluation_scope"]) == {
+        "untouched_final_temporal_interval"
+    }
     assert pd.read_csv(output / "inner_cv_trials.csv")["outer_fold"].nunique() == 2
-    assert pd.read_csv(output / "outer_fold_predictions.csv")["selected_hyperparameters"].notna().all()
+    assert (
+        pd.read_csv(output / "outer_fold_predictions.csv")["selected_hyperparameters"]
+        .notna()
+        .all()
+    )
     per_mechanism = pd.read_csv(output / "per_mechanism_metrics.csv")
     observed_extension = per_mechanism[
         (per_mechanism["label_level"] == "mechanism")
@@ -405,32 +501,50 @@ def test_frozen_experiment_selects_before_single_final_access(tmp_path):
     }
     assert set(canonical_subtypes["label_value"]) == expected_subtypes
     supported_subtypes = canonical_subtypes[
-        canonical_subtypes["label_value"].isin({"exact_duplicate", "higher_cost_same_family"})
+        canonical_subtypes["label_value"].isin(
+            {"exact_duplicate", "higher_cost_same_family"}
+        )
     ]
     assert set(supported_subtypes["status"]) == {"RUN"}
     assert supported_subtypes["positive_claims"].gt(0).all()
     assert supported_subtypes["label_source_column"].eq("fraud_subtype_label").all()
     unsupported_subtypes = canonical_subtypes[
-        ~canonical_subtypes["label_value"].isin({"exact_duplicate", "higher_cost_same_family"})
+        ~canonical_subtypes["label_value"].isin(
+            {"exact_duplicate", "higher_cost_same_family"}
+        )
     ]
     assert set(unsupported_subtypes["status"]) == {"NO_FINAL_SUPPORT"}
-    assert unsupported_subtypes["skip_reason"].eq(
-        "zero_positive_claims_for_category_in_opened_final_interval"
-    ).all()
+    assert (
+        unsupported_subtypes["skip_reason"]
+        .eq("zero_positive_claims_for_category_in_opened_final_interval")
+        .all()
+    )
     all_features_ablation = pd.read_csv(output / "ablation_metrics.csv").query(
         "ablation_group == 'all_features'"
     )
-    assert all_features_ablation["feature_count"].eq(frozen_features["feature_count"]).all()
-    assert all_features_ablation["frozen_feature_count"].eq(frozen_features["feature_count"]).all()
+    assert (
+        all_features_ablation["feature_count"]
+        .eq(frozen_features["feature_count"])
+        .all()
+    )
+    assert (
+        all_features_ablation["frozen_feature_count"]
+        .eq(frozen_features["feature_count"])
+        .all()
+    )
     assert all_features_ablation["exact_frozen_feature_schema"].all()
-    assert all_features_ablation["selected_features"].map(
-        lambda value: json.loads(value) == frozen_features["features"]
-    ).all()
+    assert (
+        all_features_ablation["selected_features"]
+        .map(lambda value: json.loads(value) == frozen_features["features"])
+        .all()
+    )
     assert (output / "amount_blind_metrics.csv").is_file()
     readiness_checks = []
     _ml_artifact_checks(output, readiness_checks, "manuscript")
     eligibility_check = next(
-        row for row in readiness_checks if row["check"].startswith("ml_eligibility_gate_scope_and_provenance:")
+        row
+        for row in readiness_checks
+        if row["check"].startswith("ml_eligibility_gate_scope_and_provenance:")
     )
     assert eligibility_check["status"] == "PASS"
     exact_ablation_check = next(
@@ -450,17 +564,15 @@ def test_frozen_experiment_selects_before_single_final_access(tmp_path):
     original_ablation = ablation_path.read_bytes()
     tampered_ablation = pd.read_csv(ablation_path)
     all_features_mask = tampered_ablation["ablation_group"].eq("all_features")
-    tampered_ablation.loc[all_features_mask, "feature_count"] = frozen_features[
-        "feature_count"
-    ] + 1
+    tampered_ablation.loc[all_features_mask, "feature_count"] = (
+        frozen_features["feature_count"] + 1
+    )
     tampered_ablation.loc[all_features_mask, "selected_features"] = json.dumps(
         [*frozen_features["features"], "_source_index"]
     )
     tampered_ablation.to_csv(ablation_path, index=False)
     tampered_freeze = json.loads(json.dumps(freeze))
-    tampered_freeze["declared_ablation_plan"]["metrics_sha256"] = _sha256(
-        ablation_path
-    )
+    tampered_freeze["declared_ablation_plan"]["metrics_sha256"] = _sha256(ablation_path)
     semantic_failures = _exact_frozen_ablation_failures(
         output,
         tampered_freeze,
@@ -469,11 +581,14 @@ def test_frozen_experiment_selects_before_single_final_access(tmp_path):
     assert any("schema_mismatch" in failure for failure in semantic_failures)
     tampered_checks = []
     _ml_artifact_checks(output, tampered_checks, "manuscript")
-    assert next(
-        row
-        for row in tampered_checks
-        if row["check"].startswith("ml_ablation_exact_frozen_schema:")
-    )["status"] == "FAIL"
+    assert (
+        next(
+            row
+            for row in tampered_checks
+            if row["check"].startswith("ml_ablation_exact_frozen_schema:")
+        )["status"]
+        == "FAIL"
+    )
 
     legacy_ablation = tampered_ablation.drop(
         columns=[
@@ -483,9 +598,7 @@ def test_frozen_experiment_selects_before_single_final_access(tmp_path):
         ]
     )
     legacy_ablation.to_csv(ablation_path, index=False)
-    tampered_freeze["declared_ablation_plan"]["metrics_sha256"] = _sha256(
-        ablation_path
-    )
+    tampered_freeze["declared_ablation_plan"]["metrics_sha256"] = _sha256(ablation_path)
     legacy_failures = _exact_frozen_ablation_failures(
         output,
         tampered_freeze,
@@ -510,20 +623,47 @@ def test_frozen_experiment_selects_before_single_final_access(tmp_path):
     manifest_path.write_text(json.dumps(tampered_manifest), encoding="utf-8")
     tampered_checks = []
     _ml_artifact_checks(output, tampered_checks, "manuscript")
-    assert next(
-        row
-        for row in tampered_checks
-        if row["check"].startswith("ml_final_category_support_reconciles:")
-    )["status"] == "FAIL"
+    assert (
+        next(
+            row
+            for row in tampered_checks
+            if row["check"].startswith("ml_final_category_support_reconciles:")
+        )["status"]
+        == "FAIL"
+    )
 
 
-def test_frozen_experiment_fails_before_training_when_subtype_metadata_is_missing(tmp_path):
+def test_confirmatory_protocol_binding_rejects_tampering_before_access(tmp_path):
     mart = tmp_path / "feature_mart_claim_level.csv"
-    _dated_feature_mart().drop(columns=["fraud_subtype_label"]).to_csv(mart, index=False)
+    _dated_feature_mart().to_csv(mart, index=False)
+    binding = _confirmatory_binding()
+    binding["protocol_sha256"] = "not-a-sha256"
+
+    with pytest.raises(FrozenProtocolError, match="invalid protocol_sha256"):
+        run_experiment(
+            mart,
+            tmp_path / "experiment",
+            _config(),
+            final_test_ledger_path=tmp_path / "ledger.json",
+            confirmatory_protocol_binding=binding,
+        )
+
+    assert not (tmp_path / "ledger.json").exists()
+
+
+def test_frozen_experiment_fails_before_training_when_subtype_metadata_is_missing(
+    tmp_path,
+):
+    mart = tmp_path / "feature_mart_claim_level.csv"
+    _dated_feature_mart().drop(columns=["fraud_subtype_label"]).to_csv(
+        mart, index=False
+    )
     output = tmp_path / "experiment"
     external_ledger = tmp_path / "scenario-state" / "final_test_access_ledger.json"
 
-    with pytest.raises(FrozenProtocolError, match="missing columns: .*fraud_subtype_label"):
+    with pytest.raises(
+        FrozenProtocolError, match="missing columns: .*fraud_subtype_label"
+    ):
         run_experiment(
             mart,
             output,
@@ -535,7 +675,9 @@ def test_frozen_experiment_fails_before_training_when_subtype_metadata_is_missin
     assert not (output / "fold_metrics.csv").exists()
 
 
-def test_frozen_experiment_fails_before_training_when_positive_subtype_metadata_is_blank(tmp_path):
+def test_frozen_experiment_fails_before_training_when_positive_subtype_metadata_is_blank(
+    tmp_path,
+):
     mart = tmp_path / "feature_mart_claim_level.csv"
     frame = _dated_feature_mart()
     frame.loc[frame["is_fraud"].eq(1), "fraud_subtype_label"] = ""
@@ -543,7 +685,10 @@ def test_frozen_experiment_fails_before_training_when_positive_subtype_metadata_
     output = tmp_path / "experiment"
     external_ledger = tmp_path / "scenario-state" / "final_test_access_ledger.json"
 
-    with pytest.raises(FrozenProtocolError, match="fraud-positive rows without non-blank subtype metadata"):
+    with pytest.raises(
+        FrozenProtocolError,
+        match="fraud-positive rows without non-blank subtype metadata",
+    ):
         run_experiment(
             mart,
             output,
@@ -555,7 +700,9 @@ def test_frozen_experiment_fails_before_training_when_positive_subtype_metadata_
     assert not (output / "fold_metrics.csv").exists()
 
 
-def test_frozen_experiment_fails_immediately_after_vault_open_for_final_only_blank_subtype(tmp_path):
+def test_frozen_experiment_fails_immediately_after_vault_open_for_final_only_blank_subtype(
+    tmp_path,
+):
     mart = tmp_path / "feature_mart_claim_level.csv"
     frame = _dated_feature_mart()
     split = temporal_protocol_split(frame, _config())
@@ -565,7 +712,10 @@ def test_frozen_experiment_fails_immediately_after_vault_open_for_final_only_bla
     output = tmp_path / "experiment"
     external_ledger = tmp_path / "scenario-state" / "final_test_access_ledger.json"
 
-    with pytest.raises(FrozenProtocolError, match="opened final temporal interval.*non-blank subtype metadata"):
+    with pytest.raises(
+        FrozenProtocolError,
+        match="opened final temporal interval.*non-blank subtype metadata",
+    ):
         run_experiment(
             mart,
             output,
