@@ -22,6 +22,16 @@ assert CHECKER_SPEC and CHECKER_SPEC.loader
 checker = importlib.util.module_from_spec(CHECKER_SPEC)
 CHECKER_SPEC.loader.exec_module(checker)
 
+
+def test_release_id_pattern_accepts_same_day_immutable_revision():
+    assert release.RELEASE_ID_PATTERN.fullmatch(
+        "jdsa-404d6841-v13-confirmatory-202611-20260727-r2"
+    )
+    assert not release.RELEASE_ID_PATTERN.fullmatch(
+        "jdsa-404d6841-v13-confirmatory-202611-20260727-r0"
+    )
+
+
 def _json(path: Path, payload: object) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload), encoding="utf-8")

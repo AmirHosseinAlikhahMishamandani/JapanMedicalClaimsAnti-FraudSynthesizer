@@ -46,6 +46,7 @@ HISTORICAL_SCENARIOS = CORRECTED_HISTORICAL_SCENARIO_IDS
 CONFIRMATORY_SCENARIO = "confirmatory_seed_202611"
 RELEASE_ID_PATTERN = re.compile(
     r"jdsa-404d6841-v13-confirmatory-202611-[0-9]{8}"
+    r"(?:-r[1-9][0-9]*)?"
 )
 RELEASE_INVENTORY_SCHEMA = "v13-public-release-inventory-v3"
 RELEASE_PAYLOAD_GRAPH_SCHEMA = "v13-release-payload-graph-v1"
@@ -215,6 +216,7 @@ def build_submission_release(
         raise ValueError(
             "Release ID must include the v13 confirmatory seed and date: "
             "jdsa-404d6841-v13-confirmatory-202611-YYYYMMDD"
+            " with an optional immutable -rN revision suffix"
         )
     current_release_url = release_url or (
         f"{GITHUB_RELEASE_BASE_URL}/{release_id}"

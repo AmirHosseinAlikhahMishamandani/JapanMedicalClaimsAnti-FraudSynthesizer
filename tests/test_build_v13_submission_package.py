@@ -31,6 +31,13 @@ SPEC.loader.exec_module(package)
 REMOTE_RELEASES: dict[str, object] = {}
 
 
+def test_asset_assembler_is_bound_in_closed_release_contract():
+    assembler = "scripts/assemble_v13_complete_manuscript_assets.py"
+
+    assert assembler in package.POST_EXECUTION_ALLOWED_CHANGED_PATHS
+    assert assembler in package.DERIVED_TOOL_PATHS
+
+
 @pytest.fixture(autouse=True)
 def _authoritative_github(monkeypatch):
     REMOTE_RELEASES.clear()
