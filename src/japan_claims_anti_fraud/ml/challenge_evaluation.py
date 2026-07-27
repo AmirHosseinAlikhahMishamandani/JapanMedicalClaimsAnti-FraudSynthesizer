@@ -9,6 +9,7 @@ import pandas as pd
 
 from japan_claims_anti_fraud.ml.evaluate import evaluate_scores
 from japan_claims_anti_fraud.ml.models import get_model, make_tabular_pipeline
+from japan_claims_anti_fraud.ml.topk_optimizer import exact_top_k_row
 
 
 def unseen_fraud_type_challenge(
@@ -80,7 +81,13 @@ def unseen_fraud_type_challenge(
                 "heldout_type_test_positives": heldout_positives,
                 "pr_auc": metrics["pr_auc"],
                 "roc_auc": metrics["roc_auc"],
-                "precision_at_1pct": float(topk.iloc[(topk["k"] - 0.01).abs().argsort()[:1]].iloc[0]["precision_at_k"]),
+                "precision_at_1pct": float(
+                    exact_top_k_row(
+                        topk,
+                        0.01,
+                        context="unseen-fraud challenge top-k metrics",
+                    )["precision_at_k"]
+                ),
                 "evaluation_scope": "development_late_temporal_fold",
             }
         )
@@ -134,7 +141,13 @@ def shifted_distribution_challenge(
                 "pr_auc": metrics["pr_auc"],
                 "roc_auc": metrics["roc_auc"],
                 "brier_score": metrics["brier_score"],
-                "precision_at_1pct": float(topk.iloc[(topk["k"] - 0.01).abs().argsort()[:1]].iloc[0]["precision_at_k"]),
+                "precision_at_1pct": float(
+                    exact_top_k_row(
+                        topk,
+                        0.01,
+                        context="shift challenge top-k metrics",
+                    )["precision_at_k"]
+                ),
                 "test_rows": int(len(test_idx)),
                 "evaluation_scope": "development_late_temporal_fold",
             }

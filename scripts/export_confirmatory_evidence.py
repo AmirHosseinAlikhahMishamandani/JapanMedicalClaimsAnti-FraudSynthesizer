@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export aggregate-only evidence from the preregistered confirmatory run."""
+"""Export aggregate-only evidence from the precommitted confirmatory run."""
 
 from __future__ import annotations
 

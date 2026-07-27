@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 import pandas as pd
+import pytest
 
 
 SCRIPT = (
@@ -25,10 +26,13 @@ def _evidence(tmp_path: Path) -> Path:
     evidence = tmp_path / "evidence"
     evidence.mkdir()
     result = {
-        "scenario_id": "confirmatory_seed_202609",
+        "scenario_id": "confirmatory_seed_202611",
         "pooling_policy": "excluded_from_primary_multiseed_aggregate",
         "evaluation_scope": "precommitted_new_seed_single_access_final_interval",
         "selected_model": "LogisticRegression",
+        "selection_metric": "fraud_amount_recovered_at_1pct",
+        "selection_metric_unit": "JPY",
+        "selection_value_development_nested_cv": 10**6,
         "code_commit": "1" * 40,
         "execution_fingerprint_sha256": "2" * 64,
         "protocol_sha256": "3" * 64,
@@ -47,21 +51,27 @@ def _evidence(tmp_path: Path) -> Path:
             {
                 "model": "LogisticRegression",
                 "selection_metric": "fraud_amount_recovered_at_1pct",
+                "selection_metric_unit": "JPY",
                 "selection_mean": 10**6,
                 "selection_std": 100_000,
                 "outer_folds": 5,
                 "mean_pr_auc": 0.78,
                 "std_pr_auc": 0.02,
+                "selection_objective_requested": "fraud_amount_recovered_at_1pct",
+                "fraud_amount_recovered_at_1pct": 10**6,
                 "evaluation_scope": "confirmatory_development_nested_temporal_cv",
             },
             {
                 "model": "DummyClassifier",
                 "selection_metric": "fraud_amount_recovered_at_1pct",
+                "selection_metric_unit": "JPY",
                 "selection_mean": 100_000,
                 "selection_std": 50_000,
                 "outer_folds": 5,
                 "mean_pr_auc": 0.05,
                 "std_pr_auc": 0.01,
+                "selection_objective_requested": "fraud_amount_recovered_at_1pct",
+                "fraud_amount_recovered_at_1pct": 100_000,
                 "evaluation_scope": "confirmatory_development_nested_temporal_cv",
             },
         ]
@@ -117,7 +127,7 @@ def _evidence(tmp_path: Path) -> Path:
         json.dumps(
             {
                 "validation_status": "PASS",
-                "scenario_id": "confirmatory_seed_202609",
+                "scenario_id": "confirmatory_seed_202611",
                 "public_final_scope": "precommitted_new_seed_single_access_final_interval",
                 "exported_files": exported,
             }
@@ -125,6 +135,17 @@ def _evidence(tmp_path: Path) -> Path:
         encoding="utf-8",
     )
     return evidence
+
+
+def _refresh_manifest_hashes(evidence: Path) -> None:
+    manifest_path = evidence / "confirmatory_evidence_manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["exported_files"] = {
+        path.name: {"sha256": _sha(path), "size_bytes": path.stat().st_size}
+        for path in sorted(evidence.iterdir())
+        if path.is_file() and path != manifest_path
+    }
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
 
 def test_generate_confirmatory_manuscript_assets(tmp_path):
@@ -147,6 +168,10 @@ def test_generate_confirmatory_manuscript_assets(tmp_path):
     )
     assert manifest["validation_status"] == "PASS"
     assert table4.iloc[-1]["evaluation_phase"] == ("confirmatory_final_single_access")
+    assert set(table4["selection_metric"]) == {
+        "fraud_amount_recovered_at_1pct"
+    }
+    assert set(table4["selection_metric_unit"]) == {"JPY"}
     assert set(table5["evaluation_scope"]) == {
         "precommitted_new_seed_single_access_final_interval"
     }
@@ -157,4 +182,27 @@ def test_generate_confirmatory_manuscript_assets(tmp_path):
             manuscript / "figures" / "captions" / "Fig7_calibration_curve_caption.json"
         ).read_text(encoding="utf-8")
     )
-    assert caption["scenario_id"] == "confirmatory_seed_202609"
+    assert caption["scenario_id"] == "confirmatory_seed_202611"
+
+
+@pytest.mark.parametrize(
+    ("column", "mismatched_value"),
+    [
+        ("selection_metric", "fraud_amount_recovered_at_01pct"),
+        ("selection_metric_unit", "yen"),
+    ],
+)
+def test_generate_assets_rejects_selection_metric_contract_mismatch(
+    tmp_path,
+    column,
+    mismatched_value,
+):
+    evidence = _evidence(tmp_path)
+    comparison_path = evidence / "confirmatory_development_model_comparison.csv"
+    comparison = pd.read_csv(comparison_path)
+    comparison.loc[:, column] = mismatched_value
+    comparison.to_csv(comparison_path, index=False)
+    _refresh_manifest_hashes(evidence)
+
+    with pytest.raises(ValueError, match="selection metric contract mismatch"):
+        assets.generate_assets(evidence, tmp_path / "manuscript")

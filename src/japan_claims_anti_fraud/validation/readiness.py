@@ -14,6 +14,13 @@ from japan_claims_anti_fraud.ml.frozen_protocol import (
     CANONICAL_FRAUD_MECHANISMS,
     CANONICAL_FRAUD_SUBTYPES_BY_MECHANISM,
 )
+from japan_claims_anti_fraud.ml.metric_contract import (
+    MetricResolutionError,
+    metric_unit,
+    resolve_metric_column,
+    validate_selection_metric_frame,
+)
+from japan_claims_anti_fraud.ml.topk_optimizer import exact_top_k_row
 
 
 MANUSCRIPT_KEY_FIDELITY_DIMENSIONS = {
@@ -699,12 +706,17 @@ def _configured_dummy_pr_auc_margin(experiment_dir: Path) -> float:
 
 def _amount_at_1pct(topk: pd.DataFrame, model_name: str) -> float:
     if topk.empty or "fraud_amount_recovered_at_k" not in topk.columns:
-        return 0.0
+        raise ValueError("Readiness top-k metrics lack recovered-amount evidence")
     subset = topk[topk["model"].astype(str) == str(model_name)].copy()
     if subset.empty:
-        return 0.0
-    subset["_distance"] = (pd.to_numeric(subset["k"], errors="coerce") - 0.01).abs()
-    row = subset.sort_values("_distance").iloc[0]
+        raise ValueError(
+            f"Readiness top-k metrics lack model={model_name!r}"
+        )
+    row = exact_top_k_row(
+        subset,
+        0.01,
+        context=f"readiness top-k metrics for {model_name}",
+    )
     return float(row["fraud_amount_recovered_at_k"])
 
 
@@ -866,15 +878,28 @@ def _resolve_feature_mart_path(
     return None
 
 
-def _valid_final_access_timing(access: dict[str, object]) -> bool:
-    values = [access.get(name) for name in ["reserved_at", "accessed_at", "evaluation_completed_at"]]
+def _valid_final_access_timing(
+    access: dict[str, object],
+    freeze: dict[str, object],
+) -> bool:
+    values = [
+        freeze.get("frozen_at"),
+        access.get("reserved_at"),
+        access.get("accessed_at"),
+        access.get("evaluation_completed_at"),
+    ]
     if any(not str(value or "").strip() for value in values):
         return False
     try:
-        reserved, accessed, completed = (pd.Timestamp(str(value)) for value in values)
+        frozen, reserved, accessed, completed = (
+            pd.Timestamp(str(value)) for value in values
+        )
     except (TypeError, ValueError):
         return False
-    return reserved <= accessed <= completed
+    try:
+        return frozen < reserved == accessed <= completed
+    except TypeError:
+        return False
 
 
 def _resolve_durable_ledger_path(
@@ -1171,6 +1196,174 @@ def _feature_leakage_checks(run_dir: Path, checks: list[dict[str, object]]) -> N
     feature_cols = feature_columns(mart)
     scan = scan_feature_columns(mart[feature_cols])
     checks.append(_check("feature_leakage_scanner_passes_actual_X", scan.passed, len(scan.blocked_columns) + len(scan.textual_leakage_columns), "high", details=",".join(scan.blocked_columns + scan.textual_leakage_columns)))
+    contract_path = _first_existing(
+        run_dir,
+        [
+            "final_feature_contract_audit.json",
+            "fraud_injected/final_feature_contract_audit.json",
+        ],
+    )
+    provenance_path = _first_existing(
+        run_dir,
+        [
+            "model_categorical_value_provenance.csv",
+            "fraud_injected/model_categorical_value_provenance.csv",
+        ],
+    )
+    vocabulary_path = _first_existing(
+        run_dir,
+        [
+            "clean_vs_injected_categorical_vocabulary.csv",
+            "fraud_injected/clean_vs_injected_categorical_vocabulary.csv",
+        ],
+    )
+    fraud_created_path = _first_existing(
+        run_dir,
+        [
+            "fraud_created_model_value_audit.csv",
+            "fraud_injected/fraud_created_model_value_audit.csv",
+        ],
+    )
+    required_paths = [
+        contract_path,
+        provenance_path,
+        vocabulary_path,
+        fraud_created_path,
+    ]
+    complete = all(path is not None and path.is_file() for path in required_paths)
+    checks.append(
+        _check(
+            "categorical_value_provenance_artifacts_exist",
+            complete,
+            sum(path is None or not path.is_file() for path in required_paths),
+            "critical",
+        )
+    )
+    if not complete or contract_path is None or provenance_path is None:
+        return
+
+    contract = _read_json_mapping(contract_path)
+    contract_features = contract.get("final_model_features")
+    exact_features = (
+        isinstance(contract_features, list)
+        and contract_features == feature_cols
+        and int(contract.get("final_model_feature_count", -1))
+        == len(feature_cols)
+    )
+    contract_passes = all(
+        [
+            contract.get("schema_version") == "final-feature-contract-audit-v1",
+            contract.get("status") == "PASS",
+            contract.get("fail_closed") is True,
+            contract.get("default_injected_only_action") == "block_run",
+            int(contract.get("blocked_model_value_count", -1)) == 0,
+            not contract.get("missing_policy_features"),
+            not contract.get("missing_projection_features"),
+            contract.get("feature_retention_decision_uses_final_period_labels")
+            is False,
+            contract.get("evaluation_target_column_read_for_contract_decision")
+            is False,
+            exact_features,
+        ]
+    )
+    checks.append(
+        _check(
+            "categorical_value_provenance_contract_passes_exact_actual_X",
+            contract_passes,
+            0 if contract_passes else 1,
+            "critical",
+        )
+    )
+
+    declared_hashes = contract.get("categorical_artifact_sha256")
+    actual_artifacts = {
+        "model_categorical_value_provenance.csv": provenance_path,
+        "clean_vs_injected_categorical_vocabulary.csv": vocabulary_path,
+        "fraud_created_model_value_audit.csv": fraud_created_path,
+    }
+    hash_failures = []
+    if not isinstance(declared_hashes, dict):
+        hash_failures.append("categorical_artifact_sha256:missing")
+    else:
+        for name, path in actual_artifacts.items():
+            if path is None or declared_hashes.get(name) != _sha256(path):
+                hash_failures.append(name)
+    checks.append(
+        _check(
+            "categorical_value_provenance_artifact_hashes_recompute",
+            not hash_failures,
+            len(hash_failures),
+            "critical",
+            details=",".join(hash_failures),
+        )
+    )
+
+    try:
+        provenance = pd.read_csv(provenance_path, low_memory=False)
+    except (OSError, pd.errors.EmptyDataError, pd.errors.ParserError) as exc:
+        checks.append(
+            _check(
+                "categorical_value_provenance_rows_reconcile",
+                False,
+                1,
+                "critical",
+                details=str(exc),
+            )
+        )
+        return
+    required_columns = {
+        "feature_name",
+        "category_value",
+        "present_in_clean_baseline",
+        "introduced_only_by_fraud_injection",
+        "introduced_or_modified_during_fraud_injection",
+        "fraud_mechanism_responsible",
+        "fraud_subtype_responsible",
+        "rule_identifier_responsible",
+        "model_visible_status",
+        "allowed_status",
+        "allowlist_rule",
+        "scientific_rationale",
+        "blocking_reason",
+        "final_disposition",
+    }
+    missing_columns = sorted(required_columns - set(provenance.columns))
+    blocked_rows = (
+        provenance[
+            provenance.get(
+                "model_visible_status", pd.Series("", index=provenance.index)
+            )
+            .astype(str)
+            .eq("MODEL_VISIBLE")
+            & provenance.get(
+                "allowed_status", pd.Series("", index=provenance.index)
+            )
+            .astype(str)
+            .eq("BLOCKED")
+        ]
+        if not missing_columns
+        else provenance
+    )
+    provenance_ok = (
+        not missing_columns
+        and blocked_rows.empty
+        and set(
+            provenance.loc[
+                provenance["model_visible_status"].astype(str).eq("MODEL_VISIBLE"),
+                "feature_name",
+            ].astype(str)
+        )
+        == set(contract.get("categorical_model_features", []))
+    )
+    checks.append(
+        _check(
+            "categorical_value_provenance_rows_reconcile",
+            provenance_ok,
+            len(missing_columns) + int(not blocked_rows.empty),
+            "critical",
+            details=",".join(missing_columns),
+        )
+    )
 
 
 def _observation_window_checks(
@@ -1555,6 +1748,306 @@ def _exact_frozen_ablation_failures(
     return failures
 
 
+def _selection_metric_contract_failures(
+    ml_dir: Path,
+    *,
+    freeze: dict[str, object],
+    manifest: dict[str, object],
+    resolved_config: dict[str, object],
+) -> list[str]:
+    failures: list[str] = []
+    requested = str(resolved_config.get("selection_objective", ""))
+    if not requested:
+        return ["resolved_ml_config:selection_objective_missing"]
+    try:
+        expected_unit = metric_unit(requested)
+    except MetricResolutionError as exc:
+        return [str(exc)]
+    for source, payload in [
+        ("frozen_policy", freeze),
+        ("experiment_manifest", manifest),
+    ]:
+        if payload.get("selection_metric") != requested:
+            failures.append(f"{source}:selection_metric")
+        if payload.get("selection_metric_unit") != expected_unit:
+            failures.append(f"{source}:selection_metric_unit")
+    if manifest.get("selection_objective") != requested:
+        failures.append("experiment_manifest:selection_objective")
+    cv_objective = str(resolved_config.get("cv_objective", ""))
+    if cv_objective != requested:
+        failures.append("resolved_ml_config:cv_objective_differs_from_selection")
+
+    for name in ["nested_cv_summary.csv", "model_comparison.csv"]:
+        path = ml_dir / name
+        try:
+            frame = pd.read_csv(path)
+        except (OSError, pd.errors.EmptyDataError, pd.errors.ParserError):
+            failures.append(f"{name}:unreadable")
+            continue
+        try:
+            resolution = resolve_metric_column(
+                requested,
+                frame.columns,
+                evaluation_scope=name,
+                originating_config="resolved_ml_config.selection_objective",
+            )
+        except MetricResolutionError as exc:
+            failures.append(str(exc))
+            continue
+        declared_metrics = set(
+            frame.get("selection_metric", pd.Series(dtype=str))
+            .dropna()
+            .astype(str)
+        )
+        declared_units = set(
+            frame.get("selection_metric_unit", pd.Series(dtype=str))
+            .dropna()
+            .astype(str)
+        )
+        if declared_metrics != {requested}:
+            failures.append(f"{name}:declared_selection_metric")
+        if declared_units != {expected_unit}:
+            failures.append(f"{name}:declared_selection_metric_unit")
+        if "selection_mean" not in frame.columns:
+            failures.append(f"{name}:selection_mean_missing")
+        else:
+            left = pd.to_numeric(frame[resolution.column], errors="coerce")
+            right = pd.to_numeric(frame["selection_mean"], errors="coerce")
+            if (
+                left.isna().any()
+                or right.isna().any()
+                or not left.equals(right)
+            ):
+                failures.append(f"{name}:selection_values_do_not_match")
+
+    for name in [
+        "inner_cv_trials.csv",
+        "final_model_inner_cv_trials.csv",
+    ]:
+        path = ml_dir / name
+        try:
+            frame = pd.read_csv(path)
+            validate_selection_metric_frame(
+                frame,
+                cv_objective,
+                value_column="value",
+                evaluation_scope=name,
+                originating_config="resolved_ml_config.cv_objective",
+                requested_objective=cv_objective,
+            )
+        except (
+            OSError,
+            pd.errors.EmptyDataError,
+            pd.errors.ParserError,
+            MetricResolutionError,
+        ) as exc:
+            failures.append(f"{name}:{exc}")
+
+    metrics_path = ml_dir / "metrics_summary.csv"
+    try:
+        final_metrics = pd.read_csv(metrics_path)
+        resolve_metric_column(
+            requested,
+            final_metrics.columns,
+            evaluation_scope="final_metrics_summary",
+            originating_config="resolved_ml_config.selection_objective",
+        )
+    except (
+        OSError,
+        pd.errors.EmptyDataError,
+        pd.errors.ParserError,
+        MetricResolutionError,
+    ) as exc:
+        failures.append(f"metrics_summary:{exc}")
+
+    plan = freeze.get("declared_ablation_plan")
+    if isinstance(plan, dict) and plan.get("enabled") is True:
+        if plan.get("selection_metric") != requested:
+            failures.append("declared_ablation_plan:selection_metric")
+        if plan.get("selection_metric_unit") != expected_unit:
+            failures.append("declared_ablation_plan:selection_metric_unit")
+        try:
+            ablation = pd.read_csv(ml_dir / "ablation_metrics.csv")
+            resolve_metric_column(
+                requested,
+                ablation.columns,
+                evaluation_scope="development_temporal_ablation",
+                originating_config="resolved_ml_config.selection_objective",
+            )
+        except (
+            OSError,
+            pd.errors.EmptyDataError,
+            pd.errors.ParserError,
+            MetricResolutionError,
+        ) as exc:
+            failures.append(f"ablation_metrics:{exc}")
+    return failures
+
+
+def _fitted_feature_contract_failures(
+    ml_dir: Path,
+    *,
+    freeze: dict[str, object],
+) -> list[str]:
+    failures: list[str] = []
+    raw_contract = _read_json_mapping(
+        ml_dir / "final_feature_contract_audit.json"
+    )
+    transformed_contract = _read_json_mapping(
+        ml_dir / "fitted_transformed_feature_contract.json"
+    )
+    frozen_features = _read_json_mapping(ml_dir / "frozen_feature_list.json")
+    if raw_contract.get("status") != "PASS":
+        failures.append("final_feature_contract:status")
+    remediation_summary_path = (
+        ml_dir / "episode_semantics_remediation_summary.json"
+    )
+    remediation_audit_path = (
+        ml_dir / "episode_semantics_remediation_audit.csv"
+    )
+    remediation_summary = _read_json_mapping(remediation_summary_path)
+    remediation_binding = raw_contract.get(
+        "episode_semantics_remediation",
+        {},
+    )
+    if (
+        not isinstance(remediation_binding, dict)
+        or remediation_binding.get("status") != "PASS"
+        or remediation_binding.get("target_or_evaluation_labels_used")
+        is not False
+        or remediation_summary.get("status") != "PASS"
+        or remediation_summary.get("target_or_evaluation_labels_used")
+        is not False
+        or remediation_summary.get("row_level_identifiers_in_public_summary")
+        is not False
+        or not remediation_audit_path.is_file()
+        or remediation_binding.get("raw_private_audit_sha256")
+        != (
+            _sha256(remediation_audit_path)
+            if remediation_audit_path.is_file()
+            else None
+        )
+        or remediation_binding.get("public_summary_sha256")
+        != (
+            _sha256(remediation_summary_path)
+            if remediation_summary_path.is_file()
+            else None
+        )
+    ):
+        failures.append("episode_semantics_remediation:binding")
+    if transformed_contract.get("status") != "PASS":
+        failures.append("fitted_transformed_feature_contract:status")
+    if int(transformed_contract.get("blocked_transformed_feature_count", -1)) != 0:
+        failures.append("fitted_transformed_feature_contract:blocked_names")
+    if raw_contract.get("final_model_features") != frozen_features.get("features"):
+        failures.append("raw_contract:frozen_feature_list_mismatch")
+    audit_path = ml_dir / "fitted_transformed_feature_audit.csv"
+    if transformed_contract.get("audit_csv_sha256") != (
+        _sha256(audit_path) if audit_path.is_file() else None
+    ):
+        failures.append("fitted_transformed_feature_contract:audit_hash")
+    try:
+        audit = pd.read_csv(audit_path)
+    except (OSError, pd.errors.EmptyDataError, pd.errors.ParserError):
+        failures.append("fitted_transformed_feature_audit:unreadable")
+        return failures
+    required = {
+        "position",
+        "transformed_feature_name",
+        "semantic_vocabulary_matches",
+        "field_or_value_leakage_scan_status",
+        "final_disposition",
+    }
+    if required - set(audit.columns):
+        failures.append("fitted_transformed_feature_audit:missing_columns")
+        return failures
+    if not audit["position"].tolist() == list(range(len(audit))):
+        failures.append("fitted_transformed_feature_audit:position")
+    if audit["transformed_feature_name"].astype(str).duplicated().any():
+        failures.append("fitted_transformed_feature_audit:duplicate_names")
+    if not audit["field_or_value_leakage_scan_status"].astype(str).eq("PASS").all():
+        failures.append("fitted_transformed_feature_audit:blocked_row")
+    for key in [
+        "final_feature_contract_sha256",
+        "episode_semantics_remediation_audit_sha256",
+        "episode_semantics_remediation_summary_sha256",
+        "fitted_transformed_feature_audit_sha256",
+        "fitted_transformed_feature_contract_sha256",
+    ]:
+        if not str(freeze.get(key, "")).strip():
+            failures.append(f"frozen_policy:{key}")
+    return failures
+
+
+def _permutation_importance_contract_failures(
+    ml_dir: Path,
+    *,
+    manifest: dict[str, object],
+    resolved_config: dict[str, object],
+) -> list[str]:
+    failures: list[str] = []
+    path = ml_dir / "permutation_importance.csv"
+    try:
+        frame = pd.read_csv(path)
+        final_metrics = pd.read_csv(ml_dir / "metrics_summary.csv")
+    except (OSError, pd.errors.EmptyDataError, pd.errors.ParserError) as exc:
+        return [f"permutation_importance:unreadable:{exc}"]
+    required = {
+        "feature",
+        "importance",
+        "importance_std",
+        "n_repeats",
+        "baseline_metric",
+        "baseline_metric_name",
+        "score_scale",
+        "method",
+        "evaluation_scope",
+        "baseline_reconciles_with_final_pr_auc",
+    }
+    if frame.empty or required - set(frame.columns) or len(final_metrics) != 1:
+        return ["permutation_importance:incomplete_contract"]
+    if set(frame["baseline_metric_name"].astype(str)) != {
+        "sklearn_average_precision_score"
+    }:
+        failures.append("permutation_importance:baseline_metric_name")
+    if set(frame["score_scale"].astype(str)) != {
+        "frozen_calibrated_probability"
+    }:
+        failures.append("permutation_importance:score_scale")
+    if set(frame["method"].astype(str)) != {
+        "repeated_permutation_pr_auc_delta"
+    }:
+        failures.append("permutation_importance:method")
+    if set(frame["evaluation_scope"].astype(str)) != {
+        "untouched_final_temporal_interval"
+    }:
+        failures.append("permutation_importance:evaluation_scope")
+    expected_repeats = int(resolved_config.get("permutation_repeats", -1))
+    if set(pd.to_numeric(frame["n_repeats"], errors="coerce")) != {
+        expected_repeats
+    }:
+        failures.append("permutation_importance:n_repeats")
+    baseline = pd.to_numeric(frame["baseline_metric"], errors="coerce")
+    final_pr_auc = float(final_metrics.iloc[0]["pr_auc"])
+    if (
+        baseline.isna().any()
+        or not (baseline == final_pr_auc).all()
+        or not frame["baseline_reconciles_with_final_pr_auc"]
+        .astype(str)
+        .str.lower()
+        .eq("true")
+        .all()
+    ):
+        failures.append("permutation_importance:baseline_reconciliation")
+    if (
+        manifest.get("permutation_importance_sha256") != _sha256(path)
+        or manifest.get("permutation_importance_score_scale")
+        != "frozen_calibrated_probability"
+    ):
+        failures.append("permutation_importance:manifest_binding")
+    return failures
+
+
 def _final_category_support_failures(
     ml_dir: Path,
     manifest: dict[str, object],
@@ -1765,14 +2258,17 @@ def _ml_artifact_checks(
     if manifest.get("protocol_version") == "v12_frozen_temporal":
         required = [
             "metrics_summary.csv",
+            "model_comparison.csv",
             "top_k_metrics.csv",
             "fold_metrics.csv",
             "inner_cv_trials.csv",
+            "final_model_inner_cv_trials.csv",
             "outer_fold_predictions.csv",
             "nested_cv_summary.csv",
             "bootstrap_confidence_intervals.csv",
             "statistical_tests.csv",
             "ablation_metrics.csv",
+            "permutation_importance.csv",
             "split_manifest.json",
             "entity_overlap_audit.csv",
             "fold_assignment.csv",
@@ -1780,6 +2276,12 @@ def _ml_artifact_checks(
             "frozen_model.pkl",
             "frozen_calibrator.pkl",
             "frozen_feature_list.json",
+            "final_feature_contract_audit.json",
+            "model_categorical_value_provenance.csv",
+            "clean_vs_injected_categorical_vocabulary.csv",
+            "fraud_created_model_value_audit.csv",
+            "fitted_transformed_feature_audit.csv",
+            "fitted_transformed_feature_contract.json",
             "resolved_ml_config.json",
             "frozen_amount_blind_model.pkl",
             "frozen_amount_blind_calibrator.pkl",
@@ -1840,10 +2342,29 @@ def _ml_artifact_checks(
             "split_manifest_sha256": split_path,
             "resolved_ml_config_sha256": ml_dir / "resolved_ml_config.json",
             "fold_metrics_sha256": ml_dir / "fold_metrics.csv",
+            "inner_cv_trials_sha256": ml_dir / "inner_cv_trials.csv",
+            "final_model_inner_cv_trials_sha256": ml_dir
+            / "final_model_inner_cv_trials.csv",
             "nested_cv_summary_sha256": ml_dir / "nested_cv_summary.csv",
             "frozen_model_sha256": ml_dir / "frozen_model.pkl",
             "frozen_calibrator_sha256": ml_dir / "frozen_calibrator.pkl",
             "frozen_feature_list_sha256": ml_dir / "frozen_feature_list.json",
+            "final_feature_contract_sha256": ml_dir
+            / "final_feature_contract_audit.json",
+            "model_categorical_value_provenance_sha256": ml_dir
+            / "model_categorical_value_provenance.csv",
+            "clean_vs_injected_categorical_vocabulary_sha256": ml_dir
+            / "clean_vs_injected_categorical_vocabulary.csv",
+            "fraud_created_model_value_audit_sha256": ml_dir
+            / "fraud_created_model_value_audit.csv",
+            "episode_semantics_remediation_audit_sha256": ml_dir
+            / "episode_semantics_remediation_audit.csv",
+            "episode_semantics_remediation_summary_sha256": ml_dir
+            / "episode_semantics_remediation_summary.json",
+            "fitted_transformed_feature_audit_sha256": ml_dir
+            / "fitted_transformed_feature_audit.csv",
+            "fitted_transformed_feature_contract_sha256": ml_dir
+            / "fitted_transformed_feature_contract.json",
             "ablation_metrics_sha256": ml_dir / "ablation_metrics.csv",
             "amount_blind_model_sha256": ml_dir / "frozen_amount_blind_model.pkl",
             "amount_blind_calibrator_sha256": ml_dir / "frozen_amount_blind_calibrator.pkl",
@@ -1932,18 +2453,74 @@ def _ml_artifact_checks(
                 "critical",
             )
         )
+        metric_contract_failures = _selection_metric_contract_failures(
+            ml_dir,
+            freeze=freeze,
+            manifest=manifest,
+            resolved_config=resolved_config,
+        )
+        checks.append(
+            _check(
+                f"ml_selection_metric_name_unit_exact:{ml_dir.name}",
+                not metric_contract_failures,
+                len(metric_contract_failures),
+                "critical",
+                details=";".join(metric_contract_failures),
+            )
+        )
+        permutation_failures = _permutation_importance_contract_failures(
+            ml_dir,
+            manifest=manifest,
+            resolved_config=resolved_config,
+        )
+        checks.append(
+            _check(
+                f"ml_permutation_importance_scope_reconciles:{ml_dir.name}",
+                not permutation_failures,
+                len(permutation_failures),
+                "critical",
+                details=";".join(permutation_failures),
+            )
+        )
+        fitted_feature_failures = _fitted_feature_contract_failures(
+            ml_dir,
+            freeze=freeze,
+        )
+        checks.append(
+            _check(
+                f"ml_fitted_feature_value_contract:{ml_dir.name}",
+                not fitted_feature_failures,
+                len(fitted_feature_failures),
+                "critical",
+                details=";".join(fitted_feature_failures),
+            )
+        )
 
         access_hash_ok = all(
             [
                 access.get("freeze_sha256") == (_sha256(freeze_path) if freeze_path.exists() else None),
                 access.get("feature_mart_sha256") == freeze.get("feature_mart_sha256"),
+                access.get("final_feature_contract_sha256")
+                == freeze.get("final_feature_contract_sha256"),
+                access.get("episode_semantics_remediation_audit_sha256")
+                == freeze.get(
+                    "episode_semantics_remediation_audit_sha256"
+                ),
+                access.get("episode_semantics_remediation_summary_sha256")
+                == freeze.get(
+                    "episode_semantics_remediation_summary_sha256"
+                ),
+                access.get("fitted_transformed_feature_audit_sha256")
+                == freeze.get("fitted_transformed_feature_audit_sha256"),
+                access.get("fitted_transformed_feature_contract_sha256")
+                == freeze.get("fitted_transformed_feature_contract_sha256"),
                 access.get("split_manifest_sha256") == freeze.get("split_manifest_sha256"),
                 access.get("resolved_ml_config_sha256") == freeze.get("resolved_ml_config_sha256"),
                 access.get("input_fingerprint_sha256") == freeze.get("input_fingerprint_sha256"),
                 manifest.get("final_test_access_sha256") == (_sha256(access_path) if access_path.exists() else None),
             ]
         )
-        access_timing_ok = _valid_final_access_timing(access)
+        access_timing_ok = _valid_final_access_timing(access, freeze)
         ledger_path = _resolve_durable_ledger_path(ml_dir, manifest, access, source_evidence_root)
         ledger = _read_json_mapping(ledger_path) if ledger_path is not None else {}
         ledger_ok = all(

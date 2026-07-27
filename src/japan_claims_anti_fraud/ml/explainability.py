@@ -13,6 +13,10 @@ def permutation_importance(
     metric_func=None,
     random_seed: int = 42,
     n_repeats: int = 5,
+    *,
+    score_transform=None,
+    score_scale: str = "raw_model_probability",
+    baseline_metric_name: str = "",
 ) -> pd.DataFrame:
     """Compute repeated, model-agnostic permutation importance.
 
@@ -23,7 +27,11 @@ def permutation_importance(
     if n_repeats <= 0:
         raise ValueError("n_repeats must be positive")
     rng = np.random.default_rng(random_seed)
-    base_scores = model.predict_proba(X)[:, 1]
+    transform = score_transform or (lambda values: values)
+    base_scores = np.asarray(
+        transform(model.predict_proba(X)[:, 1]),
+        dtype=float,
+    )
     if metric_func is None:
         def metric_func(yt, sc):
             return float(np.corrcoef(yt, sc)[0, 1]) if np.std(sc) else 0.0
@@ -35,7 +43,11 @@ def permutation_importance(
         for _ in range(int(n_repeats)):
             shuffled = X.copy()
             shuffled[column] = rng.permutation(shuffled[column].to_numpy())
-            score = metric_func(y, model.predict_proba(shuffled)[:, 1])
+            shuffled_scores = np.asarray(
+                transform(model.predict_proba(shuffled)[:, 1]),
+                dtype=float,
+            )
+            score = metric_func(y, shuffled_scores)
             deltas.append(float(base - score))
         rows.append(
             {
@@ -44,6 +56,11 @@ def permutation_importance(
                 "importance_std": float(np.std(deltas, ddof=1)) if len(deltas) > 1 else 0.0,
                 "n_repeats": int(n_repeats),
                 "baseline_metric": float(base),
+                "baseline_metric_name": (
+                    str(baseline_metric_name)
+                    or str(getattr(metric_func, "__name__", "supplied_metric"))
+                ),
+                "score_scale": str(score_scale),
             }
         )
     return pd.DataFrame(rows).sort_values("importance", ascending=False)

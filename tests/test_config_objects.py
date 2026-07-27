@@ -36,7 +36,7 @@ def test_ml_config_accepts_nested_cv_yaml(tmp_path):
                 "  outer_folds: 3",
                 "  inner_folds: 2",
                 "  inner_trials: 4",
-                '  objective: "amount_recovered_at_1pct"',
+                '  objective: "fraud_amount_recovered_at_1pct"',
             ]
         )
         + "\n",
@@ -47,7 +47,7 @@ def test_ml_config_accepts_nested_cv_yaml(tmp_path):
     assert config.outer_folds == 3
     assert config.inner_folds == 2
     assert config.inner_trials == 4
-    assert config.cv_objective == "amount_recovered_at_1pct"
+    assert config.cv_objective == "fraud_amount_recovered_at_1pct"
 
 
 def test_ml_manuscript_config_has_required_models():

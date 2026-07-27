@@ -41,7 +41,7 @@ GRAPH_FEATURE_COLUMNS = [
     "patient_provider_continuity_score",
     "provider_patient_degree",
     "patient_provider_distance_proxy",
-    "shared_patient_cluster_score",
+    "max_projected_edge_weight_per_provider_degree_prior",
     "provider_graph_degree",
     "provider_graph_betweenness",
     "provider_graph_clustering_coefficient",
@@ -158,7 +158,9 @@ def add_prior_graph_features(df: pd.DataFrame, edges: pd.DataFrame | None = None
                 "patient_provider_continuity_score": repeat_count / patient_prior_claims if patient_prior_claims else 0.0,
                 "provider_patient_degree": provider_degree,
                 "patient_provider_distance_proxy": distance,
-                "shared_patient_cluster_score": shared_max / max(provider_degree, 1),
+                "max_projected_edge_weight_per_provider_degree_prior": (
+                    shared_max / max(provider_degree, 1)
+                ),
                 "provider_graph_degree": projected_degree,
                 "provider_graph_betweenness": betweenness,
                 "provider_graph_clustering_coefficient": clustering,

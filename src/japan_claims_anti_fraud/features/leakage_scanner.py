@@ -17,6 +17,8 @@ LEAKAGE_TOKENS = (
     "rule",
     "target",
     "delta",
+    "before",
+    "after",
     "after_value",
     "before_value",
     "fraud_amount",
@@ -24,6 +26,20 @@ LEAKAGE_TOKENS = (
     "patient_fraud_claims",
     "future_aggregate",
     "post_injection",
+    "duplicate",
+    "near_duplicate",
+    "phantom",
+    "collusion",
+    "upcoding",
+    "unbundling",
+    "overprescribing",
+    "excessive_testing",
+    "simulator",
+)
+_NORMALIZED_LEAKAGE_PATTERN = re.compile(
+    r"(?:^|_)(?:"
+    + "|".join(re.escape(token) for token in LEAKAGE_TOKENS)
+    + r")(?:_|$)"
 )
 RAW_ID_COLUMNS = {"claim_id", "patient_id", "provider_id", "episode_id", "mutation_id"}
 RAW_DATE_COLUMNS = {
@@ -81,6 +97,25 @@ SIMULATOR_STATE_FEATURES = {
     "prior_same_therapeutic_class_count",
     "medication_continuity_state",
     "provider_risk_score",
+    "provider_risk_band",
+    "chronic_risk_score",
+    "comorbidity_score",
+    "provider_capacity_score",
+    "episode_risk_band",
+    "fraud_scenario",
+    "fraud_difficulty",
+    "scenario_id",
+    "source_claim_id",
+    "inserted_claim_flag",
+    "candidate_status",
+    "candidate_reason",
+    "mutation_reason",
+    "rule_id",
+}
+
+FRAUD_MUTABLE_COMPOSITE_FEATURES = {
+    "procedure_signature",
+    "drug_signature",
 }
 
 EXPLICIT_EXCLUDED_FEATURES = (
@@ -88,6 +123,7 @@ EXPLICIT_EXCLUDED_FEATURES = (
     | BACKWARD_COMPATIBILITY_ALIASES
     | FUTURE_DERIVED_FEATURES
     | SIMULATOR_STATE_FEATURES
+    | FRAUD_MUTABLE_COMPOSITE_FEATURES
 )
 
 NEAR_CONSTANT_DOMINANT_FRACTION = 0.999
@@ -106,11 +142,10 @@ class LeakageScanResult:
 def scan_feature_columns(df: pd.DataFrame, *, allowed_targets: set[str] | None = None, allow_group_ids: bool = False) -> LeakageScanResult:
     allowed_targets = allowed_targets or set()
     blocked: list[str] = []
-    pattern = re.compile("|".join(re.escape(token) for token in LEAKAGE_TOKENS), re.IGNORECASE)
     for column in df.columns:
         if column in allowed_targets:
             continue
-        if pattern.search(str(column)):
+        if _matches_leakage_vocabulary(column):
             blocked.append(str(column))
         elif not allow_group_ids and column in RAW_ID_COLUMNS:
             blocked.append(str(column))
@@ -118,11 +153,26 @@ def scan_feature_columns(df: pd.DataFrame, *, allowed_targets: set[str] | None =
             blocked.append(str(column))
 
     textual: list[str] = []
-    object_cols = [c for c in df.columns if c not in allowed_targets and (df[c].dtype == object or str(df[c].dtype).startswith("string"))]
+    already_blocked = set(blocked)
+    object_cols = [c for c in df.columns if c not in allowed_targets and c not in already_blocked and (df[c].dtype == object or str(df[c].dtype).startswith("string"))]
     for column in object_cols:
-        if df[column].astype(str).str.contains(pattern, na=False).any():
+        values = df[column].dropna().astype(str).unique()
+        if any(_matches_leakage_vocabulary(value) for value in values):
             textual.append(str(column))
     return LeakageScanResult(sorted(set(blocked)), sorted(set(textual)))
+
+
+def _matches_leakage_vocabulary(value: object) -> bool:
+    """Match normalized terms at token boundaries, never raw substrings."""
+
+    normalized = re.sub(
+        r"[^a-z0-9]+",
+        "_",
+        str(value).casefold(),
+    ).strip("_")
+    if not normalized:
+        return False
+    return _NORMALIZED_LEAKAGE_PATTERN.search(normalized) is not None
 
 
 def assert_no_leakage(df: pd.DataFrame, *, allowed_targets: set[str] | None = None, allow_group_ids: bool = False) -> None:

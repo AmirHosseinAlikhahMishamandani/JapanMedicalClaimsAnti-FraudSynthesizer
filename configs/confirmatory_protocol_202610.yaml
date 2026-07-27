@@ -1,0 +1,161 @@
+schema_version: "confirmatory-holdout-protocol-v2"
+protocol_id: "jdsa-404d6841-v13-confirmatory-202610"
+
+scenario:
+  scenario_id: "confirmatory_seed_202610"
+  evidence_role: "independent_precommitted_confirmatory"
+  pooling_policy: "excluded_from_primary_multiseed_aggregate"
+  seed: 202610
+  n_patients: 50000
+  n_episodes: 150000
+  requested_mutation_event_rate: 0.03
+  composition_id: "equal_allocation"
+  generator_mode: "corrected_primary"
+  mechanism_composition:
+    allocation: "equal across the nine configured mechanisms"
+    mechanisms:
+      - duplicate_billing
+      - duplicate_near_claim
+      - upcoding
+      - excessive_testing
+      - drug_overprescribing
+      - dpc_severity_upcoding
+      - phantom_billing
+      - unbundling
+      - provider_collusion
+
+bound_inputs:
+  generation_config: "configs/manuscript_generation_v12.yaml"
+  fraud_config: "configs/manuscript_fraud_v12.yaml"
+  validation_config: "configs/validation_config_v12.yaml"
+  seed_novelty_audit: "configs/confirmatory_seed_202610_novelty_audit.json"
+  feature_policy: "configs/model_categorical_value_policy_v13.yaml"
+  ml_config: "configs/ml_manuscript_v12.yaml"
+  experiment_runner: "scripts/run_revision_experiments.py"
+  feature_builder: "src/japan_claims_anti_fraud/features/feature_mart_builder.py"
+  categorical_audit: "src/japan_claims_anti_fraud/features/categorical_provenance.py"
+  metric_contract: "src/japan_claims_anti_fraud/ml/metric_contract.py"
+  rule: "The launcher records SHA-256 for every bound input and the clean Git commit before generation."
+
+feature_protocol:
+  policy_id: "jdsa-404d6841-v13-categorical-contract"
+  injected_only_default: "block_run"
+  fraud_semantics_storage: "audit_only"
+  raw_composite_categories_excluded:
+    - procedure_signature
+    - drug_signature
+  nonobservable_simulator_state_excluded: true
+  clean_source_episode_semantics_required: true
+  episode_semantics_remediation_source: "fraud_mutation_audit.csv and clean relational source rows"
+  episode_semantics_remediation_uses_target_or_evaluation_labels: false
+  episode_semantics_remediation_evidence: "private row audit plus hash-bound public aggregate summary"
+  final_feature_contract_status_required: "PASS"
+  post_final_access_policy_redesign_permitted: false
+
+execution:
+  output_root_policy: "brand_new_absent_directory"
+  scenario_selection_policy: "confirmatory_must_be_the_only_selected_scenario"
+  resume_policy: "disabled_for_initial_execution"
+  inspection_policy: "no_intermediate_or_final_period_artifact_inspection_until_scenario_completion"
+  novelty_check: "no_existing_equivalent_scenario_or_master_role_with_seed_202610"
+  novelty_scope: "scenario/master roles in local and publicly verifiable manifests; numeric offset component seeds are separate named roles"
+  failure_policy: "fail_closed_and_preserve_evidence"
+  failure_after_final_access_reservation: "no_retry_and_report_reserved_or_failed_status"
+
+temporal_protocol:
+  protocol_version: "v12_frozen_temporal"
+  split_strategy: "temporal"
+  final_test_fraction: 0.20
+  calibration_fraction: 0.20
+  embargo_days: 30
+  outer_strategy: "temporal_blocked"
+  outer_folds: 5
+  inner_strategy: "temporal_blocked"
+  inner_folds: 3
+  inner_trials: 20
+  model_candidates:
+    - DummyClassifier
+    - LogisticRegression
+    - RandomForest
+    - ExtraTrees
+    - HistGradientBoosting
+    - IsolationForest
+    - XGBoost
+    - LightGBM
+    - CatBoost
+  model_selection_objective: "fraud_amount_recovered_at_1pct"
+  model_selection_objective_unit: "JPY"
+  calibration_method: "platt"
+  threshold_strategy: "cost_sensitive"
+  calibration_fit_scope: "pre_final_calibration_interval_only"
+  threshold_fit_scope: "pre_final_calibration_interval_only"
+  review_budgets:
+    - 0.001
+    - 0.005
+    - 0.01
+    - 0.03
+    - 0.05
+    - 0.10
+  stable_tie_breaker: "claim_id"
+  stable_score_tie_rule: "score descending, then claim_id ascending"
+  final_test_access_limit: 1
+  final_test_index_access: "sealed_until_frozen_policy_and_durable_access_reservation"
+  pre_access_partition_evidence: "aggregate_date_boundaries_counts_and_identifier_hash_only"
+  row_level_final_assignments: "private_and_written_only_after_durable_access_reservation"
+
+metric_definitions:
+  pr_auc:
+    implementation: "sklearn.metrics.average_precision_score"
+    definition: "Non-interpolated average precision, the weighted mean of precision increments over recall thresholds."
+    score_scale: "calibrated probability for final reporting; raw score where a development artifact explicitly says raw"
+  bootstrap:
+    method: "claim-level percentile bootstrap"
+    iterations: 200
+    confidence_level: 0.95
+    seed_source: "resolved ML random seed"
+  amount_recovery:
+    metric_name: "fraud_amount_recovered_at_1pct"
+    unit: "JPY"
+    denominator: "total synthetic fraud amount in the evaluated interval"
+    budget: 0.01
+
+endpoints:
+  primary:
+    - "pr_auc"
+  secondary:
+    - "pr_auc_percentile_bootstrap_95pct_interval"
+    - "roc_auc"
+    - "brier_score"
+    - "expected_calibration_error"
+    - "precision_at_1pct"
+    - "recall_at_1pct"
+    - "fraud_amount_recovered_at_1pct"
+    - "cost_sensitive_threshold_precision"
+    - "cost_sensitive_threshold_recall"
+    - "cost_sensitive_threshold_false_positives"
+    - "cost_sensitive_threshold_fraud_amount_recovered_yen"
+  predeclared_supporting_outputs:
+    - "development_model_comparison"
+    - "top_k_review_budget_curve"
+    - "calibration_curve"
+    - "model_feature_importance"
+    - "repeated_permutation_importance"
+    - "per_mechanism_metrics"
+    - "per_subtype_metrics"
+    - "amount_blind_metrics"
+    - "amount_matched_metrics"
+    - "development_feature_ablation"
+  success_threshold: "none; report the result regardless of direction or magnitude"
+
+reporting:
+  terminology: "precommitted"
+  pooling_policy: "do_not_add_to_the_five_seed_primary_mean_or_ten_scenario_sensitivity_table"
+  principal_result_scope: "precommitted_new_seed_single_access_final_interval"
+  historical_corrected_scope: "diagnostic_supporting_evidence_with_prior_campaign_access"
+  release_rule: "publish only aggregate public-safe evidence after every scientific and privacy gate passes"
+  output_rule: "preserve the full private run outside the public release and export only approved aggregates"
+  limitations:
+    - "internal synthetic confirmation, not real-claims or external validation"
+    - "single newly generated scenario does not characterize all generator uncertainty"
+    - "the access audit controls model-code access and records process attestations; it is not cryptographic proof of human blinding"
+    - "recurring patients and providers remain permitted across temporal partitions"

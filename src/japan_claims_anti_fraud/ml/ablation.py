@@ -12,6 +12,7 @@ from japan_claims_anti_fraud.ml.datasets import prepare_features, prepare_xy
 from japan_claims_anti_fraud.ml.evaluate import evaluate_scores
 from japan_claims_anti_fraud.ml.models import get_model, make_tabular_pipeline
 from japan_claims_anti_fraud.ml.splitters import train_test_split_indices
+from japan_claims_anti_fraud.ml.topk_optimizer import exact_top_k_row
 from japan_claims_anti_fraud.ml.train import train_and_evaluate_models
 
 
@@ -165,7 +166,17 @@ def run_temporal_feature_ablation(
                 **metrics,
             }
             if not topk.empty:
-                row.update({f"topk_{key}": value for key, value in topk.iloc[0].to_dict().items()})
+                one_percent = exact_top_k_row(
+                    topk,
+                    0.01,
+                    context="temporal ablation top-k metrics",
+                )
+                row.update(
+                    {
+                        f"topk_{key}": value
+                        for key, value in one_percent.to_dict().items()
+                    }
+                )
             rows.append(row)
     return pd.DataFrame(rows)
 

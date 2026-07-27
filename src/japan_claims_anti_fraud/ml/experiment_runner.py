@@ -11,12 +11,17 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from collections.abc import Callable
 
 import numpy as np
 import pandas as pd
 
 from japan_claims_anti_fraud.config import MLConfig
-from japan_claims_anti_fraud.ml.datasets import load_claim_feature_mart, prepare_xy
+from japan_claims_anti_fraud.ml.datasets import (
+    load_claim_feature_mart,
+    prepare_features,
+    validate_feature_contract_for_training,
+)
 from japan_claims_anti_fraud.ml.ablation import run_feature_ablation
 from japan_claims_anti_fraud.ml.calibration import PlattCalibrator, calibration_metrics
 from japan_claims_anti_fraud.ml.cross_validation import nested_cross_validate
@@ -35,6 +40,13 @@ from japan_claims_anti_fraud.ml.explainability import (
     local_explanation,
 )
 from japan_claims_anti_fraud.ml.hyperparameter_search import run_hyperparameter_search
+from japan_claims_anti_fraud.ml.metric_contract import (
+    MetricResolutionError,
+    metric_unit,
+    raise_metric_resolution_error,
+    resolve_metric_column,
+    resolve_search_objective,
+)
 from japan_claims_anti_fraud.ml.models import get_model
 from japan_claims_anti_fraud.ml.splitters import train_test_split_indices
 from japan_claims_anti_fraud.ml.splitters import temporal_blocked_folds
@@ -48,11 +60,17 @@ def run_experiment(
     *,
     final_test_ledger_path: str | Path | None = None,
     confirmatory_protocol_binding: dict[str, object] | None = None,
+    pre_final_access_validator: Callable[[], None] | None = None,
 ) -> dict[str, object]:
     config = config or MLConfig()
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     df = load_claim_feature_mart(feature_mart_csv)
+    feature_contract = validate_feature_contract_for_training(
+        feature_mart_csv,
+        frame=df,
+        target_col=config.target_col,
+    )
     model_list, skipped_models = _resolve_model_list(config)
     if config.protocol_version == "v12_frozen_temporal":
         from japan_claims_anti_fraud.ml.frozen_protocol import (
@@ -68,9 +86,19 @@ def run_experiment(
             skipped_models=skipped_models,
             final_test_ledger_path=final_test_ledger_path,
             confirmatory_protocol_binding=confirmatory_protocol_binding,
+            feature_contract=feature_contract,
+            pre_final_access_validator=pre_final_access_validator,
         )
     _enforce_ml_dataset_minimums(df, config)
-    X, y, feature_cols = prepare_xy(df, target_col=config.target_col)
+    feature_cols = [
+        str(value) for value in feature_contract["final_model_features"]
+    ]
+    X = prepare_features(df, feature_cols)
+    y = (
+        pd.to_numeric(df[config.target_col], errors="coerce")
+        .fillna(0)
+        .astype(int)
+    )
     train_idx, test_idx = train_test_split_indices(
         df,
         config.split_strategy,
@@ -137,7 +165,7 @@ def run_experiment(
             inner_folds=config.inner_folds,
             inner_trials=config.inner_trials,
             random_seed=config.random_seed,
-            objective=_objective_to_search_name(config.cv_objective),
+            objective=config.cv_objective,
             meta=df[
                 [
                     c
@@ -193,13 +221,21 @@ def run_experiment(
                 {
                     "model": best_name,
                     "selection_objective": config.selection_objective,
+                    "selection_metric": config.selection_objective,
+                    "selection_metric_unit": metric_unit(
+                        config.selection_objective
+                    ),
+                    "selection_mean": best_metric_value,
+                    config.selection_objective: best_metric_value,
                     "best_metric_value": best_metric_value,
                 }
             ]
         ).to_csv(output_dir / "nested_cv_summary.csv", index=False)
 
     metrics.to_csv(output_dir / "metrics_summary.csv", index=False)
-    metrics.to_csv(output_dir / "model_comparison.csv", index=False)
+    _model_comparison_output(
+        metrics, config.selection_objective
+    ).to_csv(output_dir / "model_comparison.csv", index=False)
     topk.to_csv(output_dir / "top_k_metrics.csv", index=False)
     _provider_topk_from_topk(topk).to_csv(
         output_dir / "provider_top_k_metrics.csv", index=False
@@ -227,7 +263,15 @@ def run_experiment(
         target_col=config.target_col,
     )
     ablation_metrics.to_csv(output_dir / "ablation_metrics.csv", index=False)
-    ablation_metrics[["ablation_group", "model", "metric_value"]].to_csv(
+    ablation_metrics[
+        [
+            "ablation_group",
+            "model",
+            "metric_name",
+            "metric_unit",
+            "metric_value",
+        ]
+    ].to_csv(
         output_dir / "ablation_topk.csv", index=False
     )
     baseline = (
@@ -273,6 +317,8 @@ def run_experiment(
         "models": model_list,
         "skipped_models": skipped_models,
         "selection_objective": config.selection_objective,
+        "selection_metric": config.selection_objective,
+        "selection_metric_unit": metric_unit(config.selection_objective),
         "random_seed": config.random_seed,
         "python_version": sys.version.split()[0],
         "platform": platform.platform(),
@@ -857,21 +903,44 @@ def _explainability_outputs(
 def _select_best_model(
     metrics: pd.DataFrame, topk: pd.DataFrame, objective: str
 ) -> tuple[str, float]:
-    if objective == "fraud_amount_recovered_at_1pct" and not topk.empty:
-        nearest_k = float(
-            topk.loc[(topk["k"].astype(float) - 0.01).abs().idxmin(), "k"]
+    evaluation_scope = "legacy_experiment_model_selection"
+    originating_config = "MLConfig.selection_objective"
+    available_metrics = list(metrics.columns)
+    resolution = resolve_metric_column(
+        objective,
+        available_metrics,
+        evaluation_scope=evaluation_scope,
+        originating_config=originating_config,
+    )
+    if metrics.empty or "model" not in metrics.columns:
+        raise_metric_resolution_error(
+            objective,
+            available_metrics,
+            evaluation_scope=evaluation_scope,
+            originating_config=originating_config,
+            reason="metric column exists but no model rows are available",
         )
-        subset = topk[topk["k"].astype(float) == nearest_k]
-        if "fraud_amount_recovered_at_k" in subset.columns:
-            row = subset.sort_values(
-                "fraud_amount_recovered_at_k", ascending=False
-            ).iloc[0]
-            return str(row["model"]), float(row["fraud_amount_recovered_at_k"])
-    metric_name = "pr_auc" if "pr_auc" in metrics.columns else metrics.columns[0]
-    if objective in metrics.columns:
-        metric_name = objective
-    row = metrics.sort_values(metric_name, ascending=False).iloc[0]
-    return str(row["model"]), float(row[metric_name])
+    row = metrics.sort_values(resolution.column, ascending=False).iloc[0]
+    return str(row["model"]), float(row[resolution.column])
+
+
+def _model_comparison_output(
+    metrics: pd.DataFrame, objective: str
+) -> pd.DataFrame:
+    """Attach the exact selection-metric identity to report-facing rows."""
+
+    resolution = resolve_metric_column(
+        objective,
+        metrics.columns,
+        evaluation_scope="legacy_experiment_model_comparison",
+        originating_config="MLConfig.selection_objective",
+    )
+    result = metrics.copy()
+    result["selection_metric"] = resolution.column
+    result["selection_metric_unit"] = resolution.unit
+    result["selection_mean"] = result[resolution.column]
+    result["selection_objective_requested"] = objective
+    return result
 
 
 def _provider_topk_from_topk(topk: pd.DataFrame) -> pd.DataFrame:
@@ -1109,17 +1178,11 @@ def _dataset_run_id(feature_mart_csv: str | Path) -> str:
 
 
 def _objective_to_search_name(objective: str) -> str:
-    normalized = str(objective).lower()
-    mapping = {
-        "pr_auc": "maximize_pr_auc",
-        "precision_at_1pct": "maximize_precision_at_1pct",
-        "amount_recovered_at_1pct": "maximize_amount_recovered_at_1pct",
-        "fraud_amount_recovered_at_1pct": "maximize_amount_recovered_at_1pct",
-    }
-    return mapping.get(
-        normalized,
-        normalized if normalized.startswith("maximize_") else "maximize_pr_auc",
-    )
+    return resolve_search_objective(
+        objective,
+        evaluation_scope="nested_cv_hyperparameter_selection",
+        originating_config="MLConfig.cv_objective",
+    ).search_objective
 
 
 def _inner_cv_trials(
@@ -1142,10 +1205,12 @@ def _inner_cv_trials(
                 n_trials=min(config.inner_trials, 3),
                 inner_folds=config.inner_folds,
                 random_seed=config.random_seed,
-                objective=_objective_to_search_name(config.cv_objective),
+                objective=config.cv_objective,
             )
             for row in result.trials:
                 rows.append({"model": model_name, **row})
+        except MetricResolutionError:
+            raise
         except Exception as exc:
             rows.append(
                 {
@@ -1169,34 +1234,41 @@ def _ablation_outputs(
     target_col: str,
 ) -> pd.DataFrame:
     model_name = best_name if best_name != "DummyClassifier" else "LogisticRegression"
-    try:
-        metrics = run_feature_ablation(
-            df, model_names=[model_name], target_col=target_col
-        )
-    except Exception:
-        metrics = pd.DataFrame()
+    metrics = run_feature_ablation(
+        df, model_names=[model_name], target_col=target_col
+    )
+    resolution = resolve_metric_column(
+        objective,
+        metrics.columns,
+        evaluation_scope="legacy_feature_ablation",
+        originating_config="MLConfig.selection_objective",
+    )
     rows = []
-    if not metrics.empty:
-        for row in metrics.to_dict(orient="records"):
-            metric_value = float(row.get(objective, row.get("pr_auc", 0.0)) or 0.0)
-            rows.append(
-                {
-                    "ablation_group": row.get("ablation_group", ""),
-                    "model": row.get("model", model_name),
-                    "selection_objective": objective,
-                    "metric_value": metric_value,
-                    "retrained": True,
-                }
-            )
-    if not any(str(row.get("ablation_group")) == "all_features" for row in rows):
+    for row in metrics.to_dict(orient="records"):
+        metric_value = float(row[resolution.column])
         rows.append(
             {
-                "ablation_group": "all_features",
-                "model": best_name,
+                "ablation_group": row.get("ablation_group", ""),
+                "model": row.get("model", model_name),
                 "selection_objective": objective,
-                "metric_value": float(best_metric_value),
+                "metric_name": resolution.column,
+                "metric_unit": resolution.unit,
+                "metric_value": metric_value,
+                resolution.column: metric_value,
+                "pr_auc": row.get("pr_auc"),
                 "retrained": True,
             }
+        )
+    if not any(str(row.get("ablation_group")) == "all_features" for row in rows):
+        raise_metric_resolution_error(
+            objective,
+            metrics.columns,
+            evaluation_scope="legacy_feature_ablation",
+            originating_config="MLConfig.selection_objective",
+            reason=(
+                "ablation did not generate the required all_features baseline; "
+                "the selected-model metric cannot be substituted"
+            ),
         )
     return pd.DataFrame(rows)
 

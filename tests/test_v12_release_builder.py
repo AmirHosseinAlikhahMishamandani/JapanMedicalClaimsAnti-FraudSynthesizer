@@ -12,6 +12,9 @@ import zlib
 import pytest
 from pypdf import PdfWriter
 
+from japan_claims_anti_fraud.experiments.aggregate_revision import (
+    MULTI_SEED_EXCLUSION_COLUMNS,
+)
 from japan_claims_anti_fraud.release_builder import (
     CANONICAL_MANUSCRIPT_ASSET_BINDINGS,
     CANONICAL_MANUSCRIPT_SOURCE_CSV_PROFILES,
@@ -1782,10 +1785,16 @@ def test_manuscript_release_contract_requires_all_scenarios_and_registry_binding
         CANONICAL_MULTI_SEED_ARTIFACT_NAMES
         - {"multi_seed_summary.csv", "multi_seed_values.csv"}
     ):
-        (aggregate / aggregate_name).write_text(
-            "metric,value\nx,0\n",
-            encoding="utf-8",
-        )
+        if aggregate_name == "multi_seed_exclusions.csv":
+            (aggregate / aggregate_name).write_text(
+                ",".join(MULTI_SEED_EXCLUSION_COLUMNS) + "\n",
+                encoding="utf-8",
+            )
+        else:
+            (aggregate / aggregate_name).write_text(
+                "metric,value\nx,0\n",
+                encoding="utf-8",
+            )
     (aggregate / "multi_seed_manifest.json").write_text(
         json.dumps(
             {

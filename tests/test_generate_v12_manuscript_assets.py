@@ -106,6 +106,80 @@ def test_static_figure_bytes_are_deterministic_and_metadata_free() -> None:
     assert forbidden.isdisjoint({kind for kind, _ in module._png_chunks(first[0])})
 
 
+def test_complete_regeneration_registry_has_exact_callable_8_by_8(
+    tmp_path: Path,
+) -> None:
+    module = _module()
+
+    assert set(module.FIGURE_PLOT_FUNCTION_BY_ID) == {
+        f"Fig{index}_{suffix}"
+        for index, suffix in [
+            (1, "pipeline_flow"),
+            (2, "model_comparison"),
+            (3, "top1pct_amount"),
+            (4, "feature_importance"),
+            (5, "permutation_importance"),
+            (6, "topk_recovery_curve"),
+            (7, "calibration_curve"),
+            (8, "ablation"),
+        ]
+    }
+    assert set(module.TABLE_RENDER_FUNCTION_BY_ID) == {
+        f"Table{index}_{suffix}"
+        for index, suffix in [
+            (1, "fraud_accounting"),
+            (2, "scale_runtime_multiseed"),
+            (3, "quantitative_validation"),
+            (4, "temporal_model_evaluation"),
+            (5, "operational_thresholds"),
+            (6, "mechanism_challenge"),
+            (7, "sensitivity_comparator"),
+            (8, "temporal_ablation"),
+        ]
+    }
+    for function_name in module.FIGURE_PLOT_FUNCTION_BY_ID.values():
+        assert callable(getattr(module, function_name))
+    for function_name in module.TABLE_RENDER_FUNCTION_BY_ID.values():
+        assert callable(getattr(module, function_name))
+
+    frame = pd.DataFrame(
+        {
+            "model": ["A", "B"],
+            "selection_mean": [10.0, 8.0],
+            "selection_std": [1.0, 0.5],
+        }
+    )
+    png = tmp_path / "figure.png"
+    pdf = tmp_path / "figure.pdf"
+    module._plot_model_comparison(frame, png, pdf)
+    assert png.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+    assert pdf.read_bytes().startswith(b"%PDF-")
+    assert "r12" not in module.PUBLIC_FINAL_SCOPE.lower()
+
+
+def test_pipeline_validation_count_contract_is_explicit_in_source() -> None:
+    module = _module()
+    source = Path(module.__file__).read_text(encoding="utf-8")
+
+    assert '"fraud_injected": 160, "clean": 140' in source
+    assert "len(quantitative_validation) != 300" in source
+    assert "len(internal_reconciliation_privacy) != 136" in source
+    assert '"validation rows"' in source
+    assert (
+        "Fraud-mechanism accounting for the corrected historical "
+        in source
+    )
+    assert (
+        "Quantitative validation evidence for the corrected "
+        in source
+    )
+    assert (
+        "Per-mechanism corrected historical prior-access final-interval "
+        in source
+    )
+    assert "hash-validated checkpoints" in source
+
+
 def test_latex_escape_preserves_comparison_and_bar_symbols() -> None:
     module = _module()
 
@@ -239,6 +313,63 @@ def test_scenario_validation_accepts_only_bound_marginal_fingerprint(
     }
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     with pytest.raises(ValueError, match="stage fingerprints mismatch"):
+        module._validate_scenario(
+            tmp_path,
+            module.MARGINAL_COMPARATOR_SCENARIO_ID,
+            base_fingerprint,
+        )
+
+    reuse = {
+        "schema_version": "historical-generation-reuse-v1",
+        "status": "PASS",
+        "evidence_role": "corrected_historical_diagnostic_supporting",
+        "source_scenario_dir": (
+            f"/sealed/{module.MARGINAL_COMPARATOR_SCENARIO_ID}"
+        ),
+        "source_generate_checkpoint_sha256": "1" * 64,
+        "source_scenario_completion_sha256": "2" * 64,
+        "verified_source_artifact_count": 128,
+        "source_output_hash_set_sha256": "3" * 64,
+        "copy_mode": "apfs_clone_copy",
+        "downstream_reuse_permitted": False,
+        "rebuild_scope": (
+            "features,lineage,categorical_provenance,model_selection,"
+            "calibration,thresholds,final_diagnostic_evaluation,report,"
+            "readiness"
+        ),
+    }
+    (comparator / "generate" / "historical_generation_reuse_manifest.json").write_text(
+        json.dumps(reuse),
+        encoding="utf-8",
+    )
+    checkpoint_hashes = {}
+    for stage in module.STAGE_ORDER:
+        checkpoint = comparator / "checkpoints" / f"{stage}.json"
+        payload = json.loads(checkpoint.read_text(encoding="utf-8"))
+        payload["input_fingerprint"] = base_fingerprint
+        checkpoint.write_text(json.dumps(payload), encoding="utf-8")
+        checkpoint_hashes[stage] = sha256(checkpoint.read_bytes()).hexdigest()
+    completion_path = comparator / "scenario_completion.json"
+    completion = json.loads(completion_path.read_text(encoding="utf-8"))
+    completion["stage_checkpoint_sha256"] = checkpoint_hashes
+    completion_path.write_text(json.dumps(completion), encoding="utf-8")
+
+    assert (
+        module._validate_scenario(
+            tmp_path,
+            module.MARGINAL_COMPARATOR_SCENARIO_ID,
+            base_fingerprint,
+        )["generation_run_id"]
+        == "run-marginal_comparator_seed_202604"
+    )
+
+    reuse["status"] = "INCOMPLETE"
+    (
+        comparator
+        / "generate"
+        / "historical_generation_reuse_manifest.json"
+    ).write_text(json.dumps(reuse), encoding="utf-8")
+    with pytest.raises(ValueError, match="reuse contract"):
         module._validate_scenario(
             tmp_path,
             module.MARGINAL_COMPARATOR_SCENARIO_ID,
@@ -654,7 +785,18 @@ def test_public_builder_projects_away_unexpected_identifier_columns(
         }
     )
     monkeypatch.setattr(module, "_path", lambda *_args: Path("unused.csv"))
-    monkeypatch.setattr(module, "_read_csv", lambda *_args: upstream.copy())
+    def fake_read_csv(_path, required):
+        if "transformed_feature_name" in required:
+            return pd.DataFrame(
+                {
+                    "transformed_feature_name": ["claim_count"],
+                    "field_or_value_leakage_scan_status": ["PASS"],
+                    "final_disposition": ["MODEL_VISIBLE"],
+                }
+            )
+        return upstream.copy()
+
+    monkeypatch.setattr(module, "_read_csv", fake_read_csv)
 
     result = module._build_feature_importance_source(None)
 
@@ -678,7 +820,21 @@ def test_feature_importance_source_accepts_supported_fitted_model_methods(
         }
     )
     monkeypatch.setattr(module, "_path", lambda *_args: Path("unused.csv"))
-    monkeypatch.setattr(module, "_read_csv", lambda *_args: upstream.copy())
+    def fake_read_csv(_path, required):
+        if "transformed_feature_name" in required:
+            return pd.DataFrame(
+                {
+                    "transformed_feature_name": upstream["feature"],
+                    "field_or_value_leakage_scan_status": ["PASS", "PASS"],
+                    "final_disposition": [
+                        "MODEL_VISIBLE",
+                        "MODEL_VISIBLE",
+                    ],
+                }
+            )
+        return upstream.copy()
+
+    monkeypatch.setattr(module, "_read_csv", fake_read_csv)
 
     result = module._build_feature_importance_source(None)
 

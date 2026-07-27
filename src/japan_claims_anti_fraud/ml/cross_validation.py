@@ -7,8 +7,10 @@ import numpy as np
 
 from japan_claims_anti_fraud.ml.evaluate import evaluate_scores
 from japan_claims_anti_fraud.ml.hyperparameter_search import SearchResult, run_hyperparameter_search
+from japan_claims_anti_fraud.ml.metric_contract import MetricResolutionError
 from japan_claims_anti_fraud.ml.models import get_model, make_tabular_pipeline
 from japan_claims_anti_fraud.ml.splitters import temporal_blocked_folds
+from japan_claims_anti_fraud.ml.topk_optimizer import exact_top_k_row
 
 
 def nested_cross_validate(
@@ -79,6 +81,8 @@ def nested_cross_validate(
                     outer_test_indices=set(map(int, test_idx)),
                     folds=inner_folds_payload,
                 )
+            except MetricResolutionError:
+                raise
             except ValueError:
                 if strict_temporal:
                     raise
@@ -105,7 +109,11 @@ def nested_cross_validate(
                 }
             )
             if not topk.empty:
-                top1 = topk.iloc[0].to_dict()
+                top1 = exact_top_k_row(
+                    topk,
+                    0.01,
+                    context="nested cross-validation top-k metrics",
+                ).to_dict()
                 metrics.update({f"topk_{k}": v for k, v in top1.items()})
             rows.append(metrics)
     return pd.DataFrame(rows)

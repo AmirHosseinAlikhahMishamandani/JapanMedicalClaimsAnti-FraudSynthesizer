@@ -18,16 +18,20 @@ import os
 import pickle
 import platform
 from pathlib import Path
+from collections.abc import Callable
+import re
 import shutil
 import sys
 import time
 from typing import Any
+import unicodedata
 from uuid import uuid4
 
 import numpy as np
 import pandas as pd
 
 from japan_claims_anti_fraud.config import MLConfig
+from japan_claims_anti_fraud.features.leakage_scanner import scan_feature_columns
 from japan_claims_anti_fraud.ml.ablation import (
     ABLATION_EXPERIMENTS,
     FEATURE_GROUPS,
@@ -44,13 +48,23 @@ from japan_claims_anti_fraud.ml.evaluate import (
     paired_bootstrap_delta_test,
     pr_auc,
 )
-from japan_claims_anti_fraud.ml.datasets import prepare_features, prepare_xy
+from japan_claims_anti_fraud.ml.datasets import (
+    prepare_features,
+    validate_feature_contract_for_training,
+)
 from japan_claims_anti_fraud.ml.explainability import (
     local_explanation,
     model_feature_importance,
     permutation_importance,
 )
 from japan_claims_anti_fraud.ml.hyperparameter_search import run_hyperparameter_search
+from japan_claims_anti_fraud.ml.metric_contract import (
+    metric_unit,
+    raise_metric_resolution_error,
+    resolve_metric_column,
+    resolve_search_objective,
+    validate_selection_metric_frame,
+)
 from japan_claims_anti_fraud.ml.models import (
     get_model,
     make_tabular_pipeline,
@@ -64,7 +78,10 @@ from japan_claims_anti_fraud.ml.thresholding import (
     threshold_max_f1,
     threshold_youden_j,
 )
-from japan_claims_anti_fraud.ml.topk_optimizer import provider_top_k_metrics
+from japan_claims_anti_fraud.ml.topk_optimizer import (
+    exact_top_k_row,
+    provider_top_k_metrics,
+)
 
 
 PROTOCOL_VERSION = "v12_frozen_temporal"
@@ -130,10 +147,10 @@ def _validated_confirmatory_protocol_binding(
     if normalized.get("schema_version") != CONFIRMATORY_BINDING_SCHEMA:
         raise FrozenProtocolError("Unsupported confirmatory protocol binding schema.")
     expected_strings = {
-        "scenario_id": "confirmatory_seed_202609",
+        "scenario_id": "confirmatory_seed_202611",
         "evidence_role": "independent_precommitted_confirmatory",
         "pooling_policy": "excluded_from_primary_multiseed_aggregate",
-        "protocol_project_relative": "configs/confirmatory_protocol_202609.yaml",
+        "protocol_project_relative": "configs/confirmatory_protocol_202611.yaml",
         "preaccess_attestation_project_relative": "confirmatory_preaccess_attestation.json",
     }
     for key, expected in expected_strings.items():
@@ -183,8 +200,11 @@ def _validated_confirmatory_protocol_binding(
 class ProtocolSplit:
     train_idx: np.ndarray
     calibration_idx: np.ndarray
-    final_test_idx: np.ndarray
     excluded_idx: np.ndarray
+    final_test_vault: FinalTestVault
+    final_test_rows: int
+    final_test_index_sha256: str
+    final_test_partition_summary: dict[str, object]
     train_end: str
     calibration_start: str
     calibration_end: str
@@ -242,6 +262,21 @@ class FinalTestVault:
         )
         required_fingerprints = {
             "feature_mart_sha256": payload.get("feature_mart_sha256"),
+            "final_feature_contract_sha256": payload.get(
+                "final_feature_contract_sha256"
+            ),
+            "episode_semantics_remediation_audit_sha256": payload.get(
+                "episode_semantics_remediation_audit_sha256"
+            ),
+            "episode_semantics_remediation_summary_sha256": payload.get(
+                "episode_semantics_remediation_summary_sha256"
+            ),
+            "fitted_transformed_feature_audit_sha256": payload.get(
+                "fitted_transformed_feature_audit_sha256"
+            ),
+            "fitted_transformed_feature_contract_sha256": payload.get(
+                "fitted_transformed_feature_contract_sha256"
+            ),
             "split_manifest_sha256": payload.get("split_manifest_sha256"),
             "resolved_ml_config_sha256": payload.get("resolved_ml_config_sha256"),
             "input_fingerprint_sha256": payload.get("input_fingerprint_sha256"),
@@ -292,12 +327,31 @@ class FinalTestVault:
             )
         artifact_paths = {
             "fold_metrics_sha256": freeze_path.parent / "fold_metrics.csv",
+            "inner_cv_trials_sha256": freeze_path.parent / "inner_cv_trials.csv",
+            "final_model_inner_cv_trials_sha256": freeze_path.parent
+            / "final_model_inner_cv_trials.csv",
             "nested_cv_summary_sha256": freeze_path.parent / "nested_cv_summary.csv",
             "frozen_model_sha256": freeze_path.parent / "frozen_model.pkl",
             "frozen_calibrator_sha256": freeze_path.parent / "frozen_calibrator.pkl",
             "frozen_feature_list_sha256": freeze_path.parent
             / "frozen_feature_list.json",
             "ablation_metrics_sha256": freeze_path.parent / "ablation_metrics.csv",
+            "final_feature_contract_sha256": freeze_path.parent
+            / "final_feature_contract_audit.json",
+            "model_categorical_value_provenance_sha256": freeze_path.parent
+            / "model_categorical_value_provenance.csv",
+            "clean_vs_injected_categorical_vocabulary_sha256": freeze_path.parent
+            / "clean_vs_injected_categorical_vocabulary.csv",
+            "fraud_created_model_value_audit_sha256": freeze_path.parent
+            / "fraud_created_model_value_audit.csv",
+            "episode_semantics_remediation_audit_sha256": freeze_path.parent
+            / "episode_semantics_remediation_audit.csv",
+            "episode_semantics_remediation_summary_sha256": freeze_path.parent
+            / "episode_semantics_remediation_summary.json",
+            "fitted_transformed_feature_audit_sha256": freeze_path.parent
+            / "fitted_transformed_feature_audit.csv",
+            "fitted_transformed_feature_contract_sha256": freeze_path.parent
+            / "fitted_transformed_feature_contract.json",
         }
         for fingerprint_key, artifact_path in artifact_paths.items():
             if fingerprint_key not in frozen_inputs:
@@ -350,6 +404,23 @@ class FinalTestVault:
             "evaluation_completed_at": "",
             "freeze_sha256": _sha256(freeze_path),
             "feature_mart_sha256": required_fingerprints["feature_mart_sha256"],
+            "final_feature_contract_sha256": required_fingerprints[
+                "final_feature_contract_sha256"
+            ],
+            "episode_semantics_remediation_audit_sha256": required_fingerprints[
+                "episode_semantics_remediation_audit_sha256"
+            ],
+            "episode_semantics_remediation_summary_sha256": (
+                required_fingerprints[
+                    "episode_semantics_remediation_summary_sha256"
+                ]
+            ),
+            "fitted_transformed_feature_audit_sha256": required_fingerprints[
+                "fitted_transformed_feature_audit_sha256"
+            ],
+            "fitted_transformed_feature_contract_sha256": required_fingerprints[
+                "fitted_transformed_feature_contract_sha256"
+            ],
             "split_manifest_sha256": required_fingerprints["split_manifest_sha256"],
             "resolved_ml_config_sha256": required_fingerprints[
                 "resolved_ml_config_sha256"
@@ -424,7 +495,12 @@ class FinalTestVault:
         return _read_access_ledger(ledger_path)
 
 
-def temporal_protocol_split(df: pd.DataFrame, config: MLConfig) -> ProtocolSplit:
+def temporal_protocol_split(
+    df: pd.DataFrame,
+    config: MLConfig,
+    *,
+    final_test_ledger_path: str | Path | None = None,
+) -> ProtocolSplit:
     """Create development, calibration, embargo, and final-test partitions."""
 
     required = {"claim_date", config.target_col, config.stable_id_col}
@@ -476,26 +552,17 @@ def temporal_protocol_split(df: pd.DataFrame, config: MLConfig) -> ProtocolSplit
     final_mask = dates.isin(final_dates)
     assigned = train_mask | calibration_mask | final_mask
 
-    provider_audit = _provider_overlap_audit(
-        df, train_mask, calibration_mask, final_mask
+    if config.provider_guard_mode == "drop_overlap":
+        raise FrozenProtocolError(
+            "The frozen temporal protocol forbids transductive drop_overlap: "
+            "final-period provider identities must remain sealed until the "
+            "durable post-freeze access reservation."
+        )
+    provider_audit = _development_overlap_audit(
+        df,
+        train_mask,
+        calibration_mask,
     )
-    if config.provider_guard_mode == "drop_overlap" and "provider_id" in df.columns:
-        final_providers = set(df.loc[final_mask, "provider_id"].astype(str))
-        calibration_mask &= ~df["provider_id"].astype(str).isin(final_providers)
-        calibration_providers = set(df.loc[calibration_mask, "provider_id"].astype(str))
-        train_mask &= ~df["provider_id"].astype(str).isin(
-            final_providers | calibration_providers
-        )
-        assigned = train_mask | calibration_mask | final_mask
-        provider_audit = _provider_overlap_audit(
-            df, train_mask, calibration_mask, final_mask
-        )
-        if provider_audit.get(
-            "train_calibration_provider_overlap", 0
-        ) or provider_audit.get("development_final_provider_overlap", 0):
-            raise FrozenProtocolError(
-                "Provider-overlap guard failed to remove development/final overlap."
-            )
 
     train_idx = df.index[train_mask].to_numpy(dtype=int)
     calibration_idx = df.index[calibration_mask].to_numpy(dtype=int)
@@ -517,8 +584,20 @@ def temporal_protocol_split(df: pd.DataFrame, config: MLConfig) -> ProtocolSplit
     return ProtocolSplit(
         train_idx=train_idx,
         calibration_idx=calibration_idx,
-        final_test_idx=final_idx,
         excluded_idx=excluded_idx,
+        final_test_vault=FinalTestVault(
+            final_idx,
+            access_limit=config.final_test_access_limit,
+            ledger_path=final_test_ledger_path,
+        ),
+        final_test_rows=int(len(final_idx)),
+        final_test_index_sha256=_index_sha256(final_idx),
+        final_test_partition_summary=_partition_summary(
+            df,
+            final_idx,
+            config,
+            include_labels=False,
+        ),
         train_end=dates.loc[train_idx].max().strftime("%Y-%m-%d"),
         calibration_start=calibration_start.strftime("%Y-%m-%d"),
         calibration_end=calibration_end.strftime("%Y-%m-%d"),
@@ -538,6 +617,8 @@ def run_frozen_temporal_experiment(
     skipped_models: list[dict[str, str]],
     final_test_ledger_path: str | Path | None = None,
     confirmatory_protocol_binding: dict[str, object] | None = None,
+    feature_contract: dict[str, object] | None = None,
+    pre_final_access_validator: Callable[[], None] | None = None,
 ) -> dict[str, object]:
     """Run the complete v12 protocol and write auditable artifacts."""
 
@@ -555,6 +636,25 @@ def run_frozen_temporal_experiment(
         )
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
+    feature_contract = feature_contract or validate_feature_contract_for_training(
+        feature_mart_csv,
+        frame=df,
+        target_col=config.target_col,
+    )
+    feature_contract_artifacts = _copy_feature_contract_artifacts(
+        Path(feature_mart_csv).parent,
+        output_dir,
+    )
+    copied_feature_contract = json.loads(
+        (output_dir / "final_feature_contract_audit.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    if copied_feature_contract != feature_contract:
+        raise FrozenProtocolError(
+            "The feature contract supplied to modeling differs from the "
+            "hash-bound contract copied into the model artifacts."
+        )
     durable_ledger_path = (
         Path(final_test_ledger_path)
         if final_test_ledger_path is not None
@@ -566,7 +666,11 @@ def run_frozen_temporal_experiment(
             f"the final evaluation: {durable_ledger_path}"
         )
     k_values = _k_values_with_one_percent(config.top_k_values)
-    split = temporal_protocol_split(df, config)
+    split = temporal_protocol_split(
+        df,
+        config,
+        final_test_ledger_path=durable_ledger_path,
+    )
     train_source = df.loc[split.train_idx].reset_index(drop=True)
     _require_positive_evaluation_label_coverage(
         train_source,
@@ -584,8 +688,14 @@ def run_frozen_temporal_experiment(
         eligibility_gates=eligibility_gates,
     )
 
-    X_train, y_train, feature_cols = prepare_xy(
-        train_source, target_col=config.target_col
+    feature_cols = [
+        str(value) for value in feature_contract["final_model_features"]
+    ]
+    X_train = prepare_features(train_source, feature_cols)
+    y_train = (
+        pd.to_numeric(train_source[config.target_col], errors="coerce")
+        .fillna(0)
+        .astype(int)
     )
     X_train, feature_cols, identity_guard = _apply_identity_feature_guard(
         train_source,
@@ -642,12 +752,21 @@ def run_frozen_temporal_experiment(
     )
     fold_metrics.to_csv(output_dir / "fold_metrics.csv", index=False)
     inner_trials.to_csv(output_dir / "inner_cv_trials.csv", index=False)
+    validate_selection_metric_frame(
+        inner_trials,
+        config.cv_objective,
+        value_column="value",
+        evaluation_scope="development_nested_inner_temporal_cv",
+        originating_config="MLConfig.cv_objective",
+        requested_objective=config.cv_objective,
+    )
     outer_predictions.to_csv(output_dir / "outer_fold_predictions.csv", index=False)
     nested_summary = _nested_summary(fold_metrics, config.selection_objective)
     nested_summary.to_csv(output_dir / "nested_cv_summary.csv", index=False)
     nested_summary.to_csv(output_dir / "model_comparison.csv", index=False)
     best_name = str(nested_summary.iloc[0]["model"])
     selection_metric = str(nested_summary.iloc[0]["selection_metric"])
+    selection_metric_unit = str(nested_summary.iloc[0]["selection_metric_unit"])
     best_development_value = float(nested_summary.iloc[0]["selection_mean"])
 
     final_inner_folds = _strict_temporal_folds(
@@ -666,7 +785,7 @@ def run_frozen_temporal_experiment(
         n_trials=config.inner_trials,
         inner_folds=config.inner_folds,
         random_seed=config.random_seed + 10_000,
-        objective=_search_objective(config.cv_objective),
+        objective=config.cv_objective,
         folds=[
             (
                 np.asarray(fold["train_idx"], dtype=int),
@@ -690,6 +809,14 @@ def run_frozen_temporal_experiment(
     final_search_rows.to_csv(
         output_dir / "final_model_inner_cv_trials.csv", index=False
     )
+    validate_selection_metric_frame(
+        final_search_rows,
+        config.cv_objective,
+        value_column="value",
+        evaluation_scope="full_development_inner_temporal_cv",
+        originating_config="MLConfig.cv_objective",
+        requested_objective=config.cv_objective,
+    )
     selected_params = {
         key: value for key, value in search.best_params.items() if value is not None
     }
@@ -699,6 +826,11 @@ def run_frozen_temporal_experiment(
     if selected_params:
         final_model.set_params(**selected_params)
     final_model.fit(X_train, y_train)
+    transformed_feature_artifacts = _write_fitted_transformed_feature_audit(
+        final_model,
+        feature_cols,
+        output_dir,
+    )
 
     unseen_challenge = unseen_fraud_type_challenge(
         train_frame,
@@ -882,7 +1014,24 @@ def run_frozen_temporal_experiment(
     ablation_path = output_dir / "ablation_metrics.csv"
     ablation_summary_path = output_dir / "ablation_delta_vs_baseline.csv"
     ablation.to_csv(ablation_path, index=False)
-    _ablation_summary(ablation).to_csv(ablation_summary_path, index=False)
+    if config.ablation_enabled:
+        ablation_summary = _ablation_summary(
+            ablation, config.selection_objective
+        )
+    else:
+        ablation_summary = pd.DataFrame(
+            [
+                {
+                    "status": "DISABLED_BY_CONFIG",
+                    "selection_metric": config.selection_objective,
+                    "selection_metric_unit": metric_unit(
+                        config.selection_objective
+                    ),
+                    "evaluation_scope": "development_temporal_outer_folds",
+                }
+            ]
+        )
+    ablation_summary.to_csv(ablation_summary_path, index=False)
     ablation_plan = {
         "declared_before_final_test_access": True,
         "executed_before_final_test_access": True,
@@ -896,6 +1045,8 @@ def run_frozen_temporal_experiment(
         "outer_fold_ids": [int(fold["fold_id"]) for fold in ablation_folds],
         "model_family_fixed_from_development_selection": best_name,
         "selected_hyperparameters": selected_params,
+        "selection_metric": config.selection_objective,
+        "selection_metric_unit": metric_unit(config.selection_objective),
         "amount_only_condition_declared": "only_amount" in ABLATION_EXPERIMENTS,
         "metrics_sha256": _sha256(ablation_path),
         "summary_sha256": _sha256(ablation_summary_path),
@@ -944,6 +1095,10 @@ def run_frozen_temporal_experiment(
         "split_manifest_sha256": split_manifest_hash,
         "resolved_ml_config_sha256": resolved_config_hash,
         "fold_metrics_sha256": _sha256(output_dir / "fold_metrics.csv"),
+        "inner_cv_trials_sha256": _sha256(output_dir / "inner_cv_trials.csv"),
+        "final_model_inner_cv_trials_sha256": _sha256(
+            output_dir / "final_model_inner_cv_trials.csv"
+        ),
         "nested_cv_summary_sha256": _sha256(output_dir / "nested_cv_summary.csv"),
         "frozen_model_sha256": _sha256(frozen_model_path),
         "frozen_calibrator_sha256": _sha256(frozen_calibrator_path),
@@ -952,17 +1107,25 @@ def run_frozen_temporal_experiment(
         "ablation_metrics_sha256": _sha256(ablation_path),
         "evaluation_code_sha256": _canonical_sha256(evaluation_code_hashes),
         "evaluation_settings_sha256": _canonical_sha256(evaluation_settings),
+        **feature_contract_artifacts,
+        **transformed_feature_artifacts,
     }
     if confirmatory_binding is not None:
         frozen_input_fingerprints["confirmatory_protocol_binding_sha256"] = (
             _canonical_sha256(confirmatory_binding)
         )
 
+    if pre_final_access_validator is not None:
+        pre_final_access_validator()
     freeze_payload = {
         "protocol_version": PROTOCOL_VERSION,
         "frozen_at": datetime.now(timezone.utc).isoformat(),
         "feature_mart": str(Path(feature_mart_csv).resolve()),
         "feature_mart_sha256": feature_mart_hash,
+        "feature_contract_status": feature_contract.get("status"),
+        "feature_contract_policy_id": feature_contract.get("policy_id"),
+        **feature_contract_artifacts,
+        **transformed_feature_artifacts,
         "split_manifest_sha256": split_manifest_hash,
         "resolved_ml_config": resolved_config,
         "resolved_ml_config_sha256": resolved_config_hash,
@@ -974,6 +1137,7 @@ def run_frozen_temporal_experiment(
         ],
         "selected_model": best_name,
         "selection_metric": selection_metric,
+        "selection_metric_unit": selection_metric_unit,
         "selection_value_development_nested_cv": best_development_value,
         "selected_hyperparameters": selected_params,
         "frozen_model_sha256": _sha256(frozen_model_path),
@@ -1013,7 +1177,7 @@ def run_frozen_temporal_experiment(
         "eligibility_gates": eligibility_gates,
         "final_test_start": split.final_test_start,
         "final_test_end": split.final_test_end,
-        "final_test_rows": int(len(split.final_test_idx)),
+        "final_test_rows": split.final_test_rows,
         "final_test_labels_examined_before_freeze": False,
         "frozen_evaluation_code_sha256": evaluation_code_hashes,
         "frozen_evaluation_settings": evaluation_settings,
@@ -1028,12 +1192,16 @@ def run_frozen_temporal_experiment(
     freeze_path = output_dir / "frozen_policy.json"
     _write_json(freeze_path, freeze_payload)
 
-    vault = FinalTestVault(
-        split.final_test_idx,
-        access_limit=config.final_test_access_limit,
-        ledger_path=durable_ledger_path,
+    if pre_final_access_validator is not None:
+        pre_final_access_validator()
+    final_idx = split.final_test_vault.open(freeze_path)
+    _write_opened_split_assignments(
+        output_dir,
+        df,
+        split,
+        final_idx,
+        config,
     )
-    final_idx = vault.open(freeze_path)
     X_final = prepare_features(df.loc[final_idx], feature_cols)
     y_final = (
         pd.to_numeric(df.loc[final_idx, config.target_col], errors="coerce")
@@ -1220,9 +1388,27 @@ def run_frozen_temporal_experiment(
         metric_func=pr_auc,
         random_seed=config.random_seed,
         n_repeats=config.permutation_repeats,
+        score_transform=lambda values: _apply_calibrator(calibrator, values),
+        score_scale="frozen_calibrated_probability",
+        baseline_metric_name="sklearn_average_precision_score",
     )
     permutation["method"] = "repeated_permutation_pr_auc_delta"
     permutation["evaluation_scope"] = "untouched_final_temporal_interval"
+    permutation["calibration_status"] = calibration_status
+    permutation["baseline_reconciles_with_final_pr_auc"] = np.isclose(
+        pd.to_numeric(permutation["baseline_metric"], errors="coerce"),
+        float(final_metrics["pr_auc"]),
+        rtol=0.0,
+        atol=1e-15,
+    )
+    if (
+        permutation.empty
+        or not permutation["baseline_reconciles_with_final_pr_auc"].all()
+    ):
+        raise FrozenProtocolError(
+            "Permutation-importance baseline does not reconcile exactly with "
+            "the calibrated final PR AUC."
+        )
     permutation.to_csv(output_dir / "permutation_importance.csv", index=False)
     claims_explained, providers_explained = _local_explanations(
         final_model,
@@ -1248,11 +1434,17 @@ def run_frozen_temporal_experiment(
         "protocol_version": PROTOCOL_VERSION,
         "feature_mart": str(feature_mart_csv),
         "feature_mart_hash": _sha256(Path(feature_mart_csv)),
+        "feature_contract_status": feature_contract.get("status"),
+        "feature_contract_policy_id": feature_contract.get("policy_id"),
+        **feature_contract_artifacts,
+        **transformed_feature_artifacts,
         "model_list": model_list,
         "skipped_models": skipped_models,
         "best_model": best_name,
         "best_metric_value": best_development_value,
         "selection_objective": config.selection_objective,
+        "selection_metric": selection_metric,
+        "selection_metric_unit": selection_metric_unit,
         "selected_hyperparameters": selected_params,
         "random_seed": config.random_seed,
         "feature_count": len(feature_cols),
@@ -1264,6 +1456,10 @@ def run_frozen_temporal_experiment(
         "platform": platform.platform(),
         "dependency_versions": _dependency_versions(model_list),
         "freeze_sha256": _sha256(freeze_path),
+        "inner_cv_trials_sha256": _sha256(output_dir / "inner_cv_trials.csv"),
+        "final_model_inner_cv_trials_sha256": _sha256(
+            output_dir / "final_model_inner_cv_trials.csv"
+        ),
         "preprocessing_plans_sha256": _sha256(preprocessing_plans_path),
         "selected_preprocessing_plan": final_model.preprocessing_plan_,
         "final_test_access_count": 1,
@@ -1272,13 +1468,19 @@ def run_frozen_temporal_experiment(
             output_dir / "final_test_partition_evidence.json"
         ),
         "per_mechanism_metrics_sha256": _sha256(per_mechanism_path),
+        "permutation_importance_sha256": _sha256(
+            output_dir / "permutation_importance.csv"
+        ),
+        "permutation_importance_score_scale": (
+            "frozen_calibrated_probability"
+        ),
     }
     if confirmatory_binding is not None:
         manifest["confirmatory_protocol_binding"] = confirmatory_binding
         manifest["confirmatory_protocol_binding_sha256"] = _canonical_sha256(
             confirmatory_binding
         )
-    completed_access = vault.mark_complete(freeze_path)
+    completed_access = split.final_test_vault.mark_complete(freeze_path)
     access_mirror_path = output_dir / "final_test_access.json"
     _write_json(access_mirror_path, completed_access)
     manifest["final_test_access_sha256"] = _sha256(access_mirror_path)
@@ -1325,7 +1527,7 @@ def _nested_development_evaluation(
                 n_trials=config.inner_trials,
                 inner_folds=config.inner_folds,
                 random_seed=config.random_seed + outer_id,
-                objective=_search_objective(config.cv_objective),
+                objective=config.cv_objective,
                 folds=[
                     (
                         np.asarray(fold["train_idx"], dtype=int),
@@ -1392,9 +1594,28 @@ def _nested_development_evaluation(
                 }
             )
             if not topk.empty:
-                nearest = topk.iloc[
-                    (topk["k"].astype(float) - 0.01).abs().argsort()[:1]
-                ].iloc[0]
+                exact = topk.loc[
+                    np.isclose(
+                        pd.to_numeric(topk["k"], errors="coerce"),
+                        0.01,
+                        rtol=0.0,
+                        atol=1e-12,
+                    )
+                ]
+                if len(exact) != 1:
+                    raise_metric_resolution_error(
+                        config.selection_objective,
+                        topk.columns,
+                        evaluation_scope=(
+                            "development_nested_temporal_outer_fold"
+                        ),
+                        originating_config="MLConfig.selection_objective",
+                        reason=(
+                            "exactly one generated k=0.01 top-k row is "
+                            "required; nearest-budget substitution is forbidden"
+                        ),
+                    )
+                nearest = exact.iloc[0]
                 metrics["fraud_amount_recovered_at_1pct"] = float(
                     nearest["fraud_amount_recovered_at_k"]
                 )
@@ -1496,6 +1717,8 @@ def _nested_summary(fold_metrics: pd.DataFrame, objective: str) -> pd.DataFrame:
         .reset_index(drop=True)
     )
     summary.insert(1, "selection_metric", metric)
+    summary.insert(2, "selection_metric_unit", metric_unit(metric))
+    summary[metric] = summary["selection_mean"]
     summary["selection_objective_requested"] = objective
     summary["evaluation_scope"] = "development_nested_temporal_cv"
     return summary
@@ -1503,26 +1726,26 @@ def _nested_summary(fold_metrics: pd.DataFrame, objective: str) -> pd.DataFrame:
 
 def _selection_metric(metrics: pd.DataFrame, objective: str) -> str:
     mapping = {
-        "fraud_amount_recovered_at_1pct": "fraud_amount_recovered_at_1pct",
-        "amount_recovered_at_1pct": "amount_recovered_at_1pct",
         "maximize_amount_recovered_at_1pct": "amount_recovered_at_1pct",
         "maximize_pr_auc": "pr_auc",
+        "maximize_roc_auc": "roc_auc",
+        "maximize_precision_at_1pct": "precision_at_1pct",
     }
-    candidate = mapping.get(str(objective), str(objective))
-    return candidate if candidate in metrics.columns else "pr_auc"
+    return resolve_metric_column(
+        objective,
+        metrics.columns,
+        evaluation_scope="development_nested_temporal_cv",
+        originating_config="MLConfig.selection_objective",
+        aliases=mapping,
+    ).column
 
 
 def _search_objective(objective: str) -> str:
-    mapping = {
-        "pr_auc": "maximize_pr_auc",
-        "amount_recovered_at_1pct": "maximize_amount_recovered_at_1pct",
-        "fraud_amount_recovered_at_1pct": "maximize_amount_recovered_at_1pct",
-        "precision_at_1pct": "maximize_precision_at_1pct",
-    }
-    value = str(objective)
-    return mapping.get(
-        value, value if value.startswith("maximize_") else "maximize_pr_auc"
-    )
+    return resolve_search_objective(
+        objective,
+        evaluation_scope="development_inner_temporal_cv",
+        originating_config="MLConfig.cv_objective",
+    ).search_objective
 
 
 def _k_values_with_one_percent(values: list[float]) -> list[float]:
@@ -1798,7 +2021,11 @@ def _amount_matched_evaluation(
         k_values,
         stable_ids=ids[subset],
     )
-    nearest = topk.iloc[(topk["k"].astype(float) - 0.01).abs().argsort()[:1]].iloc[0]
+    one_percent = exact_top_k_row(
+        topk,
+        0.01,
+        context="amount-matched diagnostic top-k metrics",
+    )
     return pd.DataFrame(
         [
             {
@@ -1812,7 +2039,7 @@ def _amount_matched_evaluation(
                 ),
                 "pr_auc": metrics["pr_auc"],
                 "roc_auc": metrics["roc_auc"],
-                "precision_at_1pct": float(nearest["precision_at_k"]),
+                "precision_at_1pct": float(one_percent["precision_at_k"]),
                 "evaluation_scope": "untouched_final_temporal_interval",
                 "used_for_model_selection": False,
             }
@@ -1931,9 +2158,11 @@ def _per_mechanism_metrics(
                 k_values,
                 stable_ids=ids[subset],
             )
-            nearest = topk.iloc[
-                (topk["k"].astype(float) - 0.01).abs().argsort()[:1]
-            ].iloc[0]
+            one_percent = exact_top_k_row(
+                topk,
+                0.01,
+                context=f"{level}={value} final top-k metrics",
+            )
             rows.append(
                 {
                     **base,
@@ -1941,9 +2170,9 @@ def _per_mechanism_metrics(
                     "skip_reason": "",
                     "pr_auc": metrics["pr_auc"],
                     "roc_auc": metrics["roc_auc"],
-                    "precision_at_1pct": float(nearest["precision_at_k"]),
+                    "precision_at_1pct": float(one_percent["precision_at_k"]),
                     "amount_recovered_at_1pct": float(
-                        nearest["fraud_amount_recovered_at_k"]
+                        one_percent["fraud_amount_recovered_at_k"]
                     ),
                 }
             )
@@ -2088,24 +2317,65 @@ def _local_explanations(
     return claims, providers
 
 
-def _ablation_summary(ablation: pd.DataFrame) -> pd.DataFrame:
-    if (
-        ablation.empty
-        or "ablation_group" not in ablation.columns
-        or "pr_auc" not in ablation.columns
-    ):
-        return pd.DataFrame(
-            columns=["ablation_group", "mean_pr_auc", "delta_vs_all_features"]
+def _ablation_summary(
+    ablation: pd.DataFrame, objective: str = "pr_auc"
+) -> pd.DataFrame:
+    evaluation_scope = "development_temporal_ablation"
+    originating_config = "MLConfig.selection_objective"
+    if "ablation_group" not in ablation.columns:
+        raise_metric_resolution_error(
+            objective,
+            ablation.columns,
+            evaluation_scope=evaluation_scope,
+            originating_config=originating_config,
+            reason="ablation output lacks the ablation_group identity column",
+        )
+    resolution = resolve_metric_column(
+        objective,
+        ablation.columns,
+        evaluation_scope=evaluation_scope,
+        originating_config=originating_config,
+    )
+    aggregations: dict[str, tuple[str, str]] = {
+        "selection_mean": (resolution.column, "mean"),
+        "selection_std": (resolution.column, "std"),
+    }
+    if "pr_auc" in ablation.columns:
+        aggregations.update(
+            {
+                "mean_pr_auc": ("pr_auc", "mean"),
+                "std_pr_auc": ("pr_auc", "std"),
+            }
         )
     summary = ablation.groupby("ablation_group", as_index=False).agg(
-        mean_pr_auc=("pr_auc", "mean"), std_pr_auc=("pr_auc", "std")
+        **aggregations
     )
+    summary.insert(1, "selection_metric", resolution.column)
+    summary.insert(2, "selection_metric_unit", resolution.unit)
+    summary[resolution.column] = summary["selection_mean"]
     baseline_rows = summary.loc[
-        summary["ablation_group"] == "all_features", "mean_pr_auc"
+        summary["ablation_group"] == "all_features", "selection_mean"
     ]
-    baseline = float(baseline_rows.iloc[0]) if not baseline_rows.empty else np.nan
-    summary["delta_vs_all_features"] = summary["mean_pr_auc"] - baseline
-    summary["evaluation_scope"] = "development_temporal_outer_folds"
+    if baseline_rows.empty:
+        raise_metric_resolution_error(
+            objective,
+            ablation.columns,
+            evaluation_scope=evaluation_scope,
+            originating_config=originating_config,
+            reason="ablation output lacks the required all_features baseline",
+        )
+    baseline = float(baseline_rows.iloc[0])
+    summary["selection_delta_vs_all_features"] = (
+        summary["selection_mean"] - baseline
+    )
+    if "mean_pr_auc" in summary.columns:
+        pr_baseline = float(
+            summary.loc[
+                summary["ablation_group"] == "all_features", "mean_pr_auc"
+            ].iloc[0]
+        )
+        summary["delta_vs_all_features"] = summary["mean_pr_auc"] - pr_baseline
+    summary["evaluation_scope"] = evaluation_scope
     return summary
 
 
@@ -2117,32 +2387,23 @@ def _write_split_artifacts(
     *,
     eligibility_gates: dict[str, object],
 ) -> None:
-    assignments = []
+    prohibited_preaccess = [
+        output_dir / "final_test_claim_ids.csv",
+        output_dir / "fold_assignment.csv",
+    ]
+    if any(path.exists() for path in prohibited_preaccess):
+        raise FrozenProtocolError(
+            "Exact final-test identifiers or fold assignments exist before "
+            "the frozen-policy access reservation."
+        )
     for name, indices in [
         ("train", split.train_idx),
         ("calibration", split.calibration_idx),
-        ("final_test", split.final_test_idx),
-        ("embargo_excluded", split.excluded_idx),
     ]:
         ids = df.loc[indices, config.stable_id_col].astype(str)
-        if name != "embargo_excluded":
-            ids.rename(config.stable_id_col).to_csv(
-                output_dir / f"{name}_claim_ids.csv", index=False
-            )
-        assignments.extend(
-            {
-                "row_index": int(idx),
-                config.stable_id_col: str(df.loc[idx, config.stable_id_col]),
-                "split": name,
-            }
-            for idx in indices
+        ids.rename(config.stable_id_col).to_csv(
+            output_dir / f"{name}_claim_ids.csv", index=False
         )
-    pd.DataFrame(assignments).sort_values("row_index").to_csv(
-        output_dir / "fold_assignment.csv", index=False
-    )
-    _entity_overlap_table(split.provider_audit, config).to_csv(
-        output_dir / "entity_overlap_audit.csv", index=False
-    )
     provider_guard = _provider_guard_specification(config)
     payload = {
         "protocol_version": PROTOCOL_VERSION,
@@ -2162,9 +2423,7 @@ def _write_split_artifacts(
         "partitions": {
             "train": _partition_summary(df, split.train_idx, config),
             "calibration": _partition_summary(df, split.calibration_idx, config),
-            "final_test": _partition_summary(
-                df, split.final_test_idx, config, include_labels=False
-            ),
+            "final_test": split.final_test_partition_summary,
             "embargo_excluded": _partition_summary(
                 df, split.excluded_idx, config, include_labels=False
             ),
@@ -2175,9 +2434,82 @@ def _write_split_artifacts(
             "final_test_used_for_selection": False,
             "final_test_used_for_calibration": False,
             "final_test_used_for_thresholding": False,
+            "exact_final_test_indices_exposed_before_freeze": False,
+            "row_level_fold_assignment_written_after_reservation": True,
         },
     }
     _write_json(output_dir / "split_manifest.json", payload)
+
+
+def _write_opened_split_assignments(
+    output_dir: Path,
+    df: pd.DataFrame,
+    split: ProtocolSplit,
+    final_idx: np.ndarray,
+    config: MLConfig,
+) -> None:
+    """Write exact final identifiers only after the durable reservation."""
+
+    final_idx = np.asarray(final_idx, dtype=int)
+    if (
+        len(final_idx) != split.final_test_rows
+        or _index_sha256(final_idx) != split.final_test_index_sha256
+    ):
+        raise FrozenProtocolError(
+            "Opened final-test indices differ from the sealed partition."
+        )
+    ledger = split.final_test_vault.audit_record(
+        output_dir / "frozen_policy.json"
+    )
+    if (
+        ledger.get("status") != "FINAL_TEST_ACCESS_RESERVED"
+        or ledger.get("access_count") != 1
+        or ledger.get("final_test_index_sha256")
+        != split.final_test_index_sha256
+    ):
+        raise FrozenProtocolError(
+            "Exact final-test identifiers require a matching durable access "
+            "reservation."
+        )
+    final_ids = df.loc[final_idx, config.stable_id_col].astype(str)
+    final_ids.rename(config.stable_id_col).to_csv(
+        output_dir / "final_test_claim_ids.csv",
+        index=False,
+    )
+    assignments: list[dict[str, object]] = []
+    for name, indices in [
+        ("train", split.train_idx),
+        ("calibration", split.calibration_idx),
+        ("final_test", final_idx),
+        ("embargo_excluded", split.excluded_idx),
+    ]:
+        assignments.extend(
+            {
+                "row_index": int(index),
+                config.stable_id_col: str(
+                    df.loc[index, config.stable_id_col]
+                ),
+                "split": name,
+            }
+            for index in indices
+        )
+    pd.DataFrame(assignments).sort_values("row_index").to_csv(
+        output_dir / "fold_assignment.csv",
+        index=False,
+    )
+    train_mask = df.index.isin(split.train_idx)
+    calibration_mask = df.index.isin(split.calibration_idx)
+    final_mask = df.index.isin(final_idx)
+    opened_overlap_audit = _provider_overlap_audit(
+        df,
+        pd.Series(train_mask, index=df.index),
+        pd.Series(calibration_mask, index=df.index),
+        pd.Series(final_mask, index=df.index),
+    )
+    _entity_overlap_table(opened_overlap_audit, config).to_csv(
+        output_dir / "entity_overlap_audit.csv",
+        index=False,
+    )
 
 
 def _partition_summary(
@@ -2335,6 +2667,42 @@ def _provider_overlap_audit(
                 ),
                 f"final_test_{entity}_seen_in_development_fraction": (
                     len((train | calibration) & final) / len(final) if final else 0.0
+                ),
+            }
+        )
+    return result
+
+
+def _development_overlap_audit(
+    df: pd.DataFrame,
+    train_mask: pd.Series,
+    calibration_mask: pd.Series,
+) -> dict[str, object]:
+    """Summarize development overlap without reading final-period rows."""
+
+    result: dict[str, object] = {
+        "computed_without_target_labels": True,
+        "final_partition_status": "SEALED_UNTIL_FINAL_TEST_ACCESS",
+        "final_partition_rows_or_identities_examined": False,
+    }
+    for entity, column in [("provider", "provider_id"), ("patient", "patient_id")]:
+        if column not in df.columns:
+            result[f"{entity}_column_available"] = 0
+            continue
+        train = set(df.loc[train_mask, column].astype(str))
+        calibration = set(df.loc[calibration_mask, column].astype(str))
+        result.update(
+            {
+                f"{entity}_column_available": 1,
+                f"train_{entity}s": len(train),
+                f"calibration_{entity}s": len(calibration),
+                f"train_calibration_{entity}_overlap": len(
+                    train & calibration
+                ),
+                f"calibration_{entity}_seen_in_train_fraction": (
+                    len(train & calibration) / len(calibration)
+                    if calibration
+                    else 0.0
                 ),
             }
         )
@@ -2621,6 +2989,167 @@ def _evaluation_code_hashes() -> dict[str, str]:
     # or post-freeze evaluator can dispatch through.
     paths = sorted(module_dir.glob("*.py"))
     return {path.name: _sha256(path) for path in paths}
+
+
+def _copy_feature_contract_artifacts(
+    source_dir: Path,
+    output_dir: Path,
+) -> dict[str, str]:
+    required = {
+        "final_feature_contract_sha256": "final_feature_contract_audit.json",
+        "model_categorical_value_provenance_sha256": (
+            "model_categorical_value_provenance.csv"
+        ),
+        "clean_vs_injected_categorical_vocabulary_sha256": (
+            "clean_vs_injected_categorical_vocabulary.csv"
+        ),
+        "fraud_created_model_value_audit_sha256": (
+            "fraud_created_model_value_audit.csv"
+        ),
+        "episode_semantics_remediation_audit_sha256": (
+            "episode_semantics_remediation_audit.csv"
+        ),
+        "episode_semantics_remediation_summary_sha256": (
+            "episode_semantics_remediation_summary.json"
+        ),
+    }
+    hashes: dict[str, str] = {}
+    for fingerprint, name in required.items():
+        source = source_dir / name
+        destination = output_dir / name
+        if not source.is_file():
+            raise FrozenProtocolError(
+                f"Required feature-contract artifact is missing: {source}"
+            )
+        if source.resolve() != destination.resolve():
+            shutil.copy2(source, destination)
+        hashes[fingerprint] = _sha256(destination)
+    return hashes
+
+
+def _write_fitted_transformed_feature_audit(
+    model: object,
+    raw_feature_names: list[str],
+    output_dir: Path,
+) -> dict[str, str]:
+    """Fail before final access if fitted design names expose fraud semantics."""
+
+    if not hasattr(model, "named_steps") or "preprocess" not in model.named_steps:
+        raise FrozenProtocolError(
+            "The selected fitted model does not expose its preprocessing step."
+        )
+    try:
+        transformed_names = [
+            str(value)
+            for value in model.named_steps["preprocess"].get_feature_names_out()
+        ]
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise FrozenProtocolError(
+            "The fitted preprocessing output names cannot be recovered exactly."
+        ) from exc
+    if not transformed_names or len(transformed_names) != len(set(transformed_names)):
+        raise FrozenProtocolError(
+            "Fitted transformed feature names must be non-empty and unique."
+        )
+
+    semantic_terms = {
+        "fraud",
+        "duplicate",
+        "near_duplicate",
+        "phantom",
+        "collusion",
+        "upcoding",
+        "unbundling",
+        "overprescribing",
+        "excessive_testing",
+        "injected",
+        "injection",
+        "mutation",
+        "label",
+        "target",
+        "before",
+        "after",
+        "delta",
+        "rule",
+        "simulator",
+        *CANONICAL_FRAUD_MECHANISMS,
+        *(
+            subtype
+            for values in CANONICAL_FRAUD_SUBTYPES_BY_MECHANISM.values()
+            for subtype in values
+        ),
+        "phantom_short_episode",
+        "adjacent_month_duplicate_episode",
+    }
+    normalized_terms = {
+        _normalized_semantic_name(value) for value in semantic_terms
+    }
+    broad_scan = scan_feature_columns(
+        pd.DataFrame({name: pd.Series([0.0]) for name in transformed_names}),
+        allow_group_ids=True,
+    )
+    broad_blocked = set(broad_scan.blocked_columns)
+    rows: list[dict[str, object]] = []
+    for position, name in enumerate(transformed_names):
+        normalized = _normalized_semantic_name(name)
+        exact_matches = sorted(
+            term
+            for term in normalized_terms
+            if term
+            and re.search(
+                rf"(?:^|_){re.escape(term)}(?:_|$)",
+                normalized,
+            )
+        )
+        blocked = name in broad_blocked or bool(exact_matches)
+        rows.append(
+            {
+                "position": position,
+                "transformed_feature_name": name,
+                "normalized_feature_name": normalized,
+                "semantic_vocabulary_matches": "|".join(exact_matches),
+                "field_or_value_leakage_scan_status": (
+                    "BLOCKED" if blocked else "PASS"
+                ),
+                "final_disposition": "BLOCK_RUN" if blocked else "MODEL_VISIBLE",
+            }
+        )
+    audit = pd.DataFrame(rows)
+    blocked_rows = audit[
+        audit["field_or_value_leakage_scan_status"].eq("BLOCKED")
+    ]
+    audit_path = output_dir / "fitted_transformed_feature_audit.csv"
+    audit.to_csv(audit_path, index=False, encoding="utf-8-sig")
+    contract = {
+        "schema_version": "fitted-transformed-feature-contract-v1",
+        "status": "PASS" if blocked_rows.empty else "FAIL",
+        "source": "fitted_preprocessor.get_feature_names_out",
+        "raw_feature_count": len(raw_feature_names),
+        "raw_feature_names": list(raw_feature_names),
+        "transformed_feature_count": len(transformed_names),
+        "blocked_transformed_feature_count": int(len(blocked_rows)),
+        "blocked_transformed_feature_names": blocked_rows[
+            "transformed_feature_name"
+        ].astype(str).tolist(),
+        "audit_csv_sha256": _sha256(audit_path),
+        "post_run_policy_redesign_permitted": False,
+    }
+    contract_path = output_dir / "fitted_transformed_feature_contract.json"
+    _write_json(contract_path, contract)
+    if contract["status"] != "PASS":
+        raise FrozenProtocolError(
+            "Fitted transformed feature leakage audit failed closed: "
+            + ", ".join(contract["blocked_transformed_feature_names"])
+        )
+    return {
+        "fitted_transformed_feature_audit_sha256": _sha256(audit_path),
+        "fitted_transformed_feature_contract_sha256": _sha256(contract_path),
+    }
+
+
+def _normalized_semantic_name(value: object) -> str:
+    text = unicodedata.normalize("NFKC", str(value)).strip().lower()
+    return re.sub(r"[^0-9a-z]+", "_", text).strip("_")
 
 
 def _sha256(path: Path) -> str:

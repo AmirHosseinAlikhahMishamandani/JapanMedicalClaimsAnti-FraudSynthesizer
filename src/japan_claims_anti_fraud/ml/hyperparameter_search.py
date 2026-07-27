@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 
 from japan_claims_anti_fraud.ml.evaluate import pr_auc, roc_auc
+from japan_claims_anti_fraud.ml.metric_contract import resolve_search_objective
 from japan_claims_anti_fraud.ml.models import get_model, make_tabular_pipeline
 from japan_claims_anti_fraud.ml.topk_optimizer import amount_recovered_at_k, precision_at_k
 
@@ -70,6 +71,8 @@ class SearchResult:
     best_params: dict[str, object]
     best_value: float
     trials: list[dict[str, object]] = field(default_factory=list)
+    metric_name: str = ""
+    metric_unit: str = ""
 
 
 def get_search_space(model_name: str) -> dict[str, list[object]]:
@@ -95,17 +98,53 @@ def run_hyperparameter_search(
     from sklearn.model_selection import ParameterSampler
     from sklearn.model_selection import StratifiedKFold
 
+    objective_resolution = resolve_search_objective(
+        objective,
+        evaluation_scope="hyperparameter_search_inner_validation",
+        originating_config="run_hyperparameter_search.objective",
+    )
     if model_name not in SEARCH_SPACES:
         return SearchResult(
             model_name=model_name,
             best_params={},
             best_value=0.0,
-            trials=[{"trial": 0, "params": {}, "value": None, "skipped_reason": "no_search_space"}],
+            trials=[
+                {
+                    "trial": 0,
+                    "params": {},
+                    "value": None,
+                    objective_resolution.metric_name: None,
+                    "selection_metric": objective_resolution.metric_name,
+                    "selection_metric_unit": objective_resolution.metric_unit,
+                    "requested_objective": objective_resolution.requested_objective,
+                    "skipped_reason": "no_search_space",
+                }
+            ],
+            metric_name=objective_resolution.metric_name,
+            metric_unit=objective_resolution.metric_unit,
         )
     space = get_search_space(model_name)
     sampled = list(ParameterSampler(space, n_iter=max(1, n_trials), random_state=random_seed))
     if X is None or y is None:
-        return SearchResult(model_name=model_name, best_params=sampled[0], best_value=0.0, trials=[{"trial": i, "params": p, "value": None} for i, p in enumerate(sampled)])
+        return SearchResult(
+            model_name=model_name,
+            best_params=sampled[0],
+            best_value=0.0,
+            trials=[
+                {
+                    "trial": i,
+                    "params": p,
+                    "value": None,
+                    objective_resolution.metric_name: None,
+                    "selection_metric": objective_resolution.metric_name,
+                    "selection_metric_unit": objective_resolution.metric_unit,
+                    "requested_objective": objective_resolution.requested_objective,
+                }
+                for i, p in enumerate(sampled)
+            ],
+            metric_name=objective_resolution.metric_name,
+            metric_unit=objective_resolution.metric_unit,
+        )
 
     y_series = pd.Series(y).reset_index(drop=True)
     X_frame = pd.DataFrame(X).reset_index(drop=True)
@@ -133,7 +172,7 @@ def run_hyperparameter_search(
             model.fit(X_frame.loc[train_idx], y_series.loc[train_idx])
             scores = model.predict_proba(X_frame.loc[val_idx])[:, 1]
             value = _objective_value(
-                objective,
+                objective_resolution.search_objective,
                 y_series.loc[val_idx],
                 scores,
                 amount_series.loc[val_idx],
@@ -146,6 +185,10 @@ def run_hyperparameter_search(
                     "inner_fold": fold_id,
                     "params": params,
                     "value": value,
+                    objective_resolution.metric_name: value,
+                    "selection_metric": objective_resolution.metric_name,
+                    "selection_metric_unit": objective_resolution.metric_unit,
+                    "requested_objective": objective_resolution.requested_objective,
                     "train_rows": int(len(train_idx)),
                     "validation_rows": int(len(val_idx)),
                     "outer_test_overlap": int(fold_meta.get("outer_test_overlap", 0)),
@@ -160,16 +203,30 @@ def run_hyperparameter_search(
             best_value = value
             best_params = params
 
-    return SearchResult(model_name=model_name, best_params=best_params, best_value=float(best_value), trials=trials)
+    return SearchResult(
+        model_name=model_name,
+        best_params=best_params,
+        best_value=float(best_value),
+        trials=trials,
+        metric_name=objective_resolution.metric_name,
+        metric_unit=objective_resolution.metric_unit,
+    )
 
 
 def _objective_value(objective: str, y_true, scores, amounts, *, stable_ids=None) -> float:
-    if objective == "maximize_pr_auc":
+    resolution = resolve_search_objective(
+        objective,
+        evaluation_scope="hyperparameter_search_inner_validation",
+        originating_config="run_hyperparameter_search.objective",
+    )
+    if resolution.search_objective == "maximize_pr_auc":
         return pr_auc(y_true, scores)
-    if objective == "maximize_roc_auc":
+    if resolution.search_objective == "maximize_roc_auc":
         return roc_auc(y_true, scores)
-    if objective == "maximize_precision_at_1pct":
+    if resolution.search_objective == "maximize_precision_at_1pct":
         return precision_at_k(y_true, scores, 0.01, stable_ids=stable_ids)
-    if objective == "maximize_amount_recovered_at_1pct":
+    if resolution.search_objective == "maximize_amount_recovered_at_1pct":
         return amount_recovered_at_k(y_true, scores, amounts, 0.01, stable_ids=stable_ids)
-    return pr_auc(y_true, scores)
+    raise AssertionError(
+        f"Unimplemented validated search objective: {resolution.search_objective}"
+    )

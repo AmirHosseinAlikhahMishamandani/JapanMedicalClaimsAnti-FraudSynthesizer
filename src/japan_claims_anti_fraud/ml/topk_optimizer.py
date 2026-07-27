@@ -6,6 +6,29 @@ import numpy as np
 import pandas as pd
 
 
+def exact_top_k_row(
+    frame: pd.DataFrame,
+    k: float,
+    *,
+    context: str,
+) -> pd.Series:
+    """Return exactly one declared review-budget row without nearest fallback."""
+
+    if "k" not in frame.columns:
+        raise ValueError(f"{context} lacks the required k column")
+    numeric = pd.to_numeric(frame["k"], errors="coerce")
+    matches = frame.loc[
+        np.isclose(numeric, float(k), rtol=0.0, atol=1e-12)
+    ]
+    if len(matches) != 1:
+        available = sorted(numeric.dropna().astype(float).unique().tolist())
+        raise ValueError(
+            f"{context} requires exactly one k={float(k):.12g} row; "
+            f"available_k={available!r}; matched_rows={len(matches)}"
+        )
+    return matches.iloc[0]
+
+
 def top_k_indices(
     scores: np.ndarray | pd.Series,
     k: float | int,

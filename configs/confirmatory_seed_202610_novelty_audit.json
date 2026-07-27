@@ -1,0 +1,33 @@
+{
+  "schema_version": "confirmatory-seed-novelty-audit-v1",
+  "audited_at": "2026-07-23T00:00:00+09:00",
+  "candidate_seed": 202610,
+  "equivalent_role_definition": [
+    "scenario.seed",
+    "scenario_seed",
+    "confirmatory scenario identifier"
+  ],
+  "excluded_non_equivalent_roles": [
+    "component generator offsets",
+    "diagnosis/procedure/provider substream seeds",
+    "development fold seeds"
+  ],
+  "local_audit": {
+    "root": ".",
+    "scenario_manifest_count": 72,
+    "equivalent_role_match_count": 0,
+    "status": "PASS"
+  },
+  "public_release_audit": {
+    "release_tag": "jdsa-404d6841-v12-confirmatory-20260723",
+    "release_url": "https://github.com/AmirHosseinAlikhahMishamandani/JapanMedicalClaimsAnti-FraudSynthesizer/releases/tag/jdsa-404d6841-v12-confirmatory-20260723",
+    "archive_name": "jdsa-404d6841-v12-confirmatory-20260723.zip",
+    "archive_sha256": "4357636223d8de61f527064bb0cee377be4041ab5670b2b204c30cad7e3f0193",
+    "receipt_sha256": "a1fee7c5a07c5ef0f1d994c3034763deeff408827049d6d1f633bdc5493072c8",
+    "scenario_manifest_count": 11,
+    "equivalent_role_match_count": 0,
+    "status": "PASS"
+  },
+  "candidate_status": "UNUSED_IN_EQUIVALENT_SCENARIO_OR_MASTER_ROLE",
+  "decision": "USE_SEED_202610"
+}

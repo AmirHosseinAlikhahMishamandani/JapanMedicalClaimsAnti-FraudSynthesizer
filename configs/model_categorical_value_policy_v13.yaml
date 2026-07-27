@@ -1,0 +1,93 @@
+schema_version: "model-categorical-value-policy-v1"
+policy_id: "jdsa-404d6841-v13-categorical-contract"
+default_injected_only_action: "block_run"
+fail_closed: true
+normalization: "NFKC lowercase; non-alphanumeric runs become underscores"
+
+# Composite code signatures can be created by otherwise valid fraud mutations.
+# They remain available in source/audit tables but are never model inputs.
+static_excluded_features:
+  - procedure_signature
+  - drug_signature
+
+sensitive_semantic_terms:
+  - fraud
+  - duplicate
+  - near_duplicate
+  - phantom
+  - collusion
+  - upcoding
+  - unbundling
+  - overprescribing
+  - excessive_testing
+  - injected
+  - injection
+  - mutation
+  - label
+  - target
+  - before
+  - after
+  - delta
+  - rule
+  - simulator
+
+categorical_features:
+  care_setting:
+    source_table: claims
+    source_column: care_setting
+    originating_stage: clean_claim_generation
+    scientific_rationale: "Ordinary claim care setting observable at claim date."
+  claim_type:
+    source_table: claims
+    source_column: claim_type
+    originating_stage: clean_claim_generation
+    scientific_rationale: "Ordinary reimbursement claim type observable at claim date."
+  provider_specialty:
+    source_table: "claims,provider_specialties"
+    source_column: "selected_specialty,specialty"
+    originating_stage: clean_claim_generation
+    scientific_rationale: "Care-delivery specialty with the clean provider-specialty fallback."
+  procedure_signature:
+    source_table: claim_procedures
+    source_column: procedure_code
+    originating_stage: feature_aggregation
+    scientific_rationale: "Composite current-claim code signature retained only for audit reconciliation."
+  drug_signature:
+    source_table: claim_drugs
+    source_column: drug_code
+    originating_stage: feature_aggregation
+    scientific_rationale: "Composite current-claim code signature retained only for audit reconciliation."
+  primary_diagnosis_group:
+    source_table: "claim_diagnoses,claims"
+    source_column: "icd_chapter,icd10_code,primary_diagnosis_code"
+    originating_stage: clean_diagnosis_generation
+    scientific_rationale: "Ordinary ICD chapter or documented clean exact-code fallback."
+  patient_sex:
+    source_table: patients
+    source_column: sex
+    originating_stage: clean_patient_generation
+    scientific_rationale: "Synthetic demographic value observable to the declared benchmark."
+  patient_prefecture:
+    source_table: patients
+    source_column: prefecture
+    originating_stage: clean_patient_generation
+    scientific_rationale: "Synthetic residence prefecture observable to the declared benchmark."
+  provider_type:
+    source_table: providers
+    source_column: provider_type
+    originating_stage: clean_provider_generation
+    scientific_rationale: "De-linked synthetic provider type observable at claim date."
+  provider_prefecture:
+    source_table: providers
+    source_column: prefecture
+    originating_stage: clean_provider_generation
+    scientific_rationale: "De-linked synthetic provider prefecture observable at claim date."
+  episode_type:
+    source_table: episodes
+    source_column: episode_type
+    originating_stage: clean_episode_generation
+    scientific_rationale: "Ordinary clinical episode category; fraud mutation semantics are audit-only."
+
+# An injected-only value can be retained only through a rule listed here before
+# the confirmatory run. No such exception is scientifically required for v13.
+injected_only_allowlist: []

@@ -2,7 +2,7 @@
 
 A reproducible, reference-constrained simulator and evaluation framework for research on synthetic Japanese medical claims and controlled anti-fraud benchmarks.
 
-This repository contains no real claim microdata and no observed provider-level fraud labels. It is not a clinical, payment, enforcement, or provider-ranking system. The v12 workflow is designed to make simulation assumptions, fraud accounting, temporal leakage controls, and evidence limits inspectable. Empirical conclusions require the generated run artifacts; those artifacts are intentionally excluded from source control.
+This repository contains no real claim microdata and no observed provider-level fraud labels. It is not a clinical, payment, enforcement, or provider-ranking system. The v13 correction workflow is designed to make simulation assumptions, fraud accounting, temporal and target-proxy leakage controls, and evidence limits inspectable. Empirical conclusions require the generated run artifacts; those artifacts are intentionally excluded from source control.
 
 ## Scientific scope
 
@@ -19,7 +19,7 @@ The project uses four distinct kinds of evidence:
 
 Every manuscript claim should preserve these distinctions. “Japan-calibrated” in this project means constrained by documented aggregate references and rules; it does not mean that synthetic joint distributions or fraud prevalence have been validated against confidential Japanese claims.
 
-## v12 scientific contract
+## v13 scientific correction contract
 
 The corrected workflow is built around these invariants:
 
@@ -28,11 +28,16 @@ The corrected workflow is built around these invariants:
 - Amount deltas are recomputed from clean and injected counterfactual claim totals and reconciled independently of the label amount.
 - Historical features use strictly earlier dates. Claims on the same date do not update one another’s history.
 - Graph features are derived from prior-only bipartite and projected graphs. PageRank, betweenness, clustering, connected-component identifiers, and component density are calculated graph quantities; the bridge/collusion score remains explicitly described as a heuristic.
-- Within each r12 execution, the final temporal interval is isolated before candidate training. Development nested cross-validation selects the model and hyperparameters; a preceding interval fits calibration and thresholds; the frozen policy is written before one audited post-freeze access. Deterministic versions of the same seeded intervals were examined in earlier diagnostic campaigns, so this is run-scoped isolation, not a campaign-wide never-seen holdout.
-- The five-seed and ten-scenario r12 campaign is therefore diagnostic/supporting evidence. A separate seed-202609 confirmatory scenario is generated only after a committed protocol and pre-access attestation, uses a fresh output root and a one-access ledger, and is never pooled into either historical aggregate. These controls document the committed process; they are not cryptographic proof of human blinding.
+- Fraud-mechanism-specific episode categories are never created in model-visible clinical fields. For hash-valid historical relational tables, source clinical episode semantics are restored from the non-target `fraud_mutation_audit.csv` lineage and clean source rows—not from `fraud_labels` or the evaluation target—before features are built. The private row audit and a public aggregate-only summary are hash-bound through the feature contract, freeze, final-access ledger, readiness gate, and release. Every model-visible categorical value is checked against clean-data provenance and a committed fail-closed policy; the exact fitted transformed names are scanned again after preprocessing.
+- Within each corrected historical execution, the final temporal interval is isolated before candidate training. Development nested cross-validation selects the model and hyperparameters; a preceding interval fits calibration and thresholds; the frozen policy is written before one audited post-freeze access. Before that durable reservation, only aggregate date-boundary/count evidence and an identifier-set hash are written—the exact final indices, identifiers, label summaries, and development-versus-final entity-overlap audit remain sealed. Deterministic versions of the same seeded intervals were examined in earlier diagnostic campaigns, so this is run-scoped isolation, not a campaign-wide never-seen holdout.
+- The corrected five-seed and ten-scenario historical campaign is diagnostic/supporting evidence because those final periods were accessed previously. A separate seed-202611 confirmatory scenario is generated only after the v13 protocol and evaluation-affecting code are committed, uses a fresh output root and a one-access ledger, and is never pooled into either historical aggregate. These controls document the committed process; they are not cryptographic proof of human blinding.
+- The first v13 attempt, seed 202610, failed closed during the fitted transformed-name audit because the legitimate prior-only graph ratio `shared_patient_cluster_score` reused a canonical fraud-subtype name. It failed before calibration, policy freeze, or final-test reservation; its failed record is preserved and the seed is never reused. The graph ratio now has the neutral observable definition `max_projected_edge_weight_per_provider_degree_prior`, and the newly committed seed-202611 protocol is the only candidate for principal confirmatory evidence.
+- The model-selection objective resolves exactly to `fraud_amount_recovered_at_1pct` in JPY. Missing or mismatched selection, trial, or ablation metrics raise an error; there is no PR-AUC fallback.
+- PR AUC is the non-interpolated average precision returned by `sklearn.metrics.average_precision_score`. The withdrawn v12 reports used a legacy trapezoidal precision–recall integral, so those reported values are retained only as noncomparable audit fields. For the direct overall correction comparison, average precision is recomputed from both versions' calibrated score files under the common v13 definition; mechanism and ablation PR-derived deltas without equivalent score evidence remain withheld and are not attributed to leakage removal.
+- The prior seed-202609 analysis and v12 release are superseded for current evidence because a fraud-created `episode_type` category entered the model matrix. They remain preserved only as transparent historical audit records.
 - The primary estimand permits recurring providers across time but excludes raw entity IDs from predictors; provider and patient overlap is measured without target labels and is not used for model selection.
 - Ties in claim ranking are resolved with stable claim IDs.
-- Generalization challenges and feature ablations are development-only. They do not influence the r12 final evaluation within the isolated execution.
+- Generalization challenges and feature ablations are development-only. They do not influence the corrected final evaluation within the isolated execution.
 - Multi-seed summaries require five independent, complete generation-and-model runs. Model bootstrap resampling is not a substitute for generation seeds.
 - Failed or partial stages are retained as auditable failures and are not silently treated as completed results.
 
@@ -295,7 +300,7 @@ Graph features use the prior patient-provider bipartite graph and lagged project
 7. Serialize the model, calibrator, feature list, selected parameters, thresholds, code hashes, split hashes, and comparator specification into `frozen_policy.json` and related frozen artifacts.
 8. Open the final-test vault once and evaluate the frozen selected model plus the predeclared frozen simple comparator and amount-blind diagnostic; no candidate selection occurs on this interval.
 
-The checked-in manuscript config uses `provider_guard_mode: identity_feature_exclusion` and leaves `cv.group_col` blank. This estimates future claims from the observed mix of recurring and new providers. Raw claim, patient, provider, episode, and mutation identifiers are excluded from model predictors; the frozen feature artifact records the guard result. Provider and patient overlap counts/fractions are computed without target labels, written to `split_manifest.json` and `entity_overlap_audit.csv`, and never used for model selection. This primary protocol is not provider-disjoint. The optional `drop_overlap` mode targets previously unseen providers and fails rather than relaxing the guard when recurring providers leave inadequate rows or class support.
+The checked-in manuscript config uses `provider_guard_mode: identity_feature_exclusion` and leaves `cv.group_col` blank. This estimates future claims from the observed mix of recurring and new providers. Raw claim, patient, provider, episode, and mutation identifiers are excluded from model predictors; the frozen feature artifact records the guard result. Provider and patient overlap counts/fractions are computed without target labels and never used for model selection. Before final-access reservation, `split_manifest.json` records development-only overlap plus a `SEALED` final-overlap status; only after durable reservation does `entity_overlap_audit.csv` record full development-versus-final overlap. This primary protocol is not provider-disjoint. The optional `drop_overlap` mode is rejected for this confirmatory design because excluding recurring providers would require transductive access to sealed final identities.
 
 Model candidates in the checked-in manuscript profile are DummyClassifier, LogisticRegression, RandomForest, ExtraTrees, HistGradientBoosting, IsolationForest, XGBoost, LightGBM, and CatBoost. With `optional_model_policy: fail`, a missing configured backend fails the manuscript run rather than silently changing the comparison set.
 
@@ -361,21 +366,23 @@ The comparator function alone does not inject fraud or train models. The `margin
 
 ## Independent seeds, sensitivity runs, and aggregation
 
-`japan_claims_anti_fraud.experiments.revision_orchestrator` provides atomic stage publication, SHA-256 checkpoints, resume validation, failure retention, isolated scenario directories, and a free-disk guard. `primary_seed_scenarios()` declares five 50,000-patient/150,000-episode scenarios with seeds 202604–202608. `sensitivity_scenarios()` declares the 1%, 5%, and harder-composition scenarios. `confirmatory_scenario()` separately declares seed 202609 as precommitted confirmatory evidence; it is never added to the five-seed aggregate.
+`japan_claims_anti_fraud.experiments.revision_orchestrator` provides atomic stage publication, SHA-256 checkpoints, resume validation, failure retention, isolated scenario directories, and a free-disk guard. `primary_seed_scenarios()` declares five 50,000-patient/150,000-episode scenarios with seeds 202604–202608. `sensitivity_scenarios()` declares the 1%, 5%, and harder-composition scenarios. `confirmatory_scenario()` separately declares seed 202611 as precommitted confirmatory evidence; it is never added to either historical aggregate.
 
 The executable revision runner wires generation, feature construction, frozen modeling, report rendering, and manuscript readiness into those APIs. It runs the five primary seeds, 1% and 5% rate sensitivities, the harder composition, the legacy-compatible diagnostic, and the clinically stratified provider-permutation comparator by default. Legacy API and scenario names containing `marginal` are retained for execution provenance; the comparator is not an independently sampled marginal generator:
 
 ```bash
 python scripts/run_revision_experiments.py \
-  --output-root outputs/revision_runs/jdsa-404d6841-v12-20260716
+  --output-root outputs/revision_runs/jdsa-404d6841-v13-corrected-historical-20260723 \
+  --reuse-generation-root outputs/revision_runs/jdsa-404d6841-v12-20260720-r12
 ```
 
-Resume is enabled by default and validates hashes before reusing a completed stage. To run or resume one named scenario only:
+The v13 correction command verifies every declared historical generation-stage hash, clone-copies only those relational generation artifacts, and rebuilds features, categorical provenance, model selection, calibration, thresholds, diagnostic final evaluation, reporting, readiness, and aggregates. It does not reuse any historical feature or model artifact. Resume is enabled by default and validates hashes before reusing a completed corrected stage. To run or resume one named scenario only:
 
 ```bash
 python scripts/run_revision_experiments.py \
-  --output-root outputs/revision_runs/jdsa-404d6841-v12-20260716 \
-  --scenario primary_seed_202604
+  --output-root outputs/revision_runs/jdsa-404d6841-v13-corrected-historical-20260723 \
+  --scenario primary_seed_202604 \
+  --reuse-generation-root outputs/revision_runs/jdsa-404d6841-v12-20260720-r12
 ```
 
 Available scenario IDs are written to `orchestration_plan.json`. Use `--no-resume` only with a new output root; the orchestrator refuses to overwrite existing uncheckpointed stage outputs. The runner records that the 500,000/1,000,000 constructor-default scale is not run by this script.
@@ -384,8 +391,8 @@ The confirmatory scenario is opt-in and fail-closed. Its protocol fixes the scen
 
 ```bash
 python scripts/run_revision_experiments.py \
-  --output-root outputs/revision_runs/jdsa-404d6841-confirmatory-202609 \
-  --scenario confirmatory_seed_202609 \
+  --output-root outputs/revision_runs/jdsa-404d6841-v13-confirmatory-202611-20260724 \
+  --scenario confirmatory_seed_202611 \
   --no-resume
 ```
 
@@ -393,17 +400,159 @@ Do not inspect that root until the scenario command completes. The model-stage v
 
 The checked-in runner requires at least 25 GiB free before generation, 10 GiB before feature construction and modeling, and 1 GiB before report/readiness stages. These are pre-stage safety floors, not estimates of actual disk use.
 
-After all five primary scenarios report `COMPLETE`, the runner automatically invokes the fail-closed aggregator and writes `aggregate_primary/`. If scenarios were produced through another driver and that directory does not yet exist, invoke the same aggregation once with:
+After all five primary scenarios report `COMPLETE`, the runner automatically invokes the fail-closed five-seed aggregator and writes `aggregate_primary/`. After all ten corrected historical scenarios report `COMPLETE`, the reuse workflow also writes `aggregate_corrected_historical/`, including an old-versus-corrected leakage audit. If primary scenarios were produced through another driver and `aggregate_primary/` does not yet exist, invoke the same aggregation once with:
 
 ```python
 from japan_claims_anti_fraud.experiments.aggregate_revision import aggregate_primary_seed_results
 
-root = "outputs/revision_runs/jdsa-404d6841-v12-20260716"
+root = "outputs/revision_runs/jdsa-404d6841-v13-corrected-historical-20260723"
 scenario_dirs = [f"{root}/primary_seed_{seed}" for seed in range(202604, 202609)]
 aggregate_primary_seed_results(scenario_dirs, f"{root}/aggregate_primary")
 ```
 
 The aggregator writes per-seed values, mean, sample standard deviation, minimum, maximum, median, per-mechanism summaries, exclusions, and hashes. It raises instead of publishing a `COMPLETE` manifest when a required seed, readiness pass, final-test access record, or input artifact is missing.
+
+## Executable v13 reporting, QA, and package workflow
+
+Run this sequence only after the corrected historical campaign and the isolated seed-202611 confirmatory run both report `COMPLETE`. The paths below are the canonical v13 layout; change the dated run roots together if a new immutable run ID is declared. The complete-asset assembler requires a new, absent `jdsa_manuscript_v13_final/` directory and refuses accidental overwrite.
+
+```bash
+V13_HISTORICAL_ROOT=outputs/revision_runs/jdsa-404d6841-v13-corrected-historical-20260723
+V13_CONFIRMATORY_ROOT=outputs/revision_runs/jdsa-404d6841-v13-confirmatory-202611-20260724
+V13_CONFIRMATORY_EXPORT="$V13_CONFIRMATORY_ROOT/confirmatory_public_evidence"
+V13_HISTORICAL_ASSETS=revision_work/v13/corrected_historical_assets
+V13_HISTORICAL_MANIFEST="$V13_HISTORICAL_ROOT/manuscript_assets/manuscript_asset_manifest.json"
+V13_OVERLAY_ASSETS=revision_work/v13/v13_overlay_assets
+V13_MANUSCRIPT_DIR=jdsa_manuscript_v13_final
+V13_COMPLETE_MANIFEST="$V13_MANUSCRIPT_DIR/v13_complete_asset_manifest.json"
+V13_RESPONSE_DIR=revision_response_v13
+V13_QA_DIR=revision_work/v13_submission_qa
+V13_TEST_EVIDENCE="$V13_QA_DIR/v13_submission_test_evidence.json"
+V13_PROVENANCE_POLICY=revision_work/v13_provenance_policy.json
+V13_PUBLISHED_RELEASE_SPEC=revision_work/v13_published_release_spec.json
+V13_VISUAL_ATTESTATION=revision_work/v13_visual_inspection_attestation.json
+V13_PACKAGE_SPEC=revision_work/v13_submission_package_spec.json
+V13_SUBMISSION_DIR=submission_ready_v13
+V13_BUILD_RECEIPT="${V13_SUBMISSION_DIR}_BUILD_RECEIPT.json"
+```
+
+Export only the manifest-bound aggregate confirmatory evidence:
+
+```bash
+python scripts/export_confirmatory_evidence.py \
+  --output-root "$V13_CONFIRMATORY_ROOT" \
+  --destination "$V13_CONFIRMATORY_EXPORT"
+```
+
+Regenerate the corrected historical 8-figure/8-table base, then generate the v13 confirmatory and corrected-explainability overlay:
+
+```bash
+python scripts/generate_v12_manuscript_assets.py \
+  --project-root . \
+  --output-root "$V13_HISTORICAL_ROOT" \
+  --manuscript-dir "$V13_HISTORICAL_ASSETS" \
+  --manifest-path "$V13_HISTORICAL_MANIFEST" \
+  --allow-incomplete-supporting-evidence
+
+python scripts/generate_v13_manuscript_assets.py \
+  --project-root . \
+  --historical-aggregate-dir "$V13_HISTORICAL_ROOT/aggregate_corrected_historical" \
+  --primary-diagnostic-scenario-dir "$V13_HISTORICAL_ROOT/primary_seed_202604" \
+  --confirmatory-evidence-dir "$V13_CONFIRMATORY_EXPORT" \
+  --confirmatory-scenario-dir "$V13_CONFIRMATORY_ROOT/confirmatory_seed_202611" \
+  --output-dir "$V13_OVERLAY_ASSETS"
+```
+
+Assemble the exact canonical Figure 1–8 and Table 1–8 set. This step retains corrected historical Figures 1, 3, and 6 and Tables 1, 2, 3, 6, and 7; it overlays confirmatory or corrected Figure 2, 4, 5, 7, and 8 and Table 4, 5, and 8. It rejects missing provenance, non-reproducible plotting entry points, and stale revision semantics anywhere in the staged output.
+
+```bash
+python scripts/assemble_v13_complete_manuscript_assets.py \
+  --project-root . \
+  --historical-run-root "$V13_HISTORICAL_ROOT" \
+  --historical-asset-dir "$V13_HISTORICAL_ASSETS" \
+  --historical-manifest "$V13_HISTORICAL_MANIFEST" \
+  --v13-overlay-dir "$V13_OVERLAY_ASSETS" \
+  --output-dir "$V13_MANUSCRIPT_DIR"
+
+python - "$V13_COMPLETE_MANIFEST" <<'PY'
+import json
+import sys
+
+manifest = json.load(open(sys.argv[1], encoding="utf-8"))
+assert manifest["validation_status"] == "PASS"
+assert manifest["figure_ids"] == [
+    "Fig1_pipeline_flow",
+    "Fig2_model_comparison",
+    "Fig3_top1pct_amount",
+    "Fig4_feature_importance",
+    "Fig5_permutation_importance",
+    "Fig6_topk_recovery_curve",
+    "Fig7_calibration_curve",
+    "Fig8_ablation",
+]
+assert manifest["table_ids"] == [
+    "Table1_fraud_accounting",
+    "Table2_scale_runtime_multiseed",
+    "Table3_quantitative_validation",
+    "Table4_temporal_model_evaluation",
+    "Table5_operational_thresholds",
+    "Table6_mechanism_challenge",
+    "Table7_sensitivity_comparator",
+    "Table8_temporal_ablation",
+]
+assert set(manifest["regeneration_map"]) == {
+    *manifest["figure_ids"],
+    *manifest["table_ids"],
+}
+PY
+```
+
+After the clean manuscript, marked manuscript, reviewer response, provenance policy, published-release specification, and exact page-hash visual attestation exist, collect the fixed test profile and run prepackage QA:
+
+```bash
+python scripts/validate_v13_submission.py \
+  --project-root . \
+  --manuscript-dir "$V13_MANUSCRIPT_DIR" \
+  --response-dir "$V13_RESPONSE_DIR" \
+  --output-dir "$V13_QA_DIR" \
+  --collect-test-evidence
+
+python scripts/validate_v13_submission.py \
+  --project-root . \
+  --manuscript-dir "$V13_MANUSCRIPT_DIR" \
+  --response-dir "$V13_RESPONSE_DIR" \
+  --asset-root "$V13_MANUSCRIPT_DIR" \
+  --asset-manifest "$V13_COMPLETE_MANIFEST" \
+  --test-evidence "$V13_TEST_EVIDENCE" \
+  --provenance-policy "$V13_PROVENANCE_POLICY" \
+  --release-spec "$V13_PUBLISHED_RELEASE_SPEC" \
+  --visual-attestation "$V13_VISUAL_ATTESTATION" \
+  --output-dir "$V13_QA_DIR"
+```
+
+The visual attestation must be created from inspection of every exact rendered page hash; the validator does not infer human visual inspection. Build and independently verify the deterministic journal package only after prepackage QA reports `PASS`:
+
+```bash
+python scripts/build_v13_submission_package.py build \
+  --spec "$V13_PACKAGE_SPEC" \
+  --output-dir "$V13_SUBMISSION_DIR"
+
+python scripts/build_v13_submission_package.py verify \
+  --output-dir "$V13_SUBMISSION_DIR"
+```
+
+Finally, bind post-package QA to the installed eight-file package and its canonical sibling double-build receipt:
+
+```bash
+python scripts/validate_v13_submission.py \
+  --project-root . \
+  --submission-dir "$V13_SUBMISSION_DIR" \
+  --build-receipt "$V13_BUILD_RECEIPT" \
+  --output-dir "$V13_QA_DIR" \
+  --verify-package
+```
+
+Every command is fail-closed. A nonzero exit stops the workflow; do not package or upload around a failed export, asset, visual-inspection, provenance, release, build, or post-package gate.
 
 ## Testing and quality checks
 
@@ -413,17 +562,19 @@ Run the complete suite:
 python -m pytest
 ```
 
-The public tree intentionally excludes redistribution-unresolved reference
-masters. In a clean checkout, pytest reports the source-only suite and marks
-reference-dependent integration tests as `requires_reference_data` skips.
-After a locally acquired reference bundle has been provenance- and
-rights-cleared and restored under `data/`, the same command runs all 420 tests.
+The public tree intentionally excludes rights-unresolved reference masters.
+When the sentinels declared in `tests/conftest.py` are absent, collected tests
+marked `requires_reference_data` are skipped; source-only tests still run. A
+locally acquired, rights-cleared bundle may enable those tests only after its
+source, version, acquisition, rights, and checksums have been verified. Report
+collected, passed, skipped, and failed counts from the exact JUnit/test log for
+that environment; do not infer clean-checkout results from a provisioned run.
 See [Data sources and rights](docs/DATA_SOURCES_AND_RIGHTS.md).
 
-Run the v12-focused tests:
+Run the revision-focused tests:
 
 ```bash
-python -m pytest -q tests/test_v12_*.py
+python -m pytest -q tests/test_v12_*.py tests/test_v13_*.py
 ```
 
 Run the standard-library quality runner:
@@ -456,14 +607,22 @@ Generated artifacts belong under `outputs/` or an isolated revision-run director
 
 The submission companion uses a stricter positive allowlist for code, public-safe documentation, historical aggregate diagnostics, sanitized provenance, and the independently validated confirmatory export:
 
+The designated v13 evidence tag is
+[`jdsa-404d6841-v13-confirmatory-202611-20260724`](https://github.com/AmirHosseinAlikhahMishamandani/JapanMedicalClaimsAnti-FraudSynthesizer/releases/tag/jdsa-404d6841-v13-confirmatory-202611-20260724).
+Publication is complete only after that public asset and its receipt verify; the
+preserved v12 release is superseded for current manuscript evidence. A
+canonical URL by itself is a designation, not proof that the release or either
+of its two required assets has been published.
+
 ```bash
 python scripts/build_submission_release.py \
-  --historical-output-root outputs/revision_runs/jdsa-404d6841-v12-20260720-r12 \
-  --confirmatory-output-root outputs/revision_runs/jdsa-404d6841-confirmatory-202609-20260723 \
-  --confirmatory-evidence-dir outputs/revision_runs/jdsa-404d6841-confirmatory-202609-20260723/confirmatory_public_evidence \
-  --release-dir revision_release/jdsa-confirmatory-public \
-  --release-zip revision_release/jdsa-confirmatory-public.zip \
-  --release-id jdsa-confirmatory-public
+  --historical-output-root outputs/revision_runs/jdsa-404d6841-v13-corrected-historical-20260723 \
+  --confirmatory-output-root outputs/revision_runs/jdsa-404d6841-v13-confirmatory-202611-20260724 \
+  --confirmatory-evidence-dir outputs/revision_runs/jdsa-404d6841-v13-confirmatory-202611-20260724/confirmatory_public_evidence \
+  --release-dir revision_release/jdsa-404d6841-v13-confirmatory-202611-20260724 \
+  --release-zip revision_release/jdsa-404d6841-v13-confirmatory-202611-20260724.zip \
+  --release-id jdsa-404d6841-v13-confirmatory-202611-20260724 \
+  --protocol-commit 12ab002eb45c2f4951742c3edf7bdc09243effb4
 ```
 
 That builder rejects unexpected files in the confirmatory export and excludes manuscript/article text, the reviewer response, row-level synthetic data, scores, predictions, fold assignments, identifiers, real claims, and rights-unresolved third-party reference tables.
@@ -471,51 +630,27 @@ That builder rejects unexpected files in the confirmatory export and excludes ma
 Validate the aggregate-only archive and its adjacent receipt with:
 
 ```bash
-python scripts/check_release_zip.py revision_release/jdsa-confirmatory-public.zip \
+python scripts/check_release_zip.py revision_release/jdsa-404d6841-v13-confirmatory-202611-20260724.zip \
   --aggregate-only \
-  --receipt revision_release/jdsa-confirmatory-public.zip.receipt.json \
+  --receipt revision_release/jdsa-404d6841-v13-confirmatory-202611-20260724.zip.receipt.json \
   --require-double-build
-```
-
-```python
-from pathlib import Path
-from japan_claims_anti_fraud.release_builder import (
-    ReleaseItem,
-    build_revision_release,
-    validate_release_archive,
-)
-
-items = [
-    ReleaseItem(Path("README.md"), "code/README.md"),
-    ReleaseItem(Path("LICENSE"), "code/LICENSE"),
-    ReleaseItem(Path("pyproject.toml"), "code/pyproject.toml"),
-    ReleaseItem(Path("requirements.txt"), "code/requirements.txt"),
-    ReleaseItem(Path("requirements-dev.txt"), "code/requirements-dev.txt"),
-    ReleaseItem(Path("src"), "code/src"),
-    ReleaseItem(Path("configs"), "code/configs"),
-    ReleaseItem(Path("scripts"), "code/scripts"),
-    ReleaseItem(Path("tests"), "code/tests"),
-]
-
-manifest = build_revision_release(
-    "revision_release/jclaims-v12",
-    "revision_release/jclaims-v12.zip",
-    items,
-    release_id="jclaims-v12",
-    metadata={"real_claim_microdata_included": False},
-)
-validate_release_archive("revision_release/jclaims-v12.zip")
-```
-
-Apply the independent embedded-archive hygiene check as a second control when no external receipt is being created:
-
-```bash
-python scripts/check_release_zip.py revision_release/jclaims-v12.zip --archive-only
 ```
 
 Automated filename/path checks do not inspect scientific validity, licensing, secrets, or confidential content. A human must review the allowlist and final archive contents before public release.
 
-The conservative builder rejects `data/`, `outputs/`, and core generated patient/claim-table filenames. The example is therefore a code/config/test package, not a standalone data bundle. Reproduction starts from the recorded code commit and may obtain only public reference assets whose exact source, version, acquisition terms, and redistribution rights have been cleared, with recorded checksums verified locally. [Data sources and rights](docs/DATA_SOURCES_AND_RIGHTS.md) records the present gaps; acquisition and redistribution remain blocked where those fields are unresolved. Reference masters or selected aggregate result tables require a separately reviewed release policy, provenance/licensing check, and safe destination names.
+The public companion contains code, configurations, aggregate evidence,
+sanitized provenance, hashes, and verification tooling. Tests remain in the
+audited public repository commit but are not duplicated inside the release ZIP.
+The release ZIP excludes real
+claims, row-level synthetic records, scores, predictions, identifiers, fold
+assignments, manuscript and response files, and rights-unresolved third-party
+references. Full local regeneration therefore requires separately acquired
+reference assets with exact source, version, acquisition, rights, and checksum
+records. The companion is not a standalone dataset and does not establish
+external validity, deployment utility, or a formal privacy guarantee. [Data
+sources and rights](docs/DATA_SOURCES_AND_RIGHTS.md) records the present gaps;
+acquisition and redistribution remain blocked where those fields are
+unresolved.
 
 ## Repository hygiene
 

@@ -39,7 +39,7 @@ class MLConfig(SerializableConfig):
     outer_folds: int = 5
     inner_folds: int = 3
     inner_trials: int = 10
-    cv_objective: str = "amount_recovered_at_1pct"
+    cv_objective: str = "fraud_amount_recovered_at_1pct"
     optional_model_policy: str = "skip_with_warning"
     experiment_mode: str = "smoke"
     minimum_dataset_claims: int = 0
