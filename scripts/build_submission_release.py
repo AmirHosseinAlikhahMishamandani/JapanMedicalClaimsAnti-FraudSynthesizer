@@ -158,6 +158,12 @@ PUBLIC_MODEL_FILES = (
     "fitted_transformed_feature_audit.csv",
     "fitted_transformed_feature_contract.json",
 )
+PUBLIC_PRIMARY_RECONCILIATION_FILES = (
+    "fraud_injection_plan.csv",
+    "fraud_mechanism_reconciliation.csv",
+    "fraud_subtype_reconciliation.csv",
+    "fraud_prevalence_reconciliation.json",
+)
 POST_EXECUTION_ALLOWED_CHANGED_PATHS = (
     "README.md",
     "docs/ARCHITECTURE_AND_ML_PROCESS.md",
@@ -638,6 +644,21 @@ def _release_items(
                     f"historical_corrected/scenarios/{scenario_id}/model/{name}",
                 )
             )
+        if scenario_id == "primary_seed_202604":
+            reconciliation_root = (
+                scenario / "generate" / "fraud_injected"
+            )
+            for name in PUBLIC_PRIMARY_RECONCILIATION_FILES:
+                source = reconciliation_root / name
+                if not source.is_file():
+                    raise FileNotFoundError(source)
+                items.append(
+                    ReleaseItem(
+                        source,
+                        "historical_corrected/scenarios/"
+                        f"{scenario_id}/generation_reconciliation/{name}",
+                    )
+                )
     confirmatory_scenario = confirmatory / CONFIRMATORY_SCENARIO
     for source, archive_path in [
         (
@@ -1652,6 +1673,150 @@ def _validate_confirmatory_export_against_run(
         shutil.rmtree(regeneration_workspace, ignore_errors=True)
 
 
+def _validate_public_primary_reconciliation(scenario: Path) -> None:
+    """Validate the aggregate-only fraud accounting exported for review."""
+
+    root = scenario / "generate" / "fraud_injected"
+    frames = {
+        name: pd.read_csv(root / name)
+        for name in PUBLIC_PRIMARY_RECONCILIATION_FILES
+        if name.endswith(".csv")
+    }
+    required_columns = {
+        "fraud_injection_plan.csv": {
+            "fraud_mechanism",
+            "requested_count",
+            "eligible_count",
+            "planned_count",
+            "skipped_count",
+            "attempted_mutation_count",
+            "successful_mutation_event_count",
+            "failed_mutation_count",
+            "inserted_claim_count",
+            "actual_unique_claim_count",
+            "actual_unique_patient_count",
+            "actual_unique_provider_count",
+            "actual_label_count",
+            "independently_recomputed_delta_yen",
+            "reconciliation_status",
+        },
+        "fraud_mechanism_reconciliation.csv": {
+            "fraud_mechanism",
+            "configured_subtypes",
+            "requested_count",
+            "eligible_count",
+            "planned_count",
+            "skipped_count",
+            "attempted_mutation_count",
+            "successful_mutation_event_count",
+            "failed_mutation_count",
+            "inserted_claim_count",
+            "unique_affected_claim_count",
+            "unique_affected_patient_count",
+            "unique_affected_provider_count",
+            "final_label_row_count",
+            "independently_recomputed_delta_yen",
+            "reconciliation_status",
+        },
+        "fraud_subtype_reconciliation.csv": {
+            "fraud_mechanism",
+            "fraud_subtype",
+            "requested_count",
+            "eligible_count",
+            "eligible_count_scope",
+            "planned_count",
+            "skipped_count",
+            "attempted_mutation_count",
+            "successful_mutation_event_count",
+            "failed_mutation_count",
+            "inserted_claim_count",
+            "unique_affected_claim_count",
+            "unique_affected_patient_count",
+            "unique_affected_provider_count",
+            "final_label_row_count",
+            "independently_recomputed_delta_yen",
+            "reconciliation_status",
+        },
+    }
+    prohibited_columns = {
+        "claim_id",
+        "patient_id",
+        "provider_id",
+        "episode_id",
+        "score",
+        "prediction",
+        "fold_assignment",
+    }
+    expected_rows = {
+        "fraud_injection_plan.csv": 9,
+        "fraud_mechanism_reconciliation.csv": 9,
+        "fraud_subtype_reconciliation.csv": 15,
+    }
+    for name, frame in frames.items():
+        missing = required_columns[name] - set(frame.columns)
+        if missing:
+            raise ValueError(
+                f"{name} lacks required reconciliation columns: "
+                f"{sorted(missing)}."
+            )
+        if prohibited_columns & set(frame.columns):
+            raise ValueError(
+                f"{name} contains row-level or model-output columns."
+            )
+        if len(frame) != expected_rows[name]:
+            raise ValueError(
+                f"{name} has {len(frame)} rows; expected "
+                f"{expected_rows[name]}."
+            )
+        if not frame["reconciliation_status"].eq("PASS").all():
+            raise ValueError(f"{name} contains a non-PASS reconciliation.")
+
+    mechanism = frames["fraud_mechanism_reconciliation.csv"]
+    subtype = frames["fraud_subtype_reconciliation.csv"]
+    if (
+        mechanism["fraud_mechanism"].nunique() != len(mechanism)
+        or subtype[["fraud_mechanism", "fraud_subtype"]]
+        .duplicated()
+        .any()
+    ):
+        raise ValueError(
+            "Public fraud reconciliation has duplicate mechanism/subtype rows."
+        )
+
+    prevalence = _read_json(
+        root / "fraud_prevalence_reconciliation.json"
+    )
+    required_prevalence_keys = {
+        "requested_mutation_event_count",
+        "requested_mutation_event_denominator",
+        "requested_mutation_event_rate",
+        "planned_mutation_event_count",
+        "successful_mutation_event_count",
+        "unique_affected_clean_claim_count",
+        "inserted_claim_count",
+        "clean_claim_count",
+        "final_claim_count",
+        "final_unique_labeled_claim_count",
+        "final_unique_labeled_claim_prevalence",
+        "label_row_count",
+        "label_row_rate",
+        "affected_provider_count",
+        "final_provider_count",
+        "by_mechanism",
+    }
+    missing = required_prevalence_keys - set(prevalence)
+    if missing:
+        raise ValueError(
+            "fraud_prevalence_reconciliation.json lacks required fields: "
+            f"{sorted(missing)}."
+        )
+    by_mechanism = prevalence.get("by_mechanism")
+    if not isinstance(by_mechanism, list) or len(by_mechanism) != 9:
+        raise ValueError(
+            "Public prevalence reconciliation must contain nine mechanisms."
+        )
+
+
 def _validate_corrected_historical_scenarios(
     root: Path,
     *,
@@ -1686,6 +1851,7 @@ def _validate_corrected_historical_scenarios(
         corrected_manifest,
         root / "aggregate_corrected_historical",
     )
+    _validate_public_primary_reconciliation(root / "primary_seed_202604")
     if (
         corrected_manifest.get("status") != "COMPLETE"
         or corrected_manifest.get("scenario_ids")

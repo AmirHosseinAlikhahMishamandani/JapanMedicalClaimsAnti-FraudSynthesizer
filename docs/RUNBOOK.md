@@ -551,15 +551,15 @@ python scripts/build_submission_release.py \
   --historical-output-root outputs/revision_runs/jdsa-404d6841-v13-corrected-historical-20260723 \
   --confirmatory-output-root outputs/revision_runs/jdsa-404d6841-v13-confirmatory-202611-20260724 \
   --confirmatory-evidence-dir outputs/revision_runs/jdsa-404d6841-v13-confirmatory-202611-20260724/confirmatory_public_evidence \
-  --release-dir revision_release/jdsa-404d6841-v13-confirmatory-202611-20260724 \
-  --release-zip revision_release/jdsa-404d6841-v13-confirmatory-202611-20260724.zip \
-  --release-id jdsa-404d6841-v13-confirmatory-202611-20260724 \
+  --release-dir revision_release/jdsa-404d6841-v13-confirmatory-202611-20260727-r5 \
+  --release-zip revision_release/jdsa-404d6841-v13-confirmatory-202611-20260727-r5.zip \
+  --release-id jdsa-404d6841-v13-confirmatory-202611-20260727-r5 \
   --protocol-commit 12ab002eb45c2f4951742c3edf7bdc09243effb4
 
 python scripts/check_release_zip.py \
-  revision_release/jdsa-404d6841-v13-confirmatory-202611-20260724.zip \
+  revision_release/jdsa-404d6841-v13-confirmatory-202611-20260727-r5.zip \
   --aggregate-only \
-  --receipt revision_release/jdsa-404d6841-v13-confirmatory-202611-20260724.zip.receipt.json \
+  --receipt revision_release/jdsa-404d6841-v13-confirmatory-202611-20260727-r5.zip.receipt.json \
   --require-double-build
 ```
 
