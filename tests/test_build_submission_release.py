@@ -2,6 +2,7 @@ import importlib.util
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import zipfile
 
@@ -551,6 +552,102 @@ def test_release_identity_rejects_external_input_added_to_public_commit(
             identity,
             protocol_commit=execution_commit,
         )
+
+
+def test_confirmatory_export_source_binding_covers_full_export_contract(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    confirmatory = tmp_path / "confirmatory"
+    scenario = confirmatory / release.CONFIRMATORY_SCENARIO
+    model = scenario / "model"
+    source_paths = {
+        "execution_identity.json": confirmatory / "execution_identity.json",
+        "confirmatory_preaccess_attestation.json": confirmatory
+        / "confirmatory_preaccess_attestation.json",
+        "scenario_manifest.json": scenario / "scenario_manifest.json",
+        "scenario_completion.json": scenario / "scenario_completion.json",
+        "generation_manifest.json": scenario / "generate" / "manifest.json",
+        "frozen_policy.json": model / "frozen_policy.json",
+        "final_test_access.json": model / "final_test_access.json",
+        "durable_final_test_access.json": scenario
+        / "checkpoints"
+        / "final_test_access.json",
+        "experiment_manifest.json": model / "experiment_manifest.json",
+        "metrics_summary.csv": model / "metrics_summary.csv",
+        "bootstrap_confidence_intervals.csv": model
+        / "bootstrap_confidence_intervals.csv",
+        "top_k_metrics.csv": model / "top_k_metrics.csv",
+        "threshold_metrics.csv": model / "threshold_metrics.csv",
+        "model_comparison.csv": model / "model_comparison.csv",
+        "fold_metrics.csv": model / "fold_metrics.csv",
+        "inner_cv_trials.csv": model / "inner_cv_trials.csv",
+        "final_model_inner_cv_trials.csv": model
+        / "final_model_inner_cv_trials.csv",
+        "calibration_curve.csv": model / "calibration_curve.csv",
+        "ablation_metrics.csv": model / "ablation_metrics.csv",
+        "ablation_delta_vs_baseline.csv": model
+        / "ablation_delta_vs_baseline.csv",
+        "resolved_ml_config.json": model / "resolved_ml_config.json",
+        "frozen_feature_list.json": model / "frozen_feature_list.json",
+        "final_test_partition_evidence.json": model
+        / "final_test_partition_evidence.json",
+        "final_feature_contract_audit.json": model
+        / "final_feature_contract_audit.json",
+        "model_categorical_value_provenance.csv": model
+        / "model_categorical_value_provenance.csv",
+        "clean_vs_injected_categorical_vocabulary.csv": model
+        / "clean_vs_injected_categorical_vocabulary.csv",
+        "fraud_created_model_value_audit.csv": model
+        / "fraud_created_model_value_audit.csv",
+        "episode_semantics_remediation_audit.csv": model
+        / "episode_semantics_remediation_audit.csv",
+        "episode_semantics_remediation_summary.json": model
+        / "episode_semantics_remediation_summary.json",
+        "fitted_transformed_feature_audit.csv": model
+        / "fitted_transformed_feature_audit.csv",
+        "fitted_transformed_feature_contract.json": model
+        / "fitted_transformed_feature_contract.json",
+    }
+    for name, path in source_paths.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(f"sealed:{name}\n".encode())
+
+    evidence = confirmatory / "confirmatory_public_evidence"
+    result = evidence / "confirmatory_result.csv"
+    result.parent.mkdir(parents=True)
+    result.write_text("metric,value\npr_auc,0.5\n", encoding="utf-8")
+    _json(
+        evidence / "confirmatory_evidence_manifest.json",
+        {
+            "exported_files": {
+                result.name: {
+                    "sha256": hashlib.sha256(result.read_bytes()).hexdigest(),
+                    "size_bytes": result.stat().st_size,
+                }
+            },
+            "source_artifact_sha256": {
+                name: hashlib.sha256(path.read_bytes()).hexdigest()
+                for name, path in sorted(source_paths.items())
+            },
+        },
+    )
+    monkeypatch.setattr(
+        release,
+        "export_confirmatory_evidence",
+        lambda _project, _run, destination: shutil.copytree(
+            evidence,
+            destination,
+        ),
+    )
+
+    release._validate_confirmatory_export_against_run(
+        project,
+        evidence,
+        confirmatory,
+    )
 
 
 def test_build_submission_release_is_compact_public_safe_and_double_built(

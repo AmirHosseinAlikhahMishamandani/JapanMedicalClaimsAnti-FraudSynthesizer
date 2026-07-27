@@ -1567,6 +1567,7 @@ def _validate_confirmatory_export_against_run(
         / "confirmatory_preaccess_attestation.json",
         "scenario_manifest.json": scenario / "scenario_manifest.json",
         "scenario_completion.json": scenario / "scenario_completion.json",
+        "generation_manifest.json": scenario / "generate" / "manifest.json",
         "frozen_policy.json": model / "frozen_policy.json",
         "final_test_access.json": model / "final_test_access.json",
         "durable_final_test_access.json": scenario
@@ -1579,10 +1580,16 @@ def _validate_confirmatory_export_against_run(
         "top_k_metrics.csv": model / "top_k_metrics.csv",
         "threshold_metrics.csv": model / "threshold_metrics.csv",
         "model_comparison.csv": model / "model_comparison.csv",
+        "fold_metrics.csv": model / "fold_metrics.csv",
         "inner_cv_trials.csv": model / "inner_cv_trials.csv",
         "final_model_inner_cv_trials.csv": model
         / "final_model_inner_cv_trials.csv",
         "calibration_curve.csv": model / "calibration_curve.csv",
+        "ablation_metrics.csv": model / "ablation_metrics.csv",
+        "ablation_delta_vs_baseline.csv": model
+        / "ablation_delta_vs_baseline.csv",
+        "resolved_ml_config.json": model / "resolved_ml_config.json",
+        "frozen_feature_list.json": model / "frozen_feature_list.json",
         "final_test_partition_evidence.json": model
         / "final_test_partition_evidence.json",
         "final_feature_contract_audit.json": model
