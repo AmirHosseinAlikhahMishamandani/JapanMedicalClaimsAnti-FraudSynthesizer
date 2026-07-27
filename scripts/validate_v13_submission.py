@@ -3614,9 +3614,11 @@ def _bind_asset_sources_to_published_release(
     else:
         expected = {
             "historical_aggregate_manifest": release_result.get(
-                "historical_aggregate_manifest_sha256"
+                "historical_aggregate_manifest_private_source_sha256"
             ),
-            "confirmatory_manifest": release_result.get("confirmatory_manifest_sha256"),
+            "confirmatory_manifest": release_result.get(
+                "confirmatory_manifest_private_source_sha256"
+            ),
         }
         for key, digest in expected.items():
             descriptor = source_artifacts.get(key)
@@ -3659,6 +3661,12 @@ def _bind_asset_sources_to_published_release(
         ),
         "confirmatory_manifest_sha256": release_result.get(
             "confirmatory_manifest_sha256"
+        ),
+        "historical_aggregate_manifest_private_source_sha256": release_result.get(
+            "historical_aggregate_manifest_private_source_sha256"
+        ),
+        "confirmatory_manifest_private_source_sha256": release_result.get(
+            "confirmatory_manifest_private_source_sha256"
         ),
         "historical_aggregate_run_id": release_result.get(
             "historical_aggregate_run_id"

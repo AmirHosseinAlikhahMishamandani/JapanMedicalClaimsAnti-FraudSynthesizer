@@ -1256,8 +1256,10 @@ def test_release_binding_rejects_source_execution_commit_mismatch(
         "confirmatory_execution_commit": "3" * 40,
     }
     release = {
-        "historical_aggregate_manifest_sha256": "1" * 64,
-        "confirmatory_manifest_sha256": "2" * 64,
+        "historical_aggregate_manifest_sha256": "8" * 64,
+        "confirmatory_manifest_sha256": "9" * 64,
+        "historical_aggregate_manifest_private_source_sha256": "1" * 64,
+        "confirmatory_manifest_private_source_sha256": "2" * 64,
         "historical_aggregate_run_id": "aggregate-run",
         "primary_diagnostic_run_ids": run_ids,
         "confirmatory_run_ids": run_ids,
@@ -1282,6 +1284,40 @@ def test_release_binding_rejects_source_execution_commit_mismatch(
 
     assert reconciliation["status"] == "PASS"
     assert reconciliation["published_release_binding"]["status"] == "PASS"
+    assert (
+        reconciliation["published_release_binding"][
+            "historical_aggregate_manifest_sha256"
+        ]
+        == "8" * 64
+    )
+    assert (
+        reconciliation["published_release_binding"][
+            "historical_aggregate_manifest_private_source_sha256"
+        ]
+        == "1" * 64
+    )
+
+    private_source_mismatch = {
+        "status": "PASS",
+        "errors": [],
+        "experiment_source_reconciliation": {
+            "source_execution_identity": source_identity,
+        },
+    }
+    qa._bind_asset_sources_to_published_release(
+        asset_manifest=manifest_path,
+        asset_reconciliation=private_source_mismatch,
+        release_result={
+            **release,
+            "historical_aggregate_manifest_private_source_sha256": "5" * 64,
+        },
+    )
+
+    assert private_source_mismatch["status"] == "FAIL"
+    assert any(
+        "historical_aggregate_manifest" in error
+        for error in private_source_mismatch["errors"]
+    )
 
     mismatched = {
         "status": "PASS",
