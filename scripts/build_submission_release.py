@@ -162,6 +162,7 @@ POST_EXECUTION_ALLOWED_CHANGED_PATHS = (
     "docs/ARCHITECTURE_AND_ML_PROCESS.md",
     "docs/DATA_SOURCES_AND_RIGHTS.md",
     "docs/RUNBOOK.md",
+    "scripts/assemble_v13_complete_manuscript_assets.py",
     "scripts/build_submission_release.py",
     "scripts/build_v13_submission_package.py",
     "scripts/generate_v12_manuscript_assets.py",
@@ -182,6 +183,7 @@ POST_EXECUTION_ALLOWED_CHANGED_PATHS = (
     "tests/test_validate_v13_submission.py",
 )
 DERIVED_TOOL_PATHS = (
+    "scripts/assemble_v13_complete_manuscript_assets.py",
     "scripts/generate_v12_manuscript_assets.py",
     "scripts/generate_v13_manuscript_assets.py",
     "src/japan_claims_anti_fraud/experiments/aggregate_revision.py",

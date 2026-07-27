@@ -381,12 +381,20 @@ def test_release_identity_accepts_only_exact_public_descendant(
         release.POST_EXECUTION_ALLOWED_CHANGED_PATHS
     )
     assert audit["evaluation_affecting_path_changed"] is False
+    assert (
+        "scripts/assemble_v13_complete_manuscript_assets.py"
+        in audit["allowed_changed_paths"]
+    )
     assert audit["changed_files"][
         "docs/ARCHITECTURE_AND_ML_PROCESS.md"
     ]["status"] == "A"
     assert audit["changed_files"]["README.md"]["status"] == "M"
     assert set(result["derived_tool_sha256"]) == set(
         release.DERIVED_TOOL_PATHS
+    )
+    assert (
+        "scripts/assemble_v13_complete_manuscript_assets.py"
+        in result["derived_tool_sha256"]
     )
     input_audit = result["execution_input_audit"]
     assert input_audit["status"] == "PASS"
