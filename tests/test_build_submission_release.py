@@ -194,6 +194,26 @@ def _fixture(tmp_path: Path):
 def _release_code_identity_fixture() -> dict[str, object]:
     execution_commit = "4" * 40
     execution_tree = "5" * 40
+    execution_input_audit = {
+        "schema_version": release.EXECUTION_INPUT_AUDIT_SCHEMA,
+        "status": "PASS",
+        "declared_input_count": 277,
+        "tracked_git_blob_input_count": 194,
+        "external_ignored_input_count": 83,
+        "tracked_input_records_sha256": "d" * 64,
+        "external_input_records_sha256": "e" * 64,
+        "ignore_policy_source_count": 1,
+        "ignore_policy_records_sha256": "f" * 64,
+        "tracked_execution_blobs_sha256_verified": True,
+        "external_inputs_local_sha256_verified": True,
+        "external_inputs_absent_from_execution_commit": True,
+        "external_inputs_absent_from_public_commit": True,
+        "external_inputs_tracked_gitignore_policy_verified": True,
+        "external_input_paths_or_content_included_in_audit": False,
+    }
+    execution_input_audit["audit_payload_sha256"] = (
+        release._records_sha256(execution_input_audit)
+    )
     changed_files = {
         path: {
             "status": "M",
@@ -234,6 +254,7 @@ def _release_code_identity_fixture() -> dict[str, object]:
         "protocol_commit": execution_commit,
         "execution_commit": execution_commit,
         "execution_git_tree": execution_tree,
+        "execution_input_audit": execution_input_audit,
         "post_execution_change_audit": audit,
         "derived_tool_sha256": {
             path: "c" * 64 for path in release.DERIVED_TOOL_PATHS
@@ -274,6 +295,11 @@ def _descendant_identity_repo(tmp_path: Path) -> tuple[
     _git(repo, "init", "-b", "codex/release-identity-test")
     _git(repo, "config", "user.email", "test@example.invalid")
     _git(repo, "config", "user.name", "Release Identity Test")
+    (repo / ".gitignore").write_text("data/*\n", encoding="utf-8")
+    external_relative = "data/external_reference.csv"
+    external_path = repo / external_relative
+    external_path.parent.mkdir(parents=True, exist_ok=True)
+    external_path.write_bytes(b"sealed external reference\n")
     architecture_path = "docs/ARCHITECTURE_AND_ML_PROCESS.md"
     for relative in release.POST_EXECUTION_ALLOWED_CHANGED_PATHS:
         if relative == architecture_path:
@@ -284,11 +310,17 @@ def _descendant_identity_repo(tmp_path: Path) -> tuple[
     unchanged = repo / "src" / "evaluation_affecting.py"
     unchanged.parent.mkdir(parents=True, exist_ok=True)
     unchanged.write_text("FROZEN = True\n", encoding="utf-8")
-    _git(repo, "add", *[
-        relative
-        for relative in release.POST_EXECUTION_ALLOWED_CHANGED_PATHS
-        if relative != architecture_path
-    ], "src/evaluation_affecting.py")
+    _git(
+        repo,
+        "add",
+        *[
+            relative
+            for relative in release.POST_EXECUTION_ALLOWED_CHANGED_PATHS
+            if relative != architecture_path
+        ],
+        ".gitignore",
+        "src/evaluation_affecting.py",
+    )
     _git(repo, "commit", "-m", "sealed execution")
     execution_commit = _git(repo, "rev-parse", "HEAD")
     execution_tree = _git(repo, "rev-parse", "HEAD^{tree}")
@@ -303,6 +335,9 @@ def _descendant_identity_repo(tmp_path: Path) -> tuple[
         ).hexdigest()
         for relative in tracked.splitlines()
     }
+    input_hashes[external_relative] = hashlib.sha256(
+        external_path.read_bytes()
+    ).hexdigest()
     identity = _identity_fixture(
         {
             "schema_version": "revision-execution-identity-v2",
@@ -352,6 +387,23 @@ def test_release_identity_accepts_only_exact_public_descendant(
     assert set(result["derived_tool_sha256"]) == set(
         release.DERIVED_TOOL_PATHS
     )
+    input_audit = result["execution_input_audit"]
+    assert input_audit["status"] == "PASS"
+    assert input_audit["declared_input_count"] == len(
+        identity["input_file_sha256"]
+    )
+    assert input_audit["external_ignored_input_count"] == 1
+    assert input_audit["tracked_git_blob_input_count"] == (
+        len(identity["input_file_sha256"]) - 1
+    )
+    assert input_audit["ignore_policy_source_count"] == 1
+    assert (
+        input_audit[
+            "external_input_paths_or_content_included_in_audit"
+        ]
+        is False
+    )
+    assert "data/external_reference.csv" not in json.dumps(input_audit)
 
 
 def test_release_identity_rejects_evaluation_affecting_descendant_change(
@@ -432,6 +484,75 @@ def test_release_identity_rejects_dirty_or_tampered_execution_state(
         )
 
 
+def test_release_identity_rejects_missing_or_tampered_external_input(
+    tmp_path: Path,
+) -> None:
+    repo, identity, execution_commit = _descendant_identity_repo(tmp_path)
+    external = repo / "data" / "external_reference.csv"
+    external.unlink()
+    with pytest.raises(ValueError, match="missing locally"):
+        release._validate_release_code_identity(
+            repo,
+            identity,
+            identity,
+            protocol_commit=execution_commit,
+        )
+
+    external.write_bytes(b"tampered external reference\n")
+    with pytest.raises(ValueError, match="differs from its sealed SHA-256"):
+        release._validate_release_code_identity(
+            repo,
+            identity,
+            identity,
+            protocol_commit=execution_commit,
+        )
+
+
+def test_release_identity_rejects_nonignored_external_input(
+    tmp_path: Path,
+) -> None:
+    repo, identity, execution_commit = _descendant_identity_repo(tmp_path)
+    relative = "local_reference/reference.csv"
+    path = repo / relative
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"sealed but not ignored\n")
+    amended = _identity_fixture(
+        {
+            **{
+                key: value
+                for key, value in identity.items()
+                if key != "fingerprint_sha256"
+            },
+            "input_file_sha256": {
+                **identity["input_file_sha256"],
+                relative: hashlib.sha256(path.read_bytes()).hexdigest(),
+            },
+        }
+    )
+    with pytest.raises(ValueError, match="not ignored by repository policy"):
+        release._validate_release_code_identity(
+            repo,
+            amended,
+            amended,
+            protocol_commit=execution_commit,
+        )
+
+
+def test_release_identity_rejects_external_input_added_to_public_commit(
+    tmp_path: Path,
+) -> None:
+    repo, identity, execution_commit = _descendant_identity_repo(tmp_path)
+    _git(repo, "add", "-f", "data/external_reference.csv")
+    _git(repo, "commit", "-m", "forbidden external reference publication")
+    with pytest.raises(ValueError, match="absent from both"):
+        release._validate_release_code_identity(
+            repo,
+            identity,
+            identity,
+            protocol_commit=execution_commit,
+        )
+
+
 def test_build_submission_release_is_compact_public_safe_and_double_built(
     tmp_path,
     monkeypatch,
@@ -472,6 +593,7 @@ def test_build_submission_release_is_compact_public_safe_and_double_built(
     assert "README.md" in names
     assert release.V12_SUPERSESSION_NOTICE_PATH in names
     assert release.RELEASE_INVENTORY_PATH in names
+    assert release.EXECUTION_INPUT_AUDIT_PATH in names
     assert "provenance/dual_provenance_manifest.json" in names
     assert "code/tests/test_example.py" not in names
     assert not any(name.startswith("data/") or "/data/" in name for name in names)
@@ -535,6 +657,49 @@ def test_build_submission_release_is_compact_public_safe_and_double_built(
         ).decode("utf-8")
         assert release.SUPERSEDED_V12_RELEASE_TAG in notice
         assert "superseded" in notice
+        execution_input_audit = json.loads(
+            archive.read(release.EXECUTION_INPUT_AUDIT_PATH)
+        )
+        execution_input_audit_sha256 = hashlib.sha256(
+            archive.read(release.EXECUTION_INPUT_AUDIT_PATH)
+        ).hexdigest()
+        release_manifest = json.loads(
+            archive.read("release_manifest.json")
+        )
+        transform_manifest = json.loads(
+            archive.read(release.RELEASE_TRANSFORM_MANIFEST_PATH)
+        )
+        audit_transform = next(
+            record
+            for record in transform_manifest["records"]
+            if record["archive_path"]
+            == release.EXECUTION_INPUT_AUDIT_PATH
+        )
+        assert (
+            release_manifest["files"][
+                release.EXECUTION_INPUT_AUDIT_PATH
+            ]["sha256"]
+            == execution_input_audit_sha256
+        )
+        assert (
+            release_manifest["metadata"][
+                "execution_input_audit_private_source_sha256"
+            ]
+            == audit_transform["private_source_sha256"]
+        )
+        assert (
+            audit_transform["public_sha256"]
+            == execution_input_audit_sha256
+        )
+        assert execution_input_audit == (
+            _release_code_identity_fixture()["execution_input_audit"]
+        )
+        assert (
+            execution_input_audit[
+                "external_input_paths_or_content_included_in_audit"
+            ]
+            is False
+        )
     assert (
         checker.main(
             [

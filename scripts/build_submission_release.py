@@ -49,6 +49,8 @@ RELEASE_ID_PATTERN = re.compile(
 )
 RELEASE_INVENTORY_SCHEMA = "v13-public-release-inventory-v3"
 RELEASE_PAYLOAD_GRAPH_SCHEMA = "v13-release-payload-graph-v1"
+EXECUTION_INPUT_AUDIT_SCHEMA = "v13-execution-input-audit-v1"
+EXECUTION_INPUT_AUDIT_PATH = "provenance/execution_input_audit.json"
 POST_EXECUTION_CHANGE_AUDIT_SCHEMA = (
     "v13-post-execution-derived-change-audit-v1"
 )
@@ -345,6 +347,10 @@ def build_submission_release(
                 }
             )
         )
+        execution_input_audit = work / "execution_input_audit.json"
+        execution_input_audit.write_bytes(
+            _json_bytes(release_code_identity["execution_input_audit"])
+        )
         supersession_notice = work / V12_SUPERSESSION_NOTICE_PATH
         supersession_notice.write_text(
             _v12_supersession_notice(
@@ -367,6 +373,7 @@ def build_submission_release(
             confirmatory_evidence,
             overview,
             provenance,
+            execution_input_audit,
             supersession_notice,
             release_inventory,
         )
@@ -412,6 +419,9 @@ def build_submission_release(
             "derived_tool_sha256": release_code_identity[
                 "derived_tool_sha256"
             ],
+            "execution_input_audit_private_source_sha256": _sha256(
+                execution_input_audit
+            ),
             "confirmatory_scenario_id": CONFIRMATORY_SCENARIO,
             "confirmatory_pooling_policy": (
                 "excluded_from_primary_multiseed_aggregate"
@@ -497,6 +507,9 @@ def build_submission_release(
                 "post_execution_change_audit": release_code_identity[
                     "post_execution_change_audit"
                 ],
+                "execution_input_audit": release_code_identity[
+                    "execution_input_audit"
+                ],
                 "v13_release_inventory_sha256": _sha256(
                     release_inventory
                 ),
@@ -517,6 +530,7 @@ def _release_items(
     confirmatory_evidence: Path,
     overview: Path,
     provenance: Path,
+    execution_input_audit: Path,
     supersession_notice: Path,
     release_inventory: Path,
 ) -> list[ReleaseItem]:
@@ -528,6 +542,11 @@ def _release_items(
             "supersession_notice",
         ),
         ReleaseItem(provenance, "provenance/dual_provenance_manifest.json"),
+        ReleaseItem(
+            execution_input_audit,
+            EXECUTION_INPUT_AUDIT_PATH,
+            "execution_input_audit",
+        ),
         ReleaseItem(
             release_inventory,
             RELEASE_INVENTORY_PATH,
@@ -1059,6 +1078,208 @@ def _git_blob_at(
     )
 
 
+def _tracked_ignore_policy(
+    project_root: Path,
+    relative: str,
+    *,
+    execution_commit: str,
+    public_commit: str,
+) -> dict[str, str]:
+    completed = subprocess.run(
+        [
+            "git",
+            "check-ignore",
+            "--verbose",
+            "--no-index",
+            "--stdin",
+            "-z",
+        ],
+        cwd=project_root,
+        input=relative.encode("utf-8") + b"\0",
+        check=False,
+        capture_output=True,
+    )
+    fields = completed.stdout.split(b"\0")
+    if fields and fields[-1] == b"":
+        fields.pop()
+    if completed.returncode != 0 or len(fields) != 4:
+        raise ValueError(
+            "External execution input is not ignored by repository policy: "
+            f"{relative}"
+        )
+    source_raw, line_raw, pattern_raw, reported_raw = fields
+    try:
+        source = source_raw.decode("utf-8", errors="strict")
+        line = line_raw.decode("ascii", errors="strict")
+        pattern = pattern_raw.decode("utf-8", errors="strict")
+        reported = reported_raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise ValueError(
+            "External execution input has a malformed Git-ignore record."
+        ) from exc
+    source_path = Path(source)
+    if (
+        reported != relative
+        or not line.isdigit()
+        or int(line) <= 0
+        or not pattern
+        or source_path.is_absolute()
+        or ".." in source_path.parts
+        or "\\" in source
+        or source_path.as_posix() != source
+        or source_path.name != ".gitignore"
+    ):
+        raise ValueError(
+            "External execution input is not covered by a tracked "
+            f"repository .gitignore rule: {relative}"
+        )
+    execution_policy = _git_blob_at(
+        project_root,
+        execution_commit,
+        source,
+        required=True,
+    )
+    public_policy = _git_blob_at(
+        project_root,
+        public_commit,
+        source,
+        required=True,
+    )
+    if (
+        execution_policy is None
+        or public_policy is None
+        or execution_policy != public_policy
+    ):
+        raise ValueError(
+            "External execution input Git-ignore policy is not identical at "
+            "the execution and public commits."
+        )
+    return {
+        "source": source,
+        "sha256": hashlib.sha256(execution_policy).hexdigest(),
+    }
+
+
+def _validate_execution_inputs(
+    project_root: Path,
+    declared: dict[object, object],
+    *,
+    execution_commit: str,
+    public_commit: str,
+) -> dict[str, object]:
+    tracked_records: list[dict[str, str]] = []
+    external_records: list[dict[str, str]] = []
+    ignore_policy_records: dict[str, str] = {}
+    observed_paths: set[str] = set()
+    for raw_relative, raw_digest in sorted(
+        declared.items(),
+        key=lambda item: str(item[0]),
+    ):
+        relative_text = str(raw_relative)
+        relative = Path(relative_text)
+        digest = str(raw_digest)
+        if (
+            not isinstance(raw_relative, str)
+            or not isinstance(raw_digest, str)
+            or not relative_text
+            or relative_text in observed_paths
+            or relative.is_absolute()
+            or ".." in relative.parts
+            or "\\" in relative_text
+            or relative.as_posix() != relative_text
+            or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+        ):
+            raise ValueError(
+                f"Unsafe execution-identity input record: {raw_relative}"
+            )
+        observed_paths.add(relative_text)
+        execution_payload = _git_blob_at(
+            project_root,
+            execution_commit,
+            relative_text,
+            required=False,
+        )
+        if execution_payload is not None:
+            if hashlib.sha256(execution_payload).hexdigest() != digest:
+                raise ValueError(
+                    "Execution commit blob differs from its sealed input "
+                    f"hash: {relative_text}"
+                )
+            tracked_records.append(
+                {"path": relative_text, "sha256": digest}
+            )
+            continue
+
+        if (
+            _git_blob_at(
+                project_root,
+                public_commit,
+                relative_text,
+                required=False,
+            )
+            is not None
+        ):
+            raise ValueError(
+                "External execution input must remain absent from both the "
+                f"execution and public commits: {relative_text}"
+            )
+        local_path = project_root / relative
+        try:
+            resolved_local = local_path.resolve(strict=True)
+        except FileNotFoundError as exc:
+            raise ValueError(
+                f"External execution input is missing locally: {relative_text}"
+            ) from exc
+        if (
+            local_path.is_symlink()
+            or not resolved_local.is_file()
+            or not resolved_local.is_relative_to(project_root.resolve())
+        ):
+            raise ValueError(
+                "External execution input must be a regular file inside the "
+                f"repository worktree: {relative_text}"
+            )
+        if hashlib.sha256(resolved_local.read_bytes()).hexdigest() != digest:
+            raise ValueError(
+                "External execution input differs from its sealed SHA-256: "
+                f"{relative_text}"
+            )
+        ignore_policy = _tracked_ignore_policy(
+            project_root,
+            relative_text,
+            execution_commit=execution_commit,
+            public_commit=public_commit,
+        )
+        ignore_policy_records[ignore_policy["source"]] = ignore_policy[
+            "sha256"
+        ]
+        external_records.append(
+            {"path": relative_text, "sha256": digest}
+        )
+
+    audit: dict[str, object] = {
+        "schema_version": EXECUTION_INPUT_AUDIT_SCHEMA,
+        "status": "PASS",
+        "declared_input_count": len(observed_paths),
+        "tracked_git_blob_input_count": len(tracked_records),
+        "external_ignored_input_count": len(external_records),
+        "tracked_input_records_sha256": _records_sha256(tracked_records),
+        "external_input_records_sha256": _records_sha256(external_records),
+        "ignore_policy_source_count": len(ignore_policy_records),
+        "ignore_policy_records_sha256": _records_sha256(
+            ignore_policy_records
+        ),
+        "tracked_execution_blobs_sha256_verified": True,
+        "external_inputs_local_sha256_verified": True,
+        "external_inputs_absent_from_execution_commit": True,
+        "external_inputs_absent_from_public_commit": True,
+        "external_inputs_tracked_gitignore_policy_verified": True,
+        "external_input_paths_or_content_included_in_audit": False,
+    }
+    audit["audit_payload_sha256"] = _records_sha256(audit)
+    return audit
+
+
 def _validate_release_code_identity(
     project_root: Path,
     historical_identity: dict[str, object],
@@ -1118,28 +1339,6 @@ def _validate_release_code_identity(
         or re.fullmatch(r"[0-9a-f]{40}", execution_git_tree) is None
     ):
         raise ValueError("Execution identity lacks a canonical commit and tree.")
-    for raw_relative, raw_digest in declared.items():
-        relative = Path(str(raw_relative))
-        if (
-            relative.is_absolute()
-            or ".." in relative.parts
-            or "\\" in str(raw_relative)
-        ):
-            raise ValueError(f"Unsafe execution-identity path: {raw_relative}")
-        payload = _git_blob_at(
-            project_root,
-            execution_commit,
-            relative.as_posix(),
-            required=True,
-        )
-        if (
-            payload is None
-            or hashlib.sha256(payload).hexdigest() != str(raw_digest)
-        ):
-            raise ValueError(
-                "Execution commit blob differs from its sealed input hash: "
-                f"{raw_relative}"
-            )
     observed_execution_tree = _git_text(
         project_root,
         "rev-parse",
@@ -1151,6 +1350,12 @@ def _validate_release_code_identity(
         )
     public_commit = _git_text(project_root, "rev-parse", "--verify", "HEAD")
     public_git_tree = _git_text(project_root, "rev-parse", "HEAD^{tree}")
+    execution_input_audit = _validate_execution_inputs(
+        project_root,
+        declared,
+        execution_commit=execution_commit,
+        public_commit=public_commit,
+    )
     resolved_protocol_commit = str(protocol_commit or execution_commit)
     if re.fullmatch(r"[0-9a-f]{40}", resolved_protocol_commit) is None:
         raise ValueError("Protocol commit must be a full lowercase Git commit.")
@@ -1317,6 +1522,7 @@ def _validate_release_code_identity(
         "protocol_commit": resolved_protocol_commit,
         "execution_commit": execution_commit,
         "execution_git_tree": execution_git_tree,
+        "execution_input_audit": execution_input_audit,
         "post_execution_change_audit": audit_payload,
         "derived_tool_sha256": derived_tool_sha256,
     }
