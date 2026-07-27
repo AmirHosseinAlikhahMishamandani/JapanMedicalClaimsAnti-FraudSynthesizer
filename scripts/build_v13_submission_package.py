@@ -5985,6 +5985,7 @@ def _validate_release(
             f"missing={sorted(set(expected_assets) - set(remote_assets))}, "
             f"unexpected={sorted(set(remote_assets) - set(expected_assets))}."
         )
+    verified_asset_records: dict[str, dict[str, Any]] = {}
     for name, (local_path, expected_digest) in expected_assets.items():
         if name not in remote_assets:
             raise ValueError(
@@ -6015,6 +6016,37 @@ def _validate_release(
             raise ValueError(
                 f"Public GitHub asset bytes differ for {name!r}."
             )
+        verified_asset_records[name] = {
+            "name": name,
+            "browser_download_url": download_url,
+            "state": asset["state"],
+            "size": asset["size"],
+        }
+    # GitHub's raw response includes mutable download counters and editorial
+    # metadata.  Bind only the stable facts proved above so a verification
+    # download cannot invalidate the evidence chain it is verifying.
+    stable_remote = {
+        "schema_version": "v13-github-release-stable-projection-v1",
+        "tag_name": remote["tag_name"],
+        "html_url": remote["html_url"],
+        "target_commitish": remote["target_commitish"],
+        "draft": remote["draft"],
+        "published_at": remote["published_at"],
+        "assets": [
+            verified_asset_records[name]
+            for name in sorted(verified_asset_records)
+        ],
+    }
+    stable_previous_remote = {
+        "schema_version": "v13-github-superseded-release-stable-projection-v1",
+        "tag_name": previous_remote["tag_name"],
+        "html_url": previous_remote["html_url"],
+        "draft": previous_remote["draft"],
+        "published_at": previous_remote["published_at"],
+        "supersession_status": "PASS",
+        "replacement_tag": tag,
+        "replacement_url": url,
+    }
     return {
         "tag": tag,
         "url": url,
@@ -6027,10 +6059,15 @@ def _validate_release(
         "github_api_url": api_url,
         "github_release_verification_status": "PASS",
         "github_release_response_sha256": _records_sha256(
-            {"v13_release": remote, "v12_superseded_release": previous_remote}
+            {
+                "v13_release": stable_remote,
+                "v12_superseded_release": stable_previous_remote,
+            }
         ),
         "github_v12_release_api_url": previous_api_url,
-        "github_v12_release_response_sha256": _records_sha256(previous_remote),
+        "github_v12_release_response_sha256": _records_sha256(
+            stable_previous_remote
+        ),
         "github_tag_ref": direct_ref,
         "github_tag_target_commit": tag_target_commit,
         "git_tree": repository["public_git_tree"],

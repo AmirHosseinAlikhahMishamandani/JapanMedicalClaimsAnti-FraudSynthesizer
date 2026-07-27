@@ -3054,6 +3054,125 @@ def test_v13_package_is_complete_public_safe_and_byte_identical(tmp_path):
     assert package.main(["verify", "--output-dir", str(first_output)]) == 0
 
 
+def test_v13_package_ignores_mutable_github_api_counters(
+    tmp_path,
+    monkeypatch,
+):
+    _, specification = _fixture(tmp_path)
+    call_counts: dict[str, int] = {}
+
+    def mutating_github_json(url):
+        call_counts[url] = call_counts.get(url, 0) + 1
+        call_count = call_counts[url]
+        payload = json.loads(json.dumps(REMOTE_RELEASES["json"][url]))
+        payload["updated_at"] = f"volatile-response-{call_count}"
+        assets = payload.get("assets", [])
+        if assets and call_count == 2:
+            assets.reverse()
+        for asset in assets:
+            asset["download_count"] = call_count
+            asset["updated_at"] = f"volatile-asset-{call_count}"
+        if "v12" in url:
+            payload["body"] += f"\nEditorial note {call_count}."
+        else:
+            payload["body"] = f"Current editorial note {call_count}."
+        return payload
+
+    monkeypatch.setattr(package, "_github_json", mutating_github_json)
+    spec_path = _write_spec(tmp_path, specification)
+
+    result = package.build_v13_submission_package(
+        spec_path,
+        tmp_path / "submission_ready_v13",
+    )
+
+    assert result["status"] == "PASS"
+    assert set(call_counts.values()) == {2}
+
+
+def test_validate_release_hashes_only_closed_stable_projection(tmp_path):
+    repo, specification = _fixture(tmp_path)
+    repository = package._verify_repository_identity(
+        specification["repository"]
+    )
+
+    result = package._validate_release(
+        specification["release"],
+        repository=repository,
+    )
+
+    current = REMOTE_RELEASES["json"][result["github_api_url"]]
+    previous = REMOTE_RELEASES["json"][
+        result["github_v12_release_api_url"]
+    ]
+    stable_current = {
+        "schema_version": "v13-github-release-stable-projection-v1",
+        "tag_name": current["tag_name"],
+        "html_url": current["html_url"],
+        "target_commitish": current["target_commitish"],
+        "draft": current["draft"],
+        "published_at": current["published_at"],
+        "assets": [
+            {
+                "name": asset["name"],
+                "browser_download_url": asset["browser_download_url"],
+                "state": asset["state"],
+                "size": asset["size"],
+            }
+            for asset in sorted(current["assets"], key=lambda item: item["name"])
+        ],
+    }
+    stable_previous = {
+        "schema_version": (
+            "v13-github-superseded-release-stable-projection-v1"
+        ),
+        "tag_name": previous["tag_name"],
+        "html_url": previous["html_url"],
+        "draft": previous["draft"],
+        "published_at": previous["published_at"],
+        "supersession_status": "PASS",
+        "replacement_tag": specification["release"]["tag"],
+        "replacement_url": specification["release"]["url"],
+    }
+
+    assert result["github_release_response_sha256"] == package._records_sha256(
+        {
+            "v13_release": stable_current,
+            "v12_superseded_release": stable_previous,
+        }
+    )
+    assert result[
+        "github_v12_release_response_sha256"
+    ] == package._records_sha256(stable_previous)
+
+
+def test_v13_package_rejects_release_republication_between_checks(
+    tmp_path,
+    monkeypatch,
+):
+    _, specification = _fixture(tmp_path)
+    call_counts: dict[str, int] = {}
+
+    def republished_github_json(url):
+        call_counts[url] = call_counts.get(url, 0) + 1
+        payload = json.loads(json.dumps(REMOTE_RELEASES["json"][url]))
+        if "v13" in url and call_counts[url] == 2:
+            payload["published_at"] = "2026-07-24T00:00:00Z"
+        return payload
+
+    monkeypatch.setattr(package, "_github_json", republished_github_json)
+    spec_path = _write_spec(tmp_path, specification)
+
+    with pytest.raises(
+        ValueError,
+        match="authoritative release response changed",
+    ):
+        package.build_v13_submission_package(
+            spec_path,
+            tmp_path / "submission_ready_v13",
+        )
+
+
 def test_v13_package_rejects_caller_failed_gate_against_verified_pass(tmp_path):
     _, specification = _fixture(tmp_path)
     specification["readiness"]["final_access"]["status"] = "FAIL"
