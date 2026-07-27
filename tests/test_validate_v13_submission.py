@@ -791,7 +791,12 @@ def test_asset_reconciliation_rejects_rehashed_numerically_inconsistent_table(
 
     class FakePandas:
         @staticmethod
-        def read_csv(path: Path) -> Path:
+        def read_csv(
+            path: Path,
+            *,
+            keep_default_na: bool = True,
+        ) -> Path:
+            assert keep_default_na is False
             return path
 
     def fake_plot(_frame: object, png: Path, pdf: Path) -> None:
@@ -821,6 +826,31 @@ def test_asset_reconciliation_rejects_rehashed_numerically_inconsistent_table(
     assert any(
         "does not numerically reconcile with source CSV" in error
         for error in result["errors"]
+    )
+
+
+def test_table_regeneration_preserves_intentional_blank_cells(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "table_source.csv"
+    source.write_text("label,delta\nrow,\n", encoding="utf-8")
+
+    generator = SimpleNamespace(
+        pd=__import__("pandas"),
+        _render=lambda frame: (
+            "blank preserved"
+            if frame.loc[0, "delta"] == ""
+            else "blank converted"
+        ),
+    )
+
+    assert (
+        qa._regenerate_table(
+            generator=generator,
+            function_name="_render",
+            source_csv=source,
+        )
+        == "blank preserved"
     )
 
 

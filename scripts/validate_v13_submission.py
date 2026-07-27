@@ -1866,7 +1866,7 @@ def _regenerate_table(
     function = getattr(generator, function_name, None)
     if not callable(function):
         raise ValueError(f"Table regenerator is unavailable: {function_name}")
-    frame = generator.pd.read_csv(source_csv)
+    frame = generator.pd.read_csv(source_csv, keep_default_na=False)
     return str(function(frame))
 
 

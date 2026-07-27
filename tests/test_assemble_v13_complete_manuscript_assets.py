@@ -200,6 +200,7 @@ def _historical_fixture(tmp_path: Path) -> tuple[Path, Path]:
 def _overlay_fixture(tmp_path: Path) -> Path:
     root = tmp_path / "overlay"
     generated = {}
+    figures = []
     tables = []
     historical_aggregate_root = tmp_path / "historical_aggregate"
     primary_root = tmp_path / "primary_seed_202604"
@@ -315,6 +316,49 @@ def _overlay_fixture(tmp_path: Path) -> Path:
                     "<output>",
                 ],
             },
+        )
+        source_root_key = (
+            "confirmatory_scenario"
+            if target
+            in {
+                "Fig2_model_comparison",
+                "Fig7_calibration_curve",
+            }
+            else "primary_diagnostic_scenario"
+        )
+        source_hash = (
+            confirmatory_source_hash
+            if source_root_key == "confirmatory_scenario"
+            else primary_source_hash
+        )
+        authoritative_source_key = (
+            "model/source.csv"
+            if source_root_key == "confirmatory_scenario"
+            else "source.csv"
+        )
+        figures.append(
+            {
+                "figure_id": stem,
+                "source_csv_path": (
+                    f"figures/source_data/{stem}_source.csv"
+                ),
+                "source_csv_sha256": _sha(files[0]),
+                "png_path": f"figures/{stem}.png",
+                "pdf_path": f"figures/{stem}.pdf",
+                "run_ids": {"combined_run_id": "overlay-run"},
+                "source_artifact_sha256": {
+                    authoritative_source_key: source_hash
+                },
+                "source_root_key": source_root_key,
+                "generation_script": generation_script,
+                "plot_function": plot_function,
+                "generation_argv": [
+                    "python",
+                    generation_script,
+                    "--output-dir",
+                    "<output>",
+                ],
+            }
         )
         for path in files:
             relative = path.relative_to(root).as_posix()
@@ -465,6 +509,7 @@ def _overlay_fixture(tmp_path: Path) -> Path:
                     "run_ids": confirmatory_run_ids,
                 },
             },
+            "figures": figures,
             "tables": tables,
             "generated_files": generated,
         },
@@ -538,6 +583,33 @@ def test_assembler_emits_exact_complete_v13_registry(tmp_path: Path) -> None:
         if record["asset_id"] == "Table4_temporal_model_evaluation"
     )
     assert table4["run_ids"]["combined_run_id"] == "overlay-run"
+    for figure_id in ("Fig2_model_comparison", "Fig7_calibration_curve"):
+        figure = next(
+            record
+            for record in manifest["figures"]
+            if record["asset_id"] == figure_id
+        )
+        expected_hashes = {
+            "model/source.csv": _sha(
+                tmp_path / "confirmatory_seed_202611/source.csv"
+            )
+        }
+        assert figure["source_artifact_sha256"] == expected_hashes
+        assert (
+            manifest["source_to_asset_map"][figure_id][
+                "source_artifact_sha256"
+            ]
+            == expected_hashes
+        )
+        caption = json.loads(
+            (
+                output
+                / "figures"
+                / "captions"
+                / f"{figure_id}_caption.json"
+            ).read_text(encoding="utf-8")
+        )
+        assert caption["source_artifact_sha256"] == expected_hashes
 
 
 def test_assembler_rejects_stale_r12_caption_semantics(

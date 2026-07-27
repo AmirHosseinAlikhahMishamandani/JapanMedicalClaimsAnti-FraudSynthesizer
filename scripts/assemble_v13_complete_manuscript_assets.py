@@ -199,6 +199,11 @@ def assemble_complete_assets(
     historical_tables = _record_map(
         historical_manifest.get("tables"), "table_id", TABLE_IDS
     )
+    overlay_figures = _record_subset(
+        overlay_manifest.get("figures"),
+        "figure_id",
+        tuple(OVERLAY_FIGURES.values()),
+    )
     overlay_tables = _record_subset(
         overlay_manifest.get("tables"),
         "table_id",
@@ -262,6 +267,11 @@ def assemble_complete_assets(
                     staging,
                     figure_id,
                     historical_record=historical_record,
+                    overlay_record=(
+                        overlay_figures[OVERLAY_FIGURES[figure_id]]
+                        if figure_id in OVERLAY_FIGURES
+                        else None
+                    ),
                     source_root_key=source_root_key,
                     source_kind=(
                         "v13_confirmatory_or_corrected_overlay"
@@ -776,6 +786,7 @@ def _normalize_figure_caption(
     figure_id: str,
     *,
     historical_record: dict[str, Any],
+    overlay_record: dict[str, Any] | None,
     source_root_key: str,
     source_kind: str,
 ) -> dict[str, Any]:
@@ -788,14 +799,39 @@ def _normalize_figure_caption(
         root / "figures" / "source_data" / f"{figure_id}_source.csv"
     )
     frame = pd.read_csv(source_path)
-    run_ids = caption.get("run_ids", historical_record.get("run_ids", {}))
+    if overlay_record is not None:
+        source_figure_id = OVERLAY_FIGURES[figure_id]
+        if (
+            overlay_record.get("source_csv_path")
+            != f"figures/source_data/{source_figure_id}_source.csv"
+            or overlay_record.get("source_csv_sha256") != _sha256(source_path)
+            or overlay_record.get("png_path")
+            != f"figures/{source_figure_id}.png"
+            or overlay_record.get("pdf_path")
+            != f"figures/{source_figure_id}.pdf"
+            or overlay_record.get("source_root_key") != source_root_key
+        ):
+            raise ValueError(
+                f"{figure_id} overlay figure provenance is stale."
+            )
+    source_record = overlay_record or historical_record
+    run_ids = source_record.get(
+        "run_ids",
+        caption.get("run_ids", historical_record.get("run_ids", {})),
+    )
     if not isinstance(run_ids, dict) or not run_ids:
         raise ValueError(f"{figure_id} run identity is missing.")
-    source_hashes = caption.get(
+    source_hashes = source_record.get(
         "source_artifact_sha256",
-        caption.get(
+        source_record.get(
             "source_dependencies",
-            historical_record.get("source_dependencies", {}),
+            caption.get(
+                "source_artifact_sha256",
+                caption.get(
+                    "source_dependencies",
+                    historical_record.get("source_dependencies", {}),
+                ),
+            ),
         ),
     )
     source_hashes = _flatten_source_hashes(source_hashes)
