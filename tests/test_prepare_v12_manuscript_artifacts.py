@@ -13,6 +13,9 @@ import pandas as pd
 import pytest
 from pypdf import PdfWriter
 
+from japan_claims_anti_fraud.experiments.aggregate_revision import (
+    MULTI_SEED_EXCLUSION_COLUMNS,
+)
 from japan_claims_anti_fraud.release_builder import (
     CANONICAL_MANUSCRIPT_ASSET_BINDINGS,
     CANONICAL_MANUSCRIPT_SOURCE_CSV_PROFILES,
@@ -1540,6 +1543,11 @@ def _project_fixture(tmp_path: Path) -> tuple[Path, Path, dict[str, Path]]:
                     ]
                 ]
             ).to_csv(aggregate / name, index=False)
+        elif name == "multi_seed_exclusions.csv":
+            pd.DataFrame(columns=MULTI_SEED_EXCLUSION_COLUMNS).to_csv(
+                aggregate / name,
+                index=False,
+            )
         else:
             (aggregate / name).write_text("metric,value\nx,0\n", encoding="utf-8")
     _write_json(

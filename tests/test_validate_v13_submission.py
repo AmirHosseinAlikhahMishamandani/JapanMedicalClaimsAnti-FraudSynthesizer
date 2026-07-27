@@ -618,6 +618,12 @@ def test_v13_validator_is_fail_closed_until_exact_visual_attestation(
             "v13_inventory_sha256": "4" * 64,
             "confirmatory_manifest_sha256": "5" * 64,
             "historical_aggregate_manifest_sha256": "6" * 64,
+            "post_execution_change_audit_sha256": "7" * 64,
+            "post_execution_change_audit": {
+                "status": "PASS",
+                "evaluation_affecting_path_changed": False,
+                "audit_payload_sha256": "7" * 64,
+            },
             "repository_identity": {
                 "remote_branch_reachability": "PASS",
                 "manuscript_response_git_exclusion": "PASS",
@@ -700,6 +706,15 @@ def test_v13_validator_is_fail_closed_until_exact_visual_attestation(
     assert all(second["gates"].values())
     assert second["pdf_qa"]["every_page_rendered"] is True
     assert second["pdf_qa"]["visual_inspection_attestation"]["status"] == "PASS"
+    assert second["definition_of_done"]["17"]["status"] == "PASS"
+    assert (
+        second["definition_of_done"]["17"]["details"]["summary"]
+        == (
+            "Execution provenance is preserved, the exact audited descendant "
+            "diff contains no evaluation-affecting path, and the public "
+            "repository is clean."
+        )
+    )
     assert set(second["definition_of_done"]) == {
         str(item_id) for item_id in range(1, 52)
     }
@@ -911,7 +926,9 @@ def test_experiment_reconciliation_rejects_fabricated_rehashed_source_csv(
             "confirmatory_run_ids": confirmatory_run_ids,
         },
         "historical_aggregate_manifest": {
-            "schema_version": "ten-scenario-corrected-aggregate-v1",
+            "schema_version": qa.HISTORICAL_AGGREGATE_SCHEMA,
+            "pr_auc_definition": qa.PR_AUC_DEFINITION,
+            "summary_count_field": "n_scenarios",
             "aggregate_run_id": aggregate_run_id,
             "primary_diagnostic_run_ids": diagnostic_run_ids,
             "source_scenario_completion_sha256": {"scenario-a": _sha(completion)},
@@ -1206,7 +1223,7 @@ def test_release_binding_rejects_source_execution_commit_mismatch(
     )
     source_identity = {
         "historical_execution_commit": "3" * 40,
-        "confirmatory_code_commit": "4" * 40,
+        "confirmatory_execution_commit": "3" * 40,
     }
     release = {
         "historical_aggregate_manifest_sha256": "1" * 64,
@@ -1736,6 +1753,8 @@ def test_prepackage_release_gate_calls_archive_receipt_and_remote_verifier(
     fake_package = SimpleNamespace(
         _verify_repository_identity=lambda raw: {
             **raw,
+            "public_git_tree": "2" * 40,
+            "execution_git_tree": "3" * 40,
             "remote_url": "https://github.com/example/project.git",
             "manuscript_response_git_exclusion": "PASS",
             "remote_branch_reachability": "PASS",
@@ -1930,13 +1949,17 @@ def test_postpackage_verifier_binds_exact_bytes_and_double_build_receipt(
         "zip_sha256": "2" * 64,
         "receipt_sha256": "3" * 64,
         "github_release_verification_status": "PASS",
+        "post_execution_change_audit_sha256": "9" * 64,
     }
     repository_identity = {
         "root": str(tmp_path),
         "branch": repository["branch"],
         "code_commit": repository["head_commit"],
+        "public_commit": repository["head_commit"],
+        "public_git_tree": repository["head_tree"],
         "protocol_commit": repository["head_commit"],
         "execution_commit": repository["head_commit"],
+        "execution_git_tree": repository["head_tree"],
         "remote_url": "https://github.com/example/project.git",
     }
     authoritative_release = {
@@ -1944,6 +1967,11 @@ def test_postpackage_verifier_binds_exact_bytes_and_double_build_receipt(
         "response_sha256": "4" * 64,
         "tag_target_commit": repository["head_commit"],
         "tag_ref": "refs/tags/test",
+        "public_commit": repository["head_commit"],
+        "public_git_tree": repository["head_tree"],
+        "execution_commit": repository["head_commit"],
+        "execution_git_tree": repository["head_tree"],
+        "post_execution_change_audit_sha256": "9" * 64,
         "zip_asset_sha256": "2" * 64,
         "receipt_asset_sha256": "3" * 64,
         "v13_inventory_sha256": "5" * 64,
@@ -1995,7 +2023,7 @@ def test_postpackage_verifier_binds_exact_bytes_and_double_build_receipt(
     }
     receipt = tmp_path / "submission_ready_v13_BUILD_RECEIPT.json"
     receipt_payload = {
-        "schema_version": "v13-submission-package-build-receipt-v1",
+        "schema_version": "v13-submission-package-build-receipt-v2",
         "status": "PASS",
         "package_name": submission.name,
         "package_inventory": inventory,
@@ -2018,15 +2046,30 @@ def test_postpackage_verifier_binds_exact_bytes_and_double_build_receipt(
             for key in (
                 "branch",
                 "code_commit",
+                "public_commit",
+                "public_git_tree",
                 "protocol_commit",
                 "execution_commit",
+                "execution_git_tree",
                 "remote_url",
             )
         },
-        "release_identity": release_recheck,
+        "release_identity": {
+            key: release_recheck[key]
+            for key in (
+                "tag",
+                "url",
+                "zip_sha256",
+                "receipt_sha256",
+                "github_release_verification_status",
+            )
+        },
         "evidence_chain": evidence_chain,
         "readiness_decision": "GO",
     }
+    receipt_payload["repository_identity"][
+        "post_execution_change_audit_sha256"
+    ] = "9" * 64
     _write_json(receipt, receipt_payload)
 
     fake_package = SimpleNamespace(

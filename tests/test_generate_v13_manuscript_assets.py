@@ -8,6 +8,8 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
+from japan_claims_anti_fraud.release_builder import _public_projection_bytes
+
 
 SCRIPT = (
     Path(__file__).resolve().parents[1]
@@ -238,6 +240,7 @@ def _historical_fixture(tmp_path: Path) -> Path:
                 "selection_metric_unit": assets.SELECTION_METRIC_UNIT,
                 "final_test_access_count": 1,
                 "scenario_completion_sha256": completion,
+                "pr_auc_definition": assets.PR_AUC_DEFINITION,
                 "pr_auc": 0.30 + 0.01 * index,
                 "roc_auc": 0.70 + 0.01 * index,
                 "brier_score": 0.12 + 0.001 * index,
@@ -255,7 +258,8 @@ def _historical_fixture(tmp_path: Path) -> Path:
         summary_rows.append(
             {
                 "metric": metric,
-                "n_seeds": len(series),
+                "metric_unit": assets.HISTORICAL_TABLE_METRIC_UNITS[metric],
+                "n_scenarios": len(series),
                 "mean": series.mean(),
                 "standard_deviation": series.std(ddof=1),
                 "minimum": series.min(),
@@ -306,7 +310,10 @@ def _historical_fixture(tmp_path: Path) -> Path:
                     "label_level": level,
                     "label_value": label,
                     "metric": metric,
-                    "n_seeds": len(series),
+                    "metric_unit": (
+                        assets.HISTORICAL_MECHANISM_METRIC_UNITS[metric]
+                    ),
+                    "n_scenarios": len(series),
                     "mean": series.mean(),
                     "standard_deviation": series.std(ddof=1),
                     "minimum": series.min(),
@@ -390,6 +397,20 @@ def _historical_fixture(tmp_path: Path) -> Path:
     return root
 
 
+def test_generator_source_is_public_projection_safe() -> None:
+    project_root = Path(__file__).parents[1].resolve()
+    source = project_root / "scripts" / "generate_v13_manuscript_assets.py"
+
+    projected, transformations = _public_projection_bytes(
+        source,
+        "code/scripts/generate_v13_manuscript_assets.py",
+        [("<project_root>", project_root)],
+    )
+
+    assert projected == source.read_bytes()
+    assert transformations["absolute_paths_projected"] == 0
+
+
 def _write_historical_manifest(
     root: Path,
     completion_hashes: dict[str, str] | None = None,
@@ -414,6 +435,11 @@ def _write_historical_manifest(
             "schema_version": assets.HISTORICAL_SCHEMA,
             "status": "COMPLETE",
             "evidence_role": assets.HISTORICAL_ROLE,
+            "pr_auc_definition": assets.PR_AUC_DEFINITION,
+            "summary_count_field": assets.HISTORICAL_SUMMARY_COUNT_FIELD,
+            "comparison_metric_units": (
+                assets.HISTORICAL_COMPARISON_METRIC_UNITS
+            ),
             "scenario_ids": list(assets.SCENARIO_IDS),
             "scenario_count": len(assets.SCENARIO_IDS),
             "confirmatory_scenario_included": False,
@@ -850,6 +876,24 @@ def test_generate_v13_assets_are_hash_bound_public_safe_and_deterministic(
     assert set(comparison.loc[withheld_rows, "comparability_status"]) == {
         assets.PR_NONCOMPARABILITY
     }
+    assert dict(zip(comparison["metric"], comparison["unit"], strict=True)) == (
+        assets.HISTORICAL_COMPARISON_METRIC_UNITS
+    )
+    mechanism = pd.read_csv(
+        first
+        / "tables"
+        / "source_data"
+        / "Table_v13_corrected_mechanism_summary_source.csv"
+    )
+    assert (
+        mechanism["metric_unit"]
+        .eq(
+            mechanism["metric"].map(
+                assets.HISTORICAL_MECHANISM_METRIC_UNITS
+            )
+        )
+        .all()
+    )
     for path in first.rglob("*.csv"):
         columns = {assets._normalize_column(value) for value in pd.read_csv(path)}
         assert not columns.intersection(assets.PROHIBITED_PUBLIC_COLUMNS)
@@ -923,6 +967,39 @@ def test_overall_pr_delta_must_use_common_average_precision_definition(
 
     with pytest.raises(ValueError, match="common average-precision definition"):
         assets.generate_assets(historical, confirmatory, tmp_path / "assets")
+
+
+def test_absolute_jpy_delta_allows_only_sub_micro_yen_csv_rounding(
+    tmp_path: Path,
+) -> None:
+    historical, _ = _fixtures(tmp_path)
+    comparison_path = historical / "old_vs_corrected_leakage_comparison.csv"
+    comparison = pd.read_csv(comparison_path)
+    key = "ablation_all_features_mean_amount_recovered_at_1pct"
+    comparison.loc[0, f"old_{key}"] = 24_499_074.333333332
+    comparison.loc[0, f"corrected_{key}"] = 24_629_700.0
+    comparison.loc[0, f"delta_{key}"] = 130_625.66666666791
+    comparison.to_csv(comparison_path, index=False)
+    payload_path = historical / "old_vs_corrected_leakage_comparison.json"
+    payload = json.loads(payload_path.read_text(encoding="utf-8"))
+    payload["comparison_csv_sha256"] = _sha(comparison_path)
+    _write_json(payload_path, payload)
+
+    assets._validate_comparison(
+        pd.read_csv(comparison_path),
+        payload,
+        comparison_path,
+    )
+
+    comparison.loc[0, f"delta_{key}"] += 1e-4
+    comparison.to_csv(comparison_path, index=False)
+    payload["comparison_csv_sha256"] = _sha(comparison_path)
+    with pytest.raises(ValueError, match="Comparable correction delta"):
+        assets._validate_comparison(
+            pd.read_csv(comparison_path),
+            payload,
+            comparison_path,
+        )
 
 
 @pytest.mark.parametrize(

@@ -2,6 +2,7 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import re
 import sys
 
 import pandas as pd
@@ -605,9 +606,8 @@ def test_assembler_scans_all_final_content_for_stale_revision_semantics(
 
 
 def test_readme_documents_executable_v13_reporting_and_qa_workflow() -> None:
-    readme = (
-        Path(__file__).resolve().parents[1] / "README.md"
-    ).read_text(encoding="utf-8")
+    project_root = Path(__file__).resolve().parents[1]
+    readme = (project_root / "README.md").read_text(encoding="utf-8")
 
     required_commands = [
         "scripts/export_confirmatory_evidence.py",
@@ -622,3 +622,10 @@ def test_readme_documents_executable_v13_reporting_and_qa_workflow() -> None:
     ]
     assert all(command in readme for command in required_commands)
     assert "Table5_operational_thresholds" in readme
+    assert (
+        readme.count("## Executable v13 reporting, QA, and package workflow")
+        == 1
+    )
+    assert re.search(r"\ball\s+\d+\s+tests\b", readme, flags=re.IGNORECASE) is None
+    assert (project_root / "docs" / "ARCHITECTURE_AND_ML_PROCESS.md").is_file()
+    assert "precommitted confirmatory evidence" in readme

@@ -1,10 +1,12 @@
 import importlib.util
+import hashlib
 import json
 from pathlib import Path
-import sys
+import subprocess
 import zipfile
 
 import pandas as pd
+import pytest
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "build_submission_release.py"
@@ -18,21 +20,6 @@ CHECKER_SPEC = importlib.util.spec_from_file_location("release_checker", CHECKER
 assert CHECKER_SPEC and CHECKER_SPEC.loader
 checker = importlib.util.module_from_spec(CHECKER_SPEC)
 CHECKER_SPEC.loader.exec_module(checker)
-
-PACKAGE_SCRIPT = (
-    Path(__file__).resolve().parents[1]
-    / "scripts"
-    / "build_v13_submission_package.py"
-)
-PACKAGE_SPEC = importlib.util.spec_from_file_location(
-    "v13_submission_package_release_consumer",
-    PACKAGE_SCRIPT,
-)
-assert PACKAGE_SPEC and PACKAGE_SPEC.loader
-package = importlib.util.module_from_spec(PACKAGE_SPEC)
-sys.modules[PACKAGE_SPEC.name] = package
-PACKAGE_SPEC.loader.exec_module(package)
-
 
 def _json(path: Path, payload: object) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -52,6 +39,7 @@ def _fixture(tmp_path: Path):
         "configs/example.yaml": "value: 1\n",
         "scripts/example.py": "print('safe')\n",
         "docs/example.md": "safe docs\n",
+        "tests/test_example.py": "def test_safe():\n    assert True\n",
     }.items():
         path = project / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -83,8 +71,17 @@ def _fixture(tmp_path: Path):
             payload = {"safe": True}
             if name == "ten_scenario_corrected_manifest.json":
                 payload = {
-                    "schema_version": "ten-scenario-corrected-aggregate-v1",
+                    "schema_version": (
+                        "ten-scenario-corrected-aggregate-v2"
+                    ),
                     "status": "COMPLETE",
+                    "pr_auc_definition": (
+                        "sklearn_average_precision_score_non_interpolated"
+                    ),
+                    "summary_count_field": "n_scenarios",
+                    "comparison_metric_units": (
+                        release.CORRECTED_HISTORICAL_COMPARISON_METRIC_UNITS
+                    ),
                     "scenario_ids": list(release.HISTORICAL_SCENARIOS),
                     "aggregate_run_id": "historical-aggregate-run",
                     "primary_diagnostic_run_ids": {
@@ -194,6 +191,247 @@ def _fixture(tmp_path: Path):
     return project, historical, confirmatory, evidence
 
 
+def _release_code_identity_fixture() -> dict[str, object]:
+    execution_commit = "4" * 40
+    execution_tree = "5" * 40
+    changed_files = {
+        path: {
+            "status": "M",
+            "execution_blob_sha256": "a" * 64,
+            "public_blob_sha256": "b" * 64,
+        }
+        for path in release.POST_EXECUTION_ALLOWED_CHANGED_PATHS
+    }
+    audit = {
+        "schema_version": release.POST_EXECUTION_CHANGE_AUDIT_SCHEMA,
+        "status": "PASS",
+        "protocol_commit": execution_commit,
+        "execution_commit": execution_commit,
+        "execution_git_tree": execution_tree,
+        "code_commit": execution_commit,
+        "public_commit": execution_commit,
+        "public_git_tree": execution_tree,
+        "allowed_changed_paths": list(
+            release.POST_EXECUTION_ALLOWED_CHANGED_PATHS
+        ),
+        "observed_changed_paths": list(
+            release.POST_EXECUTION_ALLOWED_CHANGED_PATHS
+        ),
+        "changed_path_set_sha256": release._records_sha256(
+            list(release.POST_EXECUTION_ALLOWED_CHANGED_PATHS)
+        ),
+        "changed_files": changed_files,
+        "changed_file_records_sha256": release._records_sha256(
+            changed_files
+        ),
+        "evaluation_affecting_path_changed": False,
+    }
+    audit["audit_payload_sha256"] = release._records_sha256(audit)
+    return {
+        "code_commit": execution_commit,
+        "public_commit": execution_commit,
+        "public_git_tree": execution_tree,
+        "protocol_commit": execution_commit,
+        "execution_commit": execution_commit,
+        "execution_git_tree": execution_tree,
+        "post_execution_change_audit": audit,
+        "derived_tool_sha256": {
+            path: "c" * 64 for path in release.DERIVED_TOOL_PATHS
+        },
+    }
+
+
+def _git(repo: Path, *args: str) -> str:
+    result = subprocess.run(
+        ["git", "-C", str(repo), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return result.stdout.strip()
+
+
+def _identity_fixture(payload: dict[str, object]) -> dict[str, object]:
+    canonical = json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return {
+        **payload,
+        "fingerprint_sha256": hashlib.sha256(canonical).hexdigest(),
+    }
+
+
+def _descendant_identity_repo(tmp_path: Path) -> tuple[
+    Path,
+    dict[str, object],
+    str,
+]:
+    repo = tmp_path / "identity-repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "codex/release-identity-test")
+    _git(repo, "config", "user.email", "test@example.invalid")
+    _git(repo, "config", "user.name", "Release Identity Test")
+    architecture_path = "docs/ARCHITECTURE_AND_ML_PROCESS.md"
+    for relative in release.POST_EXECUTION_ALLOWED_CHANGED_PATHS:
+        if relative == architecture_path:
+            continue
+        path = repo / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"execution version: {relative}\n", encoding="utf-8")
+    unchanged = repo / "src" / "evaluation_affecting.py"
+    unchanged.parent.mkdir(parents=True, exist_ok=True)
+    unchanged.write_text("FROZEN = True\n", encoding="utf-8")
+    _git(repo, "add", *[
+        relative
+        for relative in release.POST_EXECUTION_ALLOWED_CHANGED_PATHS
+        if relative != architecture_path
+    ], "src/evaluation_affecting.py")
+    _git(repo, "commit", "-m", "sealed execution")
+    execution_commit = _git(repo, "rev-parse", "HEAD")
+    execution_tree = _git(repo, "rev-parse", "HEAD^{tree}")
+    tracked = _git(repo, "ls-tree", "-r", "--name-only", execution_commit)
+    input_hashes = {
+        relative: hashlib.sha256(
+            subprocess.run(
+                ["git", "-C", str(repo), "show", f"{execution_commit}:{relative}"],
+                check=True,
+                capture_output=True,
+            ).stdout
+        ).hexdigest()
+        for relative in tracked.splitlines()
+    }
+    identity = _identity_fixture(
+        {
+            "schema_version": "revision-execution-identity-v2",
+            "git_commit": execution_commit,
+            "git_tree": execution_tree,
+            "input_file_sha256": input_hashes,
+        }
+    )
+    for relative in release.POST_EXECUTION_ALLOWED_CHANGED_PATHS:
+        path = repo / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"public version: {relative}\n", encoding="utf-8")
+    _git(repo, "add", *release.POST_EXECUTION_ALLOWED_CHANGED_PATHS)
+    _git(repo, "commit", "-m", "post-execution derived tooling")
+    return repo, identity, execution_commit
+
+
+def test_release_identity_accepts_only_exact_public_descendant(
+    tmp_path: Path,
+) -> None:
+    repo, identity, execution_commit = _descendant_identity_repo(tmp_path)
+
+    result = release._validate_release_code_identity(
+        repo,
+        identity,
+        identity,
+        protocol_commit=execution_commit,
+    )
+
+    public_commit = _git(repo, "rev-parse", "HEAD")
+    audit = result["post_execution_change_audit"]
+    assert result["code_commit"] == result["public_commit"] == public_commit
+    assert result["execution_commit"] == execution_commit
+    assert result["execution_git_tree"] == identity["git_tree"]
+    assert audit["status"] == "PASS"
+    assert audit["allowed_changed_paths"] == list(
+        release.POST_EXECUTION_ALLOWED_CHANGED_PATHS
+    )
+    assert audit["observed_changed_paths"] == list(
+        release.POST_EXECUTION_ALLOWED_CHANGED_PATHS
+    )
+    assert audit["evaluation_affecting_path_changed"] is False
+    assert audit["changed_files"][
+        "docs/ARCHITECTURE_AND_ML_PROCESS.md"
+    ]["status"] == "A"
+    assert audit["changed_files"]["README.md"]["status"] == "M"
+    assert set(result["derived_tool_sha256"]) == set(
+        release.DERIVED_TOOL_PATHS
+    )
+
+
+def test_release_identity_rejects_evaluation_affecting_descendant_change(
+    tmp_path: Path,
+) -> None:
+    repo, identity, execution_commit = _descendant_identity_repo(tmp_path)
+    path = repo / "src" / "evaluation_affecting.py"
+    path.write_text("FROZEN = False\n", encoding="utf-8")
+    _git(repo, "add", "src/evaluation_affecting.py")
+    _git(repo, "commit", "-m", "forbidden evaluation change")
+
+    with pytest.raises(ValueError, match="extra=.*evaluation_affecting"):
+        release._validate_release_code_identity(
+            repo,
+            identity,
+            identity,
+            protocol_commit=execution_commit,
+        )
+
+
+def test_release_identity_rejects_protocol_after_execution_or_deletion(
+    tmp_path: Path,
+) -> None:
+    repo, identity, execution_commit = _descendant_identity_repo(tmp_path)
+    public_commit = _git(repo, "rev-parse", "HEAD")
+    with pytest.raises(ValueError, match="protocol commit is not an ancestor"):
+        release._validate_release_code_identity(
+            repo,
+            identity,
+            identity,
+            protocol_commit=public_commit,
+        )
+    (repo / "README.md").unlink()
+    _git(repo, "add", "README.md")
+    _git(repo, "commit", "-m", "forbidden post-execution deletion")
+    with pytest.raises(ValueError, match="deletion/type/submodule"):
+        release._validate_release_code_identity(
+            repo,
+            identity,
+            identity,
+            protocol_commit=execution_commit,
+        )
+
+
+def test_release_identity_rejects_dirty_or_tampered_execution_state(
+    tmp_path: Path,
+) -> None:
+    repo, identity, execution_commit = _descendant_identity_repo(tmp_path)
+    (repo / "untracked.txt").write_text("not sealed\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="completely clean"):
+        release._validate_release_code_identity(
+            repo,
+            identity,
+            identity,
+            protocol_commit=execution_commit,
+        )
+    (repo / "untracked.txt").unlink()
+    tampered = {
+        **identity,
+        "input_file_sha256": {
+            **identity["input_file_sha256"],
+            "README.md": "0" * 64,
+        },
+    }
+    tampered = _identity_fixture(
+        {
+            key: value
+            for key, value in tampered.items()
+            if key != "fingerprint_sha256"
+        }
+    )
+    with pytest.raises(ValueError, match="sealed input hash"):
+        release._validate_release_code_identity(
+            repo,
+            tampered,
+            tampered,
+            protocol_commit=execution_commit,
+        )
+
+
 def test_build_submission_release_is_compact_public_safe_and_double_built(
     tmp_path,
     monkeypatch,
@@ -204,7 +442,7 @@ def test_build_submission_release_is_compact_public_safe_and_double_built(
     monkeypatch.setattr(
         release,
         "_validate_release_code_identity",
-        lambda *args, **kwargs: None,
+        lambda *args, **kwargs: _release_code_identity_fixture(),
     )
     monkeypatch.setattr(
         release,
@@ -235,6 +473,7 @@ def test_build_submission_release_is_compact_public_safe_and_double_built(
     assert release.V12_SUPERSESSION_NOTICE_PATH in names
     assert release.RELEASE_INVENTORY_PATH in names
     assert "provenance/dual_provenance_manifest.json" in names
+    assert "code/tests/test_example.py" not in names
     assert not any(name.startswith("data/") or "/data/" in name for name in names)
     assert not any(name.startswith("manuscript/") for name in names)
     assert not any(name.startswith("reviewer_response/") for name in names)
@@ -270,6 +509,16 @@ def test_build_submission_release_is_compact_public_safe_and_double_built(
             archive.read(release.RELEASE_INVENTORY_PATH)
         )
         assert inventory["schema_version"] == release.RELEASE_INVENTORY_SCHEMA
+        assert inventory["code_commit"] == "4" * 40
+        assert inventory["public_commit"] == "4" * 40
+        assert inventory["execution_commit"] == "4" * 40
+        assert inventory["execution_git_tree"] == "5" * 40
+        assert (
+            inventory["post_execution_change_audit"]["status"] == "PASS"
+        )
+        assert set(inventory["derived_tool_sha256"]) == set(
+            release.DERIVED_TOOL_PATHS
+        )
         assert inventory["release_tag"] == (
             "jdsa-404d6841-v13-confirmatory-202611-20260723"
         )
@@ -297,24 +546,4 @@ def test_build_submission_release_is_compact_public_safe_and_double_built(
             ]
         )
         == 0
-    )
-    consumed = package._validate_v13_release_inventory(
-        release_zip,
-        tag="jdsa-404d6841-v13-confirmatory-202611-20260723",
-        url=(
-            f"{release.GITHUB_RELEASE_BASE_URL}/"
-            "jdsa-404d6841-v13-confirmatory-202611-20260723"
-        ),
-        code_commit="4" * 40,
-        git_tree="5" * 40,
-    )
-    assert consumed["v13_archive_file_count"] == len(names)
-    assert consumed["confirmatory_run_ids"]["combined_run_id"] == (
-        "confirmatory-combined"
-    )
-    assert consumed["historical_aggregate_run_id"] == (
-        "historical-aggregate-run"
-    )
-    assert consumed["v12_superseded_tag"] == (
-        release.SUPERSEDED_V12_RELEASE_TAG
     )

@@ -1186,6 +1186,68 @@ def _scenario_execution_fingerprint(
     if scenario_id != MARGINAL_COMPARATOR_SCENARIO_ID:
         return execution_fingerprint
 
+    reuse_path = (
+        scenario_root
+        / "generate"
+        / "historical_generation_reuse_manifest.json"
+    )
+    if reuse_path.is_file():
+        reuse = _read_json(reuse_path)
+        expected_reuse_keys = {
+            "schema_version",
+            "status",
+            "evidence_role",
+            "source_scenario_dir",
+            "source_generate_checkpoint_sha256",
+            "source_scenario_completion_sha256",
+            "verified_source_artifact_count",
+            "source_output_hash_set_sha256",
+            "copy_mode",
+            "downstream_reuse_permitted",
+            "rebuild_scope",
+        }
+        source_scenario = Path(str(reuse.get("source_scenario_dir", "")))
+        sha_fields = (
+            "source_generate_checkpoint_sha256",
+            "source_scenario_completion_sha256",
+            "source_output_hash_set_sha256",
+        )
+        if (
+            set(reuse) != expected_reuse_keys
+            or reuse.get("schema_version")
+            != "historical-generation-reuse-v1"
+            or reuse.get("status") != "PASS"
+            or reuse.get("evidence_role")
+            != "corrected_historical_diagnostic_supporting"
+            or source_scenario.name != MARGINAL_COMPARATOR_SCENARIO_ID
+            or any(
+                re.fullmatch(r"[0-9a-f]{64}", str(reuse.get(field, "")))
+                is None
+                for field in sha_fields
+            )
+            or _strict_int(
+                reuse.get("verified_source_artifact_count"),
+                "historical_generation_reuse.verified_source_artifact_count",
+            )
+            <= 0
+            or reuse.get("copy_mode") not in {"apfs_clone_copy", "copy"}
+            or reuse.get("downstream_reuse_permitted") is not False
+            or reuse.get("rebuild_scope")
+            != (
+                "features,lineage,categorical_provenance,model_selection,"
+                "calibration,thresholds,final_diagnostic_evaluation,report,"
+                "readiness"
+            )
+        ):
+            raise ValueError(
+                "Marginal comparator historical-generation reuse contract "
+                "is incomplete or malformed"
+            )
+        # The current scenario was orchestrated under the corrected execution
+        # identity. Its copied generation stage remains independently bound to
+        # the older comparator through the hash-checked reuse manifest.
+        return execution_fingerprint
+
     source_binding = _read_json(
         scenario_root / "generate" / "comparator_source_binding.json"
     )
@@ -1589,20 +1651,33 @@ def _build_pipeline_source(context: RunContext) -> pd.DataFrame:
             ),
         )
     )
-    clean_validation = _read_csv(
-        _path(
-            context,
-            _primary_relative("generate/validation_clean/validation_report_v2.csv"),
-        ),
-        {"evidence_class", "status"},
-    )
-    injected_validation = _read_csv(
-        _path(
-            context,
-            _primary_relative("generate/validation_injected/validation_report_v2.csv"),
-        ),
-        {"evidence_class", "status"},
-    )
+    quantitative_validation = _build_validation_table_source(context)
+    validation_scope_counts = {
+        str(scope): int(count)
+        for scope, count in quantitative_validation[
+            "dataset_scope"
+        ].value_counts().items()
+    }
+    internal_reconciliation_privacy = quantitative_validation[
+        quantitative_validation["evidence_class"].astype(str).map(
+            lambda value: value.startswith("internal_")
+            or value
+            in {
+                "fraud_plan_mutation_reconciliation",
+                "privacy_release_governance",
+            }
+        )
+    ]
+    if (
+        validation_scope_counts != {"fraud_injected": 160, "clean": 140}
+        or len(quantitative_validation) != 300
+        or len(internal_reconciliation_privacy) != 136
+    ):
+        raise ValueError(
+            "Pipeline validation counts must be 300 total (140 clean and "
+            "160 injected), including the exact 136-row "
+            "internal/reconciliation/privacy subset"
+        )
     table_rows = generation.get("table_rows")
     target_rows = generation.get("target_table_rows")
     if not isinstance(table_rows, dict) or not isinstance(target_rows, dict):
@@ -1635,9 +1710,9 @@ def _build_pipeline_source(context: RunContext) -> pd.DataFrame:
         (
             8,
             "Quantitative checks",
-            len(clean_validation) + len(injected_validation),
-            "scope-specific checks",
-            "clean and injected validation",
+            len(quantitative_validation),
+            "validation rows",
+            "140 clean + 160 injected; 136 internal/governance",
         ),
         (
             9,
@@ -3650,7 +3725,10 @@ def _tex_fraud(frame: pd.DataFrame) -> str:
         for _, row in frame.iterrows()
     ]
     return _table_environment(
-        caption="Fraud-mechanism accounting for the primary manuscript scenario.",
+        caption=(
+            "Fraud-mechanism accounting for the corrected historical "
+            "primary-seed-202604 diagnostic/supporting scenario."
+        ),
         label="tab:fraud_types",
         headers=[
             "Mechanism",
@@ -3933,7 +4011,8 @@ def _tex_validation(frame: pd.DataFrame) -> str:
         r"\begin{table*}[t]",
         r"\centering",
         (
-            r"\caption{Quantitative clean and fraud-injected validation evidence.}"
+            r"\caption{Quantitative validation evidence for the corrected "
+            r"historical primary-seed-202604 diagnostic/supporting scenario.}"
             r"\label{tab:validation}"
         ),
         r"\footnotesize",
@@ -4083,7 +4162,10 @@ def _tex_mechanism(frame: pd.DataFrame) -> str:
         for _, row in selected.iterrows()
     ]
     return _table_environment(
-        caption="Per-mechanism final-test performance and development-only challenge evidence.",
+        caption=(
+            "Per-mechanism corrected historical prior-access final-interval "
+            "performance and development-only challenge evidence."
+        ),
         label="tab:mechanism_challenge",
         headers=[
             "Evidence",
@@ -4140,8 +4222,10 @@ def _tex_sensitivity(frame: pd.DataFrame) -> str:
         alignment="llrrlrrr",
         notes=(
             "Requested mutation-event rate and realized unique labeled-claim prevalence use different explicit "
-            "denominators. The nine ordinary scenarios are fresh, isolated "
-            "50,000-patient/150,000-episode runs; the comparator is a separately executed clinically "
+            "denominators. The nine ordinary corrected scenario executions reuse independently generated and "
+            "fraud-injected relational source tables only after hash-validated checkpoints; their feature "
+            "marts, leakage/provenance audits, modeling, and reports were rebuilt. The comparator is a "
+            "separately executed clinically "
             "stratified provider permutation derived from and cryptographically bound to the "
             "primary-seed-202604 clean source, not a fully independent simpler generator."
         ),
@@ -4201,7 +4285,13 @@ def _figure_dependency_plan() -> dict[str, tuple[str, ...]]:
                 "generate/fraud_injected/fraud_prevalence_reconciliation.json"
             ),
             _primary_relative("generate/validation_clean/validation_report_v2.csv"),
+            _primary_relative(
+                "generate/validation_clean/reference_fidelity_report.csv"
+            ),
             _primary_relative("generate/validation_injected/validation_report_v2.csv"),
+            _primary_relative(
+                "generate/validation_injected/reference_fidelity_report.csv"
+            ),
             *protocol,
         ),
         "Fig2_model_comparison": (
@@ -4346,8 +4436,9 @@ def _figure_builds(context: RunContext) -> list[FigureBuild]:
             "Corrected benchmark evidence pipeline",
             (
                 "End-to-end corrected evidence pipeline. Counts are read from the checkpointed primary generation, "
-                "validation, and frozen-model manifests; each historical diagnostic final interval has one post-freeze access "
-                "within its isolated execution."
+                "validation, and frozen-model manifests. Quantitative validation contains 300 rows (140 clean and 160 "
+                "fraud-injected), of which 136 are the internal integrity, reconciliation, or privacy-governance subset; "
+                "each historical diagnostic final interval has one post-freeze access within its isolated execution."
             ),
             _build_pipeline_source(context),
             primary,

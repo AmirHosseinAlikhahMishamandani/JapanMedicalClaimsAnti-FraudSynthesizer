@@ -61,6 +61,27 @@ def _refresh_model_checkpoint(output: Path) -> None:
     _write_json(completion_path, completion)
 
 
+def _refresh_freeze_bindings(output: Path) -> None:
+    scenario = output / "confirmatory_seed_202611"
+    model = scenario / "model"
+    freeze_path = model / "frozen_policy.json"
+    ledger_path = scenario / "checkpoints" / "final_test_access.json"
+    mirror_path = model / "final_test_access.json"
+    experiment_path = model / "experiment_manifest.json"
+
+    ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+    ledger["freeze_sha256"] = _sha(freeze_path)
+    _write_json(ledger_path, ledger)
+    mirror_path.write_bytes(ledger_path.read_bytes())
+
+    experiment = json.loads(experiment_path.read_text(encoding="utf-8"))
+    experiment["freeze_sha256"] = _sha(freeze_path)
+    experiment["final_test_access_sha256"] = _sha(mirror_path)
+    experiment["durable_final_test_ledger_sha256"] = _sha(ledger_path)
+    _write_json(experiment_path, experiment)
+    _refresh_model_checkpoint(output)
+
+
 def _fixture(tmp_path: Path) -> tuple[Path, Path]:
     project = tmp_path / "project"
     output = project / "outputs" / "confirmatory"
@@ -461,7 +482,6 @@ def _fixture(tmp_path: Path) -> tuple[Path, Path]:
                 **trial_hashes,
             },
             **feature_artifact_hashes,
-            **trial_hashes,
         },
     )
     ledger = {
@@ -766,6 +786,28 @@ def test_export_confirmatory_evidence_rejects_protocol_or_ledger_tampering(tmp_p
         export_confirmatory_evidence(project, output, tmp_path / "bad-ledger")
 
 
+def test_export_scenario_mismatch_names_committed_protocol(tmp_path):
+    project, output = _fixture(tmp_path)
+    manifest_path = (
+        output
+        / "confirmatory_seed_202611"
+        / "scenario_manifest.json"
+    )
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["scenario"]["n_patients"] = 49_999
+    _write_json(manifest_path, manifest)
+
+    with pytest.raises(
+        ConfirmatoryEvidenceError,
+        match="committed confirmatory protocol",
+    ):
+        export_confirmatory_evidence(
+            project,
+            output,
+            tmp_path / "bad-scenario",
+        )
+
+
 def test_export_confirmatory_evidence_rejects_metric_value_mismatch(tmp_path):
     project, output = _fixture(tmp_path)
     comparison_path = (
@@ -784,6 +826,72 @@ def test_export_confirmatory_evidence_rejects_metric_value_mismatch(tmp_path):
         match="selection values do not reconcile",
     ):
         export_confirmatory_evidence(project, output, tmp_path / "bad-metric")
+
+
+@pytest.mark.parametrize(
+    "filename",
+    [
+        "inner_cv_trials.csv",
+        "final_model_inner_cv_trials.csv",
+    ],
+)
+def test_export_confirmatory_evidence_rejects_tampered_cv_trials(
+    tmp_path,
+    filename,
+):
+    project, output = _fixture(tmp_path)
+    trial_path = (
+        output
+        / "confirmatory_seed_202611"
+        / "model"
+        / filename
+    )
+    trials = pd.read_csv(trial_path)
+    selection_metric = "fraud_amount_recovered_at_1pct"
+    trials.loc[0, "value"] = 200.0
+    trials.loc[0, selection_metric] = 200.0
+    trials.to_csv(trial_path, index=False)
+    _refresh_model_checkpoint(output)
+
+    with pytest.raises(ConfirmatoryEvidenceError, match="not hash-bound"):
+        export_confirmatory_evidence(
+            project,
+            output,
+            tmp_path / f"bad-{Path(filename).stem}",
+        )
+
+
+@pytest.mark.parametrize(
+    "filename",
+    [
+        "inner_cv_trials.csv",
+        "final_model_inner_cv_trials.csv",
+    ],
+)
+def test_export_confirmatory_evidence_rejects_stale_optional_trial_hash(
+    tmp_path,
+    filename,
+):
+    project, output = _fixture(tmp_path)
+    freeze_path = (
+        output
+        / "confirmatory_seed_202611"
+        / "model"
+        / "frozen_policy.json"
+    )
+    freeze = json.loads(freeze_path.read_text(encoding="utf-8"))
+    key = f"{Path(filename).stem}_sha256"
+    assert key not in freeze
+    freeze[key] = "0" * 64
+    _write_json(freeze_path, freeze)
+    _refresh_freeze_bindings(output)
+
+    with pytest.raises(ConfirmatoryEvidenceError, match="not hash-bound"):
+        export_confirmatory_evidence(
+            project,
+            output,
+            tmp_path / f"stale-{Path(filename).stem}",
+        )
 
 
 def test_export_confirmatory_evidence_rejects_unbound_access_audit(tmp_path):

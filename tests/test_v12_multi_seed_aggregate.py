@@ -6,6 +6,7 @@ import pytest
 
 from japan_claims_anti_fraud.experiments.aggregate_revision import (
     IncompleteSeedSetError,
+    MULTI_SEED_EXCLUSION_COLUMNS,
     aggregate_primary_seed_results,
     validate_aggregate_artifacts,
     validate_aggregate_source_hashes,
@@ -304,7 +305,6 @@ def _write_seed(root, ordinal, *, reconciliation_format="json"):
         json.dumps(
             {
                 **artifact_hashes,
-                **trial_hashes,
                 "input_fingerprints": {
                     **artifact_hashes,
                     **trial_hashes,
@@ -403,6 +403,9 @@ def test_multi_seed_aggregate_requires_and_summarizes_five_complete_seeds(tmp_pa
     ].iloc[0]
     assert delta["n_seeds"] == 5
     assert delta["standard_deviation"] > 0
+    exclusions = pd.read_csv(output / "multi_seed_exclusions.csv")
+    assert exclusions.empty
+    assert tuple(exclusions.columns) == MULTI_SEED_EXCLUSION_COLUMNS
 
 
 def test_multi_seed_aggregate_rejects_duplicate_generation_seed(tmp_path):

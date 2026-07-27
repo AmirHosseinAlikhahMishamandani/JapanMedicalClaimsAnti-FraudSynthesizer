@@ -38,6 +38,7 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from japan_claims_anti_fraud.release_builder import (  # noqa: E402
+    _public_projection_bytes,
     validate_release_archive,
     validate_release_receipt,
 )
@@ -63,10 +64,171 @@ SUPPLEMENTARY_ZIP = (
 OUTER_CHECKSUMS = "SHA256SUMS.txt"
 UPLOAD_GUIDE = "UPLOAD_GUIDE.md"
 READINESS_REPORT = "FINAL_SUBMISSION_READINESS_REPORT.md"
-BUILD_RECEIPT_SCHEMA = "v13-submission-package-build-receipt-v1"
+BUILD_RECEIPT_SCHEMA = "v13-submission-package-build-receipt-v2"
 BUILD_RECEIPT_SUFFIX = "_BUILD_RECEIPT.json"
-V13_RELEASE_INVENTORY_SCHEMA = "v13-public-release-inventory-v2"
+V13_RELEASE_INVENTORY_SCHEMA = "v13-public-release-inventory-v3"
 V13_RELEASE_GRAPH_SCHEMA = "v13-release-payload-graph-v1"
+V13_HISTORICAL_AGGREGATE_SCHEMA = (
+    "ten-scenario-corrected-aggregate-v2"
+)
+V13_PR_AUC_DEFINITION = (
+    "sklearn_average_precision_score_non_interpolated"
+)
+V13_HISTORICAL_MECHANISM_METRIC_UNITS = {
+    "pr_auc": "unitless",
+    "roc_auc": "unitless",
+    "precision_at_1pct": "proportion",
+    "amount_recovered_at_1pct": "JPY",
+}
+V13_HISTORICAL_COMPARISON_METRIC_UNITS = {
+    "development_selection_value": "JPY",
+    "pr_auc": "unitless",
+    "roc_auc": "unitless",
+    "brier_score": "squared_probability",
+    "ece": "probability",
+    "precision_at_1pct": "proportion",
+    "recall_at_1pct": "proportion",
+    "fraud_amount_recovered_at_1pct": "JPY",
+    "mechanism_macro_pr_auc": "unitless",
+    "mechanism_macro_precision_at_1pct": "proportion",
+    "mechanism_total_amount_recovered_at_1pct": "JPY",
+    "ablation_all_features_mean_pr_auc": "unitless",
+    "ablation_all_features_mean_amount_recovered_at_1pct": "JPY",
+}
+V13_HISTORICAL_TABLE_METRIC_UNITS = {
+    key: V13_HISTORICAL_COMPARISON_METRIC_UNITS[key]
+    for key in (
+        "pr_auc",
+        "roc_auc",
+        "brier_score",
+        "ece",
+        "precision_at_1pct",
+        "recall_at_1pct",
+        "fraud_amount_recovered_at_1pct",
+    )
+}
+V13_HISTORICAL_TABLE_METRIC_DEFINITIONS = {
+    "pr_auc": V13_PR_AUC_DEFINITION,
+    "roc_auc": "receiver_operating_characteristic_area_under_curve",
+    "brier_score": "mean_squared_probability_error",
+    "ece": "expected_calibration_error_weighted_absolute_bin_gap",
+    "precision_at_1pct": "true_positives_divided_by_reviewed_claims_at_top_1pct",
+    "recall_at_1pct": "true_positives_divided_by_all_positive_claims_at_top_1pct",
+    "fraud_amount_recovered_at_1pct": (
+        "sum_fraud_amount_yen_for_true_positives_at_top_1pct"
+    ),
+}
+V13_HISTORICAL_MECHANISM_METRIC_DEFINITIONS = {
+    "pr_auc": V13_PR_AUC_DEFINITION,
+    "roc_auc": "receiver_operating_characteristic_area_under_curve",
+    "precision_at_1pct": "true_positives_divided_by_reviewed_claims_at_top_1pct",
+    "amount_recovered_at_1pct": (
+        "sum_fraud_amount_yen_for_true_positives_at_top_1pct"
+    ),
+}
+V13_HISTORICAL_SUBTYPE_METRIC_UNITS = {
+    "fraud_type_weight": "unitless_weight",
+    "fraud_type_weight_share": "proportion",
+    **{
+        metric: "count"
+        for metric in (
+            "requested_count",
+            "eligible_count",
+            "planned_count",
+            "skipped_count",
+            "attempted_mutation_count",
+            "successful_mutation_event_count",
+            "failed_mutation_count",
+            "inserted_claim_count",
+            "unique_affected_claim_count",
+            "unique_affected_patient_count",
+            "unique_affected_provider_count",
+            "final_label_row_count",
+        )
+    },
+    "independently_recomputed_delta_points": "points",
+    "independently_recomputed_delta_yen": "JPY",
+}
+V13_HISTORICAL_SUBTYPE_METRIC_DEFINITIONS = {
+    metric: f"mean_across_five_primary_seeds_of_{metric}"
+    for metric in V13_HISTORICAL_SUBTYPE_METRIC_UNITS
+}
+V13_HISTORICAL_ABLATION_METRIC_UNITS = {
+    "feature_count_min": "count",
+    "feature_count_max": "count",
+    "corrected_frozen_feature_count": "count",
+    "outer_fold_count": "count",
+    "mean_pr_auc": "unitless",
+    "std_pr_auc": "unitless",
+    "mean_fraud_amount_recovered_at_1pct_yen": "JPY",
+    "std_fraud_amount_recovered_at_1pct_yen": "JPY",
+    "normalization_denominator_value_yen": "JPY",
+    "normalized_amount_recovery_vs_all_features": "ratio",
+    "selection_mean": "JPY",
+    "selection_std": "JPY",
+}
+V13_HISTORICAL_ABLATION_METRIC_DEFINITIONS = {
+    "feature_count_min": "minimum_raw_feature_count_across_outer_folds",
+    "feature_count_max": "maximum_raw_feature_count_across_outer_folds",
+    "corrected_frozen_feature_count": "corrected_frozen_raw_feature_count",
+    "outer_fold_count": "development_temporal_outer_fold_count",
+    "mean_pr_auc": f"mean_outer_fold_{V13_PR_AUC_DEFINITION}",
+    "std_pr_auc": (
+        f"sample_standard_deviation_outer_fold_{V13_PR_AUC_DEFINITION}"
+    ),
+    "mean_fraud_amount_recovered_at_1pct_yen": (
+        "mean_outer_fold_fraud_amount_recovered_at_1pct_yen"
+    ),
+    "std_fraud_amount_recovered_at_1pct_yen": (
+        "sample_standard_deviation_outer_fold_"
+        "fraud_amount_recovered_at_1pct_yen"
+    ),
+    "normalization_denominator_value_yen": (
+        "all_features_mean_fraud_amount_recovered_at_1pct_yen"
+    ),
+    "normalized_amount_recovery_vs_all_features": (
+        "mean_amount_recovered_divided_by_all_features_mean_amount_recovered"
+    ),
+    "selection_mean": "mean_outer_fold_fraud_amount_recovered_at_1pct_yen",
+    "selection_std": (
+        "sample_standard_deviation_outer_fold_"
+        "fraud_amount_recovered_at_1pct_yen"
+    ),
+}
+POST_EXECUTION_CHANGE_AUDIT_SCHEMA = (
+    "v13-post-execution-derived-change-audit-v1"
+)
+POST_EXECUTION_ALLOWED_CHANGED_PATHS = (
+    "README.md",
+    "docs/ARCHITECTURE_AND_ML_PROCESS.md",
+    "docs/DATA_SOURCES_AND_RIGHTS.md",
+    "docs/RUNBOOK.md",
+    "scripts/build_submission_release.py",
+    "scripts/build_v13_submission_package.py",
+    "scripts/generate_v12_manuscript_assets.py",
+    "scripts/generate_v13_manuscript_assets.py",
+    "scripts/validate_v13_submission.py",
+    "src/japan_claims_anti_fraud/experiments/aggregate_revision.py",
+    "src/japan_claims_anti_fraud/experiments/confirmatory_export.py",
+    "tests/test_assemble_v13_complete_manuscript_assets.py",
+    "tests/test_build_submission_release.py",
+    "tests/test_build_v13_submission_package.py",
+    "tests/test_confirmatory_export.py",
+    "tests/test_generate_v12_manuscript_assets.py",
+    "tests/test_generate_v13_manuscript_assets.py",
+    "tests/test_prepare_v12_manuscript_artifacts.py",
+    "tests/test_v12_multi_seed_aggregate.py",
+    "tests/test_v12_release_builder.py",
+    "tests/test_v13_corrected_historical.py",
+    "tests/test_validate_v13_submission.py",
+)
+DERIVED_TOOL_PATHS = (
+    "scripts/generate_v12_manuscript_assets.py",
+    "scripts/generate_v13_manuscript_assets.py",
+    "src/japan_claims_anti_fraud/experiments/aggregate_revision.py",
+    "src/japan_claims_anti_fraud/experiments/confirmatory_export.py",
+)
+CONFIRMATORY_PROTOCOL_PATH = "configs/confirmatory_protocol_202611.yaml"
 V13_RELEASE_INVENTORY_PATH = "provenance/v13_release_inventory.json"
 V12_SUPERSESSION_NOTICE_PATH = "V12_SUPERSESSION_NOTICE.md"
 V13_RELEASE_README_PATH = "README.md"
@@ -654,28 +816,53 @@ _SUPPLEMENTARY_ROLE_SCHEMAS: Mapping[str, Mapping[str, object]] = {
     },
     "corrected_historical_five_seed_summary": {
         "suffix": ".csv",
-        "columns": ("aggregate_run_id", "seed", "pr_auc"),
+        "columns": (
+            "aggregate_run_id",
+            "seed",
+            "pr_auc",
+            "pr_auc_definition",
+        ),
         "exact_rows": 5,
         "unique_by": ("seed",),
         "scope": "historical",
     },
     "corrected_ten_scenario_summary": {
         "suffix": ".csv",
-        "columns": ("aggregate_run_id", "scenario_id", "seed", "pr_auc"),
+        "columns": (
+            "aggregate_run_id",
+            "scenario_id",
+            "seed",
+            "pr_auc",
+            "pr_auc_definition",
+        ),
         "exact_rows": 10,
         "unique_by": ("scenario_id",),
         "scope": "historical",
     },
     "corrected_scenario_sensitivity_summary": {
         "suffix": ".csv",
-        "columns": ("aggregate_run_id", "scenario_id", "metric", "value"),
+        "columns": (
+            "aggregate_run_id",
+            "scenario_id",
+            "metric",
+            "metric_unit",
+            "metric_definition",
+            "value",
+        ),
         "exact_rows": 70,
         "unique_by": ("scenario_id", "metric"),
         "scope": "historical",
     },
     "mechanism_summary": {
         "suffix": ".csv",
-        "columns": ("aggregate_run_id", "mechanism", "metric", "value"),
+        "columns": (
+            "aggregate_run_id",
+            "mechanism",
+            "metric",
+            "metric_unit",
+            "metric_definition",
+            "value",
+        ),
         "min_rows": 1,
         "max_rows": 200,
         "unique_by": ("mechanism", "metric"),
@@ -683,7 +870,14 @@ _SUPPLEMENTARY_ROLE_SCHEMAS: Mapping[str, Mapping[str, object]] = {
     },
     "subtype_summary": {
         "suffix": ".csv",
-        "columns": ("aggregate_run_id", "subtype", "metric", "value"),
+        "columns": (
+            "aggregate_run_id",
+            "subtype",
+            "metric",
+            "metric_unit",
+            "metric_definition",
+            "value",
+        ),
         "min_rows": 1,
         "max_rows": 500,
         "unique_by": ("subtype", "metric"),
@@ -691,7 +885,14 @@ _SUPPLEMENTARY_ROLE_SCHEMAS: Mapping[str, Mapping[str, object]] = {
     },
     "corrected_ablation_source": {
         "suffix": ".csv",
-        "columns": ("aggregate_run_id", "ablation", "metric", "value"),
+        "columns": (
+            "aggregate_run_id",
+            "ablation",
+            "metric",
+            "metric_unit",
+            "metric_definition",
+            "value",
+        ),
         "exact_rows": 108,
         "unique_by": ("ablation", "metric"),
         "scope": "historical",
@@ -1102,6 +1303,56 @@ def _validate_supplementary_csv_semantics(
                 f"{label} does not identify the exact confirmatory scenario "
                 "PR-AUC estimand, frozen model, and single-access ledger."
             )
+    if role in {
+        "corrected_historical_five_seed_summary",
+        "corrected_ten_scenario_summary",
+    } and {
+        row["pr_auc_definition"] for row in rows
+    } != {V13_PR_AUC_DEFINITION}:
+        raise ValueError(
+            f"{label} does not preserve the corrected historical PR-AUC "
+            "estimand."
+        )
+    if role == "corrected_scenario_sensitivity_summary" and any(
+        row["metric_unit"]
+        != V13_HISTORICAL_TABLE_METRIC_UNITS.get(row["metric"])
+        or row["metric_definition"]
+        != V13_HISTORICAL_TABLE_METRIC_DEFINITIONS.get(row["metric"])
+        for row in rows
+    ):
+        raise ValueError(
+            f"{label} has stale historical metric units or definitions."
+        )
+    if role == "mechanism_summary" and any(
+        row["metric_unit"]
+        != V13_HISTORICAL_MECHANISM_METRIC_UNITS.get(row["metric"])
+        or row["metric_definition"]
+        != V13_HISTORICAL_MECHANISM_METRIC_DEFINITIONS.get(row["metric"])
+        for row in rows
+    ):
+        raise ValueError(
+            f"{label} has stale mechanism metric units or definitions."
+        )
+    if role == "subtype_summary" and any(
+        row["metric_unit"]
+        != V13_HISTORICAL_SUBTYPE_METRIC_UNITS.get(row["metric"])
+        or row["metric_definition"]
+        != V13_HISTORICAL_SUBTYPE_METRIC_DEFINITIONS.get(row["metric"])
+        for row in rows
+    ):
+        raise ValueError(
+            f"{label} has stale subtype metric units or definitions."
+        )
+    if role == "corrected_ablation_source" and any(
+        row["metric_unit"]
+        != V13_HISTORICAL_ABLATION_METRIC_UNITS.get(row["metric"])
+        or row["metric_definition"]
+        != V13_HISTORICAL_ABLATION_METRIC_DEFINITIONS.get(row["metric"])
+        for row in rows
+    ):
+        raise ValueError(
+            f"{label} has stale ablation metric units or definitions."
+        )
     if role == "development_model_comparison" and (
         {row["scenario_id"] for row in rows}
         != {"confirmatory_seed_202611"}
@@ -2372,6 +2623,7 @@ def _project_release_supplementary_authorities(
                     "aggregate_run_id": historical_aggregate_run_id,
                     "seed": row["seed"],
                     "pr_auc": row["pr_auc"],
+                    "pr_auc_definition": V13_PR_AUC_DEFINITION,
                 }
                 for row in sorted(
                     five_seed_rows,
@@ -2396,6 +2648,7 @@ def _project_release_supplementary_authorities(
                 "scenario_id",
                 "seed",
                 "pr_auc",
+                "pr_auc_definition",
                 "roc_auc",
                 "brier_score",
                 "ece",
@@ -2408,9 +2661,16 @@ def _project_release_supplementary_authorities(
             scenario_id: str(_HISTORICAL_SEED_BY_SCENARIO[scenario_id])
             for scenario_id in V13_HISTORICAL_SCENARIO_IDS
         }
-        if {
-            row["scenario_id"]: row["seed"] for row in ten_rows
-        } != expected_ten_identities:
+        if (
+            {
+                row["scenario_id"]: row["seed"] for row in ten_rows
+            }
+            != expected_ten_identities
+            or {
+                row["pr_auc_definition"] for row in ten_rows
+            }
+            != {V13_PR_AUC_DEFINITION}
+        ):
             raise ValueError(
                 "Production ten-scenario authority has stale scenario or seed "
                 "identities."
@@ -2445,6 +2705,7 @@ def _project_release_supplementary_authorities(
                     "scenario_id": row["scenario_id"],
                     "seed": row["seed"],
                     "pr_auc": row["pr_auc"],
+                    "pr_auc_definition": row["pr_auc_definition"],
                 }
                 for row in ten_sorted
             ],
@@ -2473,6 +2734,12 @@ def _project_release_supplementary_authorities(
                     "aggregate_run_id": historical_aggregate_run_id,
                     "scenario_id": row["scenario_id"],
                     "metric": metric,
+                    "metric_unit": V13_HISTORICAL_TABLE_METRIC_UNITS[
+                        metric
+                    ],
+                    "metric_definition": (
+                        V13_HISTORICAL_TABLE_METRIC_DEFINITIONS[metric]
+                    ),
                     "value": row[metric],
                 }
                 for row in ten_sorted
@@ -2496,7 +2763,8 @@ def _project_release_supplementary_authorities(
                 "label_level",
                 "label_value",
                 "metric",
-                "n_seeds",
+                "metric_unit",
+                "n_scenarios",
                 "mean",
             },
         )
@@ -2517,7 +2785,14 @@ def _project_release_supplementary_authorities(
         if (
             len(mechanism_grain) != len(mechanism_rows)
             or not mechanism_rows
-            or any(row.get("n_seeds") != "10" for row in mechanism_rows)
+            or any(
+                row.get("n_scenarios") != "10"
+                or row.get("metric_unit")
+                != V13_HISTORICAL_MECHANISM_METRIC_UNITS.get(
+                    row.get("metric", "")
+                )
+                for row in mechanism_rows
+            )
             or any(
                 {
                     candidate["metric"]
@@ -2539,6 +2814,12 @@ def _project_release_supplementary_authorities(
                     "aggregate_run_id": historical_aggregate_run_id,
                     "mechanism": row["label_value"],
                     "metric": row["metric"],
+                    "metric_unit": row["metric_unit"],
+                    "metric_definition": (
+                        V13_HISTORICAL_MECHANISM_METRIC_DEFINITIONS[
+                            row["metric"]
+                        ]
+                    ),
                     "value": row["mean"],
                 }
                 for row in sorted(
@@ -2627,6 +2908,16 @@ def _project_release_supplementary_authorities(
                         f"{row['fraud_mechanism']}:{row['fraud_subtype']}"
                     ),
                     "metric": row["metric"],
+                    "metric_unit": (
+                        V13_HISTORICAL_SUBTYPE_METRIC_UNITS[
+                            row["metric"]
+                        ]
+                    ),
+                    "metric_definition": (
+                        V13_HISTORICAL_SUBTYPE_METRIC_DEFINITIONS[
+                            row["metric"]
+                        ]
+                    ),
                     "value": row["mean"],
                 }
                 for row in sorted(
@@ -2660,12 +2951,15 @@ def _project_release_supplementary_authorities(
                 "feature_count_max",
                 "corrected_frozen_feature_count",
                 "outer_fold_count",
+                "pr_auc_definition",
                 "mean_pr_auc",
                 "std_pr_auc",
                 "mean_fraud_amount_recovered_at_1pct_yen",
                 "std_fraud_amount_recovered_at_1pct_yen",
                 "normalization_denominator_value_yen",
                 "normalized_amount_recovery_vs_all_features",
+                "selection_metric",
+                "selection_metric_unit",
                 "selection_mean",
                 "selection_std",
             },
@@ -2712,10 +3006,22 @@ def _project_release_supplementary_authorities(
                 for row in ablation_rows
             }
             != {"raw"}
+            or {
+                row.get("pr_auc_definition") for row in ablation_rows
+            }
+            != {V13_PR_AUC_DEFINITION}
+            or {
+                row.get("selection_metric") for row in ablation_rows
+            }
+            != {"fraud_amount_recovered_at_1pct"}
+            or {
+                row.get("selection_metric_unit") for row in ablation_rows
+            }
+            != {"JPY"}
         ):
             raise ValueError(
                 "Production ablation authority has stale diagnostic run, "
-                "scenario, method, scope, or score scale."
+                "scenario, method, scope, score scale, or metric identity."
             )
         ablation_projection = _canonical_csv_projection(
             _SUPPLEMENTARY_ROLE_SCHEMAS[
@@ -2726,6 +3032,12 @@ def _project_release_supplementary_authorities(
                     "aggregate_run_id": historical_aggregate_run_id,
                     "ablation": row["ablation_group"],
                     "metric": metric,
+                    "metric_unit": (
+                        V13_HISTORICAL_ABLATION_METRIC_UNITS[metric]
+                    ),
+                    "metric_definition": (
+                        V13_HISTORICAL_ABLATION_METRIC_DEFINITIONS[metric]
+                    ),
                     "value": row[metric],
                 }
                 for row in sorted(
@@ -4019,18 +4331,31 @@ def _verify_repository_identity(repository: Mapping[str, Any]) -> dict[str, obje
     }
     if _git(root, "rev-parse", "--abbrev-ref", "HEAD") != branch:
         raise ValueError("The checked-out branch differs from repository.branch.")
-    if _git(root, "rev-parse", "HEAD") != commits["code_commit"]:
-        raise ValueError("The checked-out HEAD differs from repository.code_commit.")
-    for key, commit in commits.items():
+    head_commit = _git(root, "rev-parse", "HEAD")
+    if (
+        head_commit != commits["code_commit"]
+        or commits["code_commit"] != commits["public_commit"]
+    ):
+        raise ValueError(
+            "The checked-out HEAD, repository.code_commit, and "
+            "repository.public_commit must be identical."
+        )
+    for commit in commits.values():
         _git(root, "cat-file", "-e", f"{commit}^{{commit}}")
-        if key in {"protocol_commit", "execution_commit"}:
-            _git(
-                root,
-                "merge-base",
-                "--is-ancestor",
-                commit,
-                commits["code_commit"],
-            )
+    _git(
+        root,
+        "merge-base",
+        "--is-ancestor",
+        commits["protocol_commit"],
+        commits["execution_commit"],
+    )
+    _git(
+        root,
+        "merge-base",
+        "--is-ancestor",
+        commits["execution_commit"],
+        commits["public_commit"],
+    )
     dirty_tracked = _git(root, "status", "--porcelain", "--untracked-files=no")
     if dirty_tracked:
         raise ValueError(
@@ -4083,12 +4408,20 @@ def _verify_repository_identity(repository: Mapping[str, Any]) -> dict[str, obje
         raise ValueError(
             "repository.public_commit is not reachable from the configured remote."
         )
+    public_git_tree = _git(root, "rev-parse", f"{commits['public_commit']}^{{tree}}")
+    execution_git_tree = _git(
+        root,
+        "rev-parse",
+        f"{commits['execution_commit']}^{{tree}}",
+    )
     return {
         "root": root,
         "branch": branch,
         "remote": remote,
         "remote_url": remote_url,
-        "git_tree": _git(root, "rev-parse", "HEAD^{tree}"),
+        "git_tree": public_git_tree,
+        "public_git_tree": public_git_tree,
+        "execution_git_tree": execution_git_tree,
         "github_owner": remote_match.group("owner"),
         "github_repository": remote_match.group("repository"),
         **commits,
@@ -4377,16 +4710,308 @@ def _github_bytes(url: str) -> bytes:
         ) from exc
 
 
+def _git_path_bytes(
+    repository_root: Path,
+    commit: str,
+    relative: str,
+    *,
+    required: bool,
+) -> bytes | None:
+    completed = subprocess.run(
+        ["git", "-C", str(repository_root), "show", f"{commit}:{relative}"],
+        check=False,
+        capture_output=True,
+    )
+    if completed.returncode == 0:
+        return completed.stdout
+    if not required:
+        return None
+    raise ValueError(
+        f"Git commit {commit} lacks required source path {relative!r}."
+    )
+
+
+def _validate_post_execution_change_audit(
+    audit: Mapping[str, Any],
+    *,
+    repository_root: Path,
+    protocol_commit: str,
+    execution_commit: str,
+    execution_git_tree: str,
+    public_commit: str,
+    public_git_tree: str,
+) -> dict[str, Any]:
+    _require_exact_keys(
+        audit,
+        {
+            "schema_version",
+            "status",
+            "protocol_commit",
+            "execution_commit",
+            "execution_git_tree",
+            "code_commit",
+            "public_commit",
+            "public_git_tree",
+            "allowed_changed_paths",
+            "observed_changed_paths",
+            "changed_path_set_sha256",
+            "changed_files",
+            "changed_file_records_sha256",
+            "evaluation_affecting_path_changed",
+            "audit_payload_sha256",
+        },
+        "post-execution change audit",
+    )
+    expected_paths = list(POST_EXECUTION_ALLOWED_CHANGED_PATHS)
+    observed_paths = _require_list(
+        audit.get("observed_changed_paths"),
+        "post-execution observed changed paths",
+    )
+    allowed_paths = _require_list(
+        audit.get("allowed_changed_paths"),
+        "post-execution allowed changed paths",
+    )
+    changed_files = _require_mapping(
+        audit.get("changed_files"),
+        "post-execution changed-file records",
+    )
+    audit_payload = dict(audit)
+    audit_payload.pop("audit_payload_sha256", None)
+    if (
+        audit.get("schema_version") != POST_EXECUTION_CHANGE_AUDIT_SCHEMA
+        or audit.get("status") != "PASS"
+        or audit.get("protocol_commit") != protocol_commit
+        or audit.get("execution_commit") != execution_commit
+        or audit.get("execution_git_tree") != execution_git_tree
+        or audit.get("code_commit") != public_commit
+        or audit.get("public_commit") != public_commit
+        or audit.get("public_git_tree") != public_git_tree
+        or allowed_paths != expected_paths
+        or observed_paths != expected_paths
+        or set(changed_files) != set(expected_paths)
+        or audit.get("changed_path_set_sha256")
+        != _records_sha256(expected_paths)
+        or audit.get("changed_file_records_sha256")
+        != _records_sha256(changed_files)
+        or audit.get("evaluation_affecting_path_changed") is not False
+        or audit.get("audit_payload_sha256")
+        != _records_sha256(audit_payload)
+    ):
+        raise ValueError(
+            "The post-execution change audit is not the exact closed, "
+            "non-evaluation-affecting descendant contract."
+        )
+    raw_diff = _git(
+        repository_root,
+        "diff",
+        "--name-status",
+        "--no-renames",
+        execution_commit,
+        public_commit,
+    )
+    observed_diff: dict[str, str] = {}
+    for line in raw_diff.splitlines():
+        parts = line.split("\t")
+        if len(parts) != 2 or parts[0] not in {"A", "M"}:
+            raise ValueError(
+                "The execution-to-public Git diff contains an unsupported "
+                "status or malformed record."
+            )
+        status, relative = parts
+        if relative in observed_diff:
+            raise ValueError(
+                "The execution-to-public Git diff repeats a changed path."
+            )
+        observed_diff[relative] = status
+    if sorted(observed_diff) != expected_paths:
+        raise ValueError(
+            "The execution-to-public Git diff differs from the exact "
+            "post-execution allowlist."
+        )
+    for relative in expected_paths:
+        record = _require_mapping(
+            changed_files.get(relative),
+            f"post-execution changed-file record {relative}",
+        )
+        _require_exact_keys(
+            record,
+            {
+                "status",
+                "execution_blob_sha256",
+                "public_blob_sha256",
+            },
+            f"post-execution changed-file record {relative}",
+        )
+        status = observed_diff[relative]
+        execution_payload = _git_path_bytes(
+            repository_root,
+            execution_commit,
+            relative,
+            required=status == "M",
+        )
+        public_payload = _git_path_bytes(
+            repository_root,
+            public_commit,
+            relative,
+            required=True,
+        )
+        expected_execution_sha = (
+            _sha256_bytes(execution_payload)
+            if execution_payload is not None
+            else None
+        )
+        if (
+            record.get("status") != status
+            or record.get("execution_blob_sha256")
+            != expected_execution_sha
+            or record.get("public_blob_sha256")
+            != _sha256_bytes(public_payload or b"")
+        ):
+            raise ValueError(
+                f"Post-execution changed-file blobs do not reconcile for "
+                f"{relative!r}."
+            )
+    return dict(audit)
+
+
+def _validate_public_code_payload(
+    archive: zipfile.ZipFile,
+    *,
+    repository_root: Path,
+    public_commit: str,
+) -> dict[str, Any]:
+    selected = (
+        "README.md",
+        "LICENSE",
+        "pyproject.toml",
+        "requirements.txt",
+        "requirements-dev.txt",
+        "main.py",
+        "src",
+        "configs",
+        "scripts",
+        "docs",
+    )
+    tracked = _git(
+        repository_root,
+        "ls-tree",
+        "-r",
+        "--name-only",
+        public_commit,
+        "--",
+        *selected,
+    ).splitlines()
+    expected = {f"code/{relative}" for relative in tracked}
+    observed = {
+        name for name in archive.namelist() if name.startswith("code/")
+    }
+    if observed != expected or not expected:
+        raise ValueError(
+            "The production release code inventory differs from the exact "
+            "public commit source selection."
+        )
+    transform = _require_mapping(
+        json.loads(
+            archive.read(
+                "provenance/release_transform_manifest.json"
+            ).decode("utf-8")
+        ),
+        "embedded production release transform manifest",
+    )
+    raw_transform_records = _require_list(
+        transform.get("records"),
+        "embedded production release transform records",
+    )
+    transform_records: dict[str, Mapping[str, Any]] = {}
+    for raw_record in raw_transform_records:
+        record = _require_mapping(
+            raw_record,
+            "embedded production release transform record",
+        )
+        path = _require_nonempty_string(
+            record.get("archive_path"),
+            "embedded production release transform path",
+        )
+        if path in transform_records:
+            raise ValueError(
+                "The production release transform graph repeats a path."
+            )
+        transform_records[path] = record
+    records: dict[str, dict[str, object]] = {}
+    for relative in tracked:
+        archive_path = f"code/{relative}"
+        source_payload = _git_path_bytes(
+            repository_root,
+            public_commit,
+            relative,
+            required=True,
+        )
+        payload = archive.read(archive_path)
+        projected_payload, transformations = _public_projection_bytes(
+            Path(relative),
+            archive_path,
+            [],
+            payload=source_payload,
+        )
+        record = _require_mapping(
+            transform_records.get(archive_path),
+            f"public source transform record {relative}",
+        )
+        content_changing = {
+            "absolute_paths_projected",
+            "row_exemplars_removed",
+            "nonfinite_json_values_replaced",
+            "png_metadata_chunks_removed",
+        }
+        if (
+            projected_payload != payload
+            or record.get("private_source_sha256")
+            != _sha256_bytes(source_payload or b"")
+            or record.get("private_source_size_bytes")
+            != len(source_payload or b"")
+            or record.get("public_sha256") != _sha256_bytes(payload)
+            or record.get("public_size_bytes") != len(payload)
+            or record.get("projection_id")
+            != "deterministic-public-projection-v1"
+            or record.get("transformations") != transformations
+            or any(
+                int(transformations.get(key, -1)) != 0
+                for key in content_changing
+            )
+        ):
+            raise ValueError(
+                f"The production release source projection differs from the "
+                f"hash-bound public commit for {relative!r}."
+            )
+        records[relative] = {
+            "source_sha256": _sha256_bytes(source_payload or b""),
+            "public_projection_sha256": _sha256_bytes(payload),
+            "public_projection_size_bytes": len(payload),
+            "transformations": transformations,
+        }
+    return {
+        "status": "PASS",
+        "file_count": len(records),
+        "files": records,
+        "sha256": _records_sha256(records),
+    }
+
+
 def _validate_v13_release_inventory(
     release_zip: Path,
     *,
     tag: str,
     url: str,
-    code_commit: str,
-    git_tree: str,
+    repository: Mapping[str, Any],
 ) -> dict[str, Any]:
     """Validate the production v13 full code-and-evidence release graph."""
 
+    repository_root = Path(str(repository["root"]))
+    public_commit = str(repository["public_commit"])
+    public_git_tree = str(repository["public_git_tree"])
+    protocol_commit = str(repository["protocol_commit"])
+    execution_commit = str(repository["execution_commit"])
+    execution_git_tree = str(repository["execution_git_tree"])
     with zipfile.ZipFile(release_zip) as archive:
         names = set(archive.namelist())
         if not V13_RELEASE_REQUIRED_PATHS.issubset(names) or (
@@ -4408,7 +5033,13 @@ def _validate_v13_release_inventory(
                 "release_tag",
                 "release_url",
                 "code_commit",
+                "public_commit",
                 "git_tree",
+                "protocol_commit",
+                "execution_commit",
+                "execution_git_tree",
+                "post_execution_change_audit",
+                "derived_tool_sha256",
                 "confirmatory",
                 "historical",
                 "archive_graph",
@@ -4420,13 +5051,57 @@ def _validate_v13_release_inventory(
             inventory.get("schema_version") != V13_RELEASE_INVENTORY_SCHEMA
             or inventory.get("release_tag") != tag
             or inventory.get("release_url") != url
-            or inventory.get("code_commit") != code_commit
-            or inventory.get("git_tree") != git_tree
+            or inventory.get("code_commit") != public_commit
+            or inventory.get("public_commit") != public_commit
+            or inventory.get("git_tree") != public_git_tree
+            or inventory.get("protocol_commit") != protocol_commit
+            or inventory.get("execution_commit") != execution_commit
+            or inventory.get("execution_git_tree") != execution_git_tree
         ):
             raise ValueError(
                 "The production v13 release inventory is not bound to the "
-                "exact tag, URL, code commit, and Git tree."
+                "exact tag, URL, public commit/tree, protocol commit, and "
+                "execution commit/tree."
             )
+        post_execution_change_audit = _validate_post_execution_change_audit(
+            _require_mapping(
+                inventory.get("post_execution_change_audit"),
+                "embedded post-execution change audit",
+            ),
+            repository_root=repository_root,
+            protocol_commit=protocol_commit,
+            execution_commit=execution_commit,
+            execution_git_tree=execution_git_tree,
+            public_commit=public_commit,
+            public_git_tree=public_git_tree,
+        )
+        derived_tool_sha256 = _require_mapping(
+            inventory.get("derived_tool_sha256"),
+            "embedded derived-tool source hashes",
+        )
+        if set(derived_tool_sha256) != set(DERIVED_TOOL_PATHS):
+            raise ValueError(
+                "The production release derived-tool hash universe is not exact."
+            )
+        for relative in DERIVED_TOOL_PATHS:
+            public_payload = _git_path_bytes(
+                repository_root,
+                public_commit,
+                relative,
+                required=True,
+            )
+            if derived_tool_sha256.get(relative) != _sha256_bytes(
+                public_payload or b""
+            ):
+                raise ValueError(
+                    f"The production release derived-tool hash is stale for "
+                    f"{relative!r}."
+                )
+        public_source_tree = _validate_public_code_payload(
+            archive,
+            repository_root=repository_root,
+            public_commit=public_commit,
+        )
         graph = _require_mapping(
             inventory.get("archive_graph"),
             "embedded production v13 archive graph",
@@ -4613,6 +5288,91 @@ def _validate_v13_release_inventory(
                 )
             return payload
 
+        dual_payload = archive.read(
+            "provenance/dual_provenance_manifest.json"
+        )
+        dual_transform = _require_mapping(
+            transform_records.get(
+                "provenance/dual_provenance_manifest.json"
+            ),
+            "embedded dual-provenance transform record",
+        )
+        if (
+            dual_transform.get("public_sha256")
+            != _sha256_bytes(dual_payload)
+            or release_files.get(
+                "provenance/dual_provenance_manifest.json",
+                {},
+            ).get("sha256")
+            != _sha256_bytes(dual_payload)
+        ):
+            raise ValueError(
+                "The embedded dual-provenance manifest is not hash-bound."
+            )
+        dual = _require_mapping(
+            json.loads(dual_payload.decode("utf-8")),
+            "embedded dual-provenance manifest",
+        )
+        _require_exact_keys(
+            dual,
+            {
+                "schema_version",
+                "release_id",
+                "public_code",
+                "historical_corrected",
+                "confirmatory",
+                "confidential_or_real_claim_data_included",
+                "row_level_synthetic_data_included",
+                "rights_unresolved_reference_data_included",
+                "manuscript_or_reviewer_response_included",
+            },
+            "embedded dual-provenance manifest",
+        )
+        public_code = _require_mapping(
+            dual.get("public_code"),
+            "embedded dual-provenance public-code identity",
+        )
+        _require_exact_keys(
+            public_code,
+            {
+                "code_commit",
+                "public_commit",
+                "git_tree",
+                "protocol_commit",
+                "execution_commit",
+                "execution_git_tree",
+                "post_execution_change_audit_sha256",
+                "derived_tool_sha256",
+            },
+            "embedded dual-provenance public-code identity",
+        )
+        if (
+            dual.get("schema_version") != "jdsa-dual-provenance-release-v3"
+            or dual.get("release_id") != tag
+            or public_code.get("code_commit") != public_commit
+            or public_code.get("public_commit") != public_commit
+            or public_code.get("git_tree") != public_git_tree
+            or public_code.get("protocol_commit") != protocol_commit
+            or public_code.get("execution_commit") != execution_commit
+            or public_code.get("execution_git_tree") != execution_git_tree
+            or public_code.get("post_execution_change_audit_sha256")
+            != post_execution_change_audit["audit_payload_sha256"]
+            or public_code.get("derived_tool_sha256")
+            != dict(derived_tool_sha256)
+            or any(
+                dual.get(key) is not False
+                for key in (
+                    "confidential_or_real_claim_data_included",
+                    "row_level_synthetic_data_included",
+                    "rights_unresolved_reference_data_included",
+                    "manuscript_or_reviewer_response_included",
+                )
+            )
+        ):
+            raise ValueError(
+                "The embedded dual-provenance public-code identity is invalid."
+            )
+
         confirmatory = _require_mapping(
             inventory.get("confirmatory"),
             "embedded production confirmatory identity",
@@ -4677,7 +5437,7 @@ def _validate_v13_release_inventory(
             or confirmatory_manifest.get("validation_status") != "PASS"
             or confirmatory_manifest.get("scenario_id")
             != "confirmatory_seed_202611"
-            or confirmatory_manifest.get("code_commit") != code_commit
+            or confirmatory_manifest.get("code_commit") != execution_commit
             or confirmatory_manifest.get("run_ids")
             != dict(confirmatory_run_ids)
             or any(
@@ -4692,6 +5452,34 @@ def _validate_v13_release_inventory(
             raise ValueError(
                 "The production confirmatory manifest does not reconcile with "
                 "the release inventory."
+            )
+        protocol_payload = _git_path_bytes(
+            repository_root,
+            protocol_commit,
+            CONFIRMATORY_PROTOCOL_PATH,
+            required=True,
+        )
+        execution_protocol_payload = _git_path_bytes(
+            repository_root,
+            execution_commit,
+            CONFIRMATORY_PROTOCOL_PATH,
+            required=True,
+        )
+        public_protocol_payload = _git_path_bytes(
+            repository_root,
+            public_commit,
+            CONFIRMATORY_PROTOCOL_PATH,
+            required=True,
+        )
+        if (
+            _sha256_bytes(protocol_payload or b"")
+            != confirmatory["protocol_sha256"]
+            or protocol_payload != execution_protocol_payload
+            or protocol_payload != public_protocol_payload
+        ):
+            raise ValueError(
+                "The confirmatory protocol blob is not preserved exactly from "
+                "protocol commit through execution and public commits."
             )
 
         historical = _require_mapping(
@@ -4749,8 +5537,14 @@ def _validate_v13_release_inventory(
         )
         if (
             historical_manifest.get("schema_version")
-            != "ten-scenario-corrected-aggregate-v1"
+            != V13_HISTORICAL_AGGREGATE_SCHEMA
             or historical_manifest.get("status") != "COMPLETE"
+            or historical_manifest.get("pr_auc_definition")
+            != V13_PR_AUC_DEFINITION
+            or historical_manifest.get("summary_count_field")
+            != "n_scenarios"
+            or historical_manifest.get("comparison_metric_units")
+            != V13_HISTORICAL_COMPARISON_METRIC_UNITS
             or historical_manifest.get("aggregate_run_id")
             != historical.get("aggregate_run_id")
             or historical_manifest.get("primary_diagnostic_run_ids")
@@ -4760,6 +5554,110 @@ def _validate_v13_release_inventory(
             raise ValueError(
                 "The production historical manifest does not reconcile with "
                 "the release inventory."
+            )
+        dual_historical = _require_mapping(
+            dual.get("historical_corrected"),
+            "embedded dual-provenance historical identity",
+        )
+        _require_exact_keys(
+            dual_historical,
+            {
+                "evidence_role",
+                "code_commit",
+                "git_tree",
+                "execution_fingerprint_sha256",
+                "scenario_ids",
+            },
+            "embedded dual-provenance historical identity",
+        )
+        dual_confirmatory = _require_mapping(
+            dual.get("confirmatory"),
+            "embedded dual-provenance confirmatory identity",
+        )
+        _require_exact_keys(
+            dual_confirmatory,
+            {
+                "evidence_role",
+                "pooling_policy",
+                "code_commit",
+                "git_tree",
+                "execution_fingerprint_sha256",
+                "scenario_id",
+                "protocol_sha256",
+                "freeze_sha256",
+                "access_ledger_sha256",
+                "evidence_manifest_sha256",
+            },
+            "embedded dual-provenance confirmatory identity",
+        )
+        historical_execution_identity = _require_mapping(
+            json.loads(
+                archive.read(
+                    "historical_corrected/provenance/execution_identity.json"
+                ).decode("utf-8")
+            ),
+            "embedded historical execution identity",
+        )
+        confirmatory_execution_identity = _require_mapping(
+            json.loads(
+                archive.read(
+                    "confirmatory/provenance/execution_identity.json"
+                ).decode("utf-8")
+            ),
+            "embedded confirmatory execution identity",
+        )
+        for label, identity in (
+            ("historical", historical_execution_identity),
+            ("confirmatory", confirmatory_execution_identity),
+        ):
+            fingerprint = identity.get("fingerprint_sha256")
+            canonical = {
+                key: value
+                for key, value in identity.items()
+                if key != "fingerprint_sha256"
+            }
+            if (
+                identity.get("schema_version")
+                != "revision-execution-identity-v2"
+                or identity.get("git_commit") != execution_commit
+                or identity.get("git_tree") != execution_git_tree
+                or fingerprint != _records_sha256(canonical)
+            ):
+                raise ValueError(
+                    f"The embedded {label} execution identity is invalid."
+                )
+        if (
+            historical_execution_identity != confirmatory_execution_identity
+            or dual_historical.get("evidence_role")
+            != "corrected_diagnostic_supporting_with_prior_campaign_access"
+            or dual_historical.get("code_commit") != execution_commit
+            or dual_historical.get("git_tree") != execution_git_tree
+            or dual_historical.get("execution_fingerprint_sha256")
+            != historical_execution_identity.get("fingerprint_sha256")
+            or dual_historical.get("scenario_ids")
+            != list(V13_HISTORICAL_SCENARIO_IDS)
+            or dual_confirmatory.get("evidence_role")
+            != "independent_precommitted_confirmatory"
+            or dual_confirmatory.get("pooling_policy")
+            != "excluded_from_primary_multiseed_aggregate"
+            or dual_confirmatory.get("code_commit") != execution_commit
+            or dual_confirmatory.get("git_tree") != execution_git_tree
+            or dual_confirmatory.get("execution_fingerprint_sha256")
+            != confirmatory_execution_identity.get("fingerprint_sha256")
+            or dual_confirmatory.get("scenario_id")
+            != "confirmatory_seed_202611"
+            or dual_confirmatory.get("protocol_sha256")
+            != confirmatory["protocol_sha256"]
+            or dual_confirmatory.get("freeze_sha256")
+            != confirmatory["freeze_sha256"]
+            or dual_confirmatory.get("access_ledger_sha256")
+            != confirmatory["final_test_access_ledger_sha256"]
+            or dual_confirmatory.get("evidence_manifest_sha256")
+            != confirmatory["private_source_sha256"]
+        ):
+            raise ValueError(
+                "The historical and confirmatory dual-provenance records do "
+                "not reconcile to the preserved execution identity."
             )
 
         supersession = _require_mapping(
@@ -4862,6 +5760,19 @@ def _validate_v13_release_inventory(
         "v13_inventory_sha256": _sha256_bytes(inventory_payload),
         "v13_archive_graph_sha256": _records_sha256(graph),
         "v13_archive_file_count": len(names),
+        "code_commit": public_commit,
+        "public_commit": public_commit,
+        "public_git_tree": public_git_tree,
+        "protocol_commit": protocol_commit,
+        "execution_commit": execution_commit,
+        "execution_git_tree": execution_git_tree,
+        "post_execution_change_audit": post_execution_change_audit,
+        "post_execution_change_audit_sha256": (
+            post_execution_change_audit["audit_payload_sha256"]
+        ),
+        "derived_tool_sha256": dict(derived_tool_sha256),
+        "public_source_tree": public_source_tree,
+        "dual_provenance_manifest_sha256": _sha256_bytes(dual_payload),
         "confirmatory_manifest_sha256": _sha256_bytes(
             confirmatory_payload
         ),
@@ -4969,8 +5880,7 @@ def _validate_release(
         zip_path,
         tag=tag,
         url=url,
-        code_commit=str(repository["code_commit"]),
-        git_tree=str(repository["git_tree"]),
+        repository=repository,
     )
     if not isinstance(release["published"], bool) or not isinstance(
         release["verified"], bool
@@ -4998,7 +5908,7 @@ def _validate_release(
     if (
         remote.get("tag_name") != tag
         or remote.get("html_url") != url
-        or remote.get("target_commitish") != repository["code_commit"]
+        or remote.get("target_commitish") != repository["public_commit"]
         or remote.get("draft") is not False
         or not remote.get("published_at")
         or not isinstance(assets, list)
@@ -5050,9 +5960,9 @@ def _validate_release(
     if direct_ref not in tag_refs or set(tag_refs) - {direct_ref, peeled_ref}:
         raise ValueError("The exact public v13 remote tag ref is absent.")
     tag_target_commit = tag_refs.get(peeled_ref, tag_refs[direct_ref])
-    if tag_target_commit != repository["code_commit"]:
+    if tag_target_commit != repository["public_commit"]:
         raise ValueError(
-            "The public v13 tag target does not equal repository.code_commit."
+            "The public v13 tag target does not equal repository.public_commit."
         )
     remote_assets: dict[str, Mapping[str, Any]] = {}
     for index, raw_asset in enumerate(assets):
@@ -5121,8 +6031,8 @@ def _validate_release(
         "github_v12_release_response_sha256": _records_sha256(previous_remote),
         "github_tag_ref": direct_ref,
         "github_tag_target_commit": tag_target_commit,
-        "git_tree": repository["git_tree"],
-        "release_git_tree": repository["git_tree"],
+        "git_tree": repository["public_git_tree"],
+        "release_git_tree": repository["public_git_tree"],
         **v13_inventory,
     }
 
@@ -5194,6 +6104,8 @@ def _derive_provenance_allowlists(
         "public_commit",
         "protocol_commit",
         "execution_commit",
+        "public_git_tree",
+        "execution_git_tree",
     ):
         commit_values.add(
             _require_commit(
@@ -5955,6 +6867,16 @@ def _validate_canonical_qa(
         ),
         "github_tag_ref": "github_tag_ref",
         "github_tag_target_commit": "github_tag_target_commit",
+        "code_commit": "code_commit",
+        "public_commit": "public_commit",
+        "public_git_tree": "public_git_tree",
+        "protocol_commit": "protocol_commit",
+        "execution_commit": "execution_commit",
+        "execution_git_tree": "execution_git_tree",
+        "post_execution_change_audit_sha256": (
+            "post_execution_change_audit_sha256"
+        ),
+        "derived_tool_sha256": "derived_tool_sha256",
         "v13_inventory_sha256": "v13_inventory_sha256",
         "confirmatory_manifest_sha256": "confirmatory_manifest_sha256",
         "historical_aggregate_manifest_sha256": (
@@ -7086,6 +8008,13 @@ def _build_evidence_chain(
         "response_sha256": release["github_release_response_sha256"],
         "tag_target_commit": release["github_tag_target_commit"],
         "tag_ref": release["github_tag_ref"],
+        "public_commit": release["public_commit"],
+        "public_git_tree": release["public_git_tree"],
+        "execution_commit": release["execution_commit"],
+        "execution_git_tree": release["execution_git_tree"],
+        "post_execution_change_audit_sha256": release[
+            "post_execution_change_audit_sha256"
+        ],
         "zip_asset_sha256": release["zip_sha256"],
         "receipt_asset_sha256": release["receipt_sha256"],
         "v13_inventory_sha256": release["v13_inventory_sha256"],
@@ -7213,8 +8142,14 @@ def _write_build_receipt(
         "repository_identity": {
             "branch": repository["branch"],
             "code_commit": repository["code_commit"],
+            "public_commit": repository["public_commit"],
+            "public_git_tree": repository["public_git_tree"],
             "protocol_commit": repository["protocol_commit"],
             "execution_commit": repository["execution_commit"],
+            "execution_git_tree": repository["execution_git_tree"],
+            "post_execution_change_audit_sha256": release[
+                "post_execution_change_audit_sha256"
+            ],
             "remote_url": repository["remote_url"],
         },
         "release_identity": {

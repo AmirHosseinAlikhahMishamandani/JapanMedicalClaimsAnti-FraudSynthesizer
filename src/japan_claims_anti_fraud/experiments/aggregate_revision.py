@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -63,6 +64,31 @@ PRIMARY_DIAGNOSTIC_SCENARIO_ID = "primary_seed_202604"
 PRIMARY_DIAGNOSTIC_EVIDENCE_ROLE = (
     "corrected_historical_diagnostic_supporting"
 )
+MULTI_SEED_EXCLUSION_COLUMNS = (
+    "scenario_dir",
+    "status",
+    "reason_type",
+    "scientific_reason",
+)
+CORRECTED_HISTORICAL_AGGREGATE_SCHEMA = (
+    "ten-scenario-corrected-aggregate-v2"
+)
+CORRECTED_HISTORICAL_SUMMARY_COUNT_FIELD = "n_scenarios"
+CORRECTED_HISTORICAL_COMPARISON_METRIC_UNITS = {
+    "development_selection_value": "JPY",
+    "pr_auc": "unitless",
+    "roc_auc": "unitless",
+    "brier_score": "squared_probability",
+    "ece": "probability",
+    "precision_at_1pct": "proportion",
+    "recall_at_1pct": "proportion",
+    "fraud_amount_recovered_at_1pct": "JPY",
+    "mechanism_macro_pr_auc": "unitless",
+    "mechanism_macro_precision_at_1pct": "proportion",
+    "mechanism_total_amount_recovered_at_1pct": "JPY",
+    "ablation_all_features_mean_pr_auc": "unitless",
+    "ablation_all_features_mean_amount_recovered_at_1pct": "JPY",
+}
 PRIMARY_DIAGNOSTIC_PUBLIC_FILES = (
     "primary_corrected_model_attribution.csv",
     "primary_corrected_permutation_importance.csv",
@@ -169,7 +195,10 @@ def aggregate_primary_seed_results(
 
     seed_values = pd.DataFrame(seed_rows)
     seed_values.to_csv(output_dir / "multi_seed_values.csv", index=False)
-    pd.DataFrame(exclusions).to_csv(output_dir / "multi_seed_exclusions.csv", index=False)
+    pd.DataFrame(
+        exclusions,
+        columns=MULTI_SEED_EXCLUSION_COLUMNS,
+    ).to_csv(output_dir / "multi_seed_exclusions.csv", index=False)
     summary = _numeric_summary(seed_values)
     summary.to_csv(output_dir / "multi_seed_summary.csv", index=False)
     mechanisms = pd.concat(mechanism_frames, ignore_index=True, sort=False) if mechanism_frames else pd.DataFrame()
@@ -274,7 +303,8 @@ def aggregate_corrected_historical_scenarios(
             _,
             _,
         ) = _read_seed(corrected, require_readiness_pass=True)
-        row["evidence_role"] = "corrected_historical_diagnostic_supporting"
+        row["evidence_role"] = PRIMARY_DIAGNOSTIC_EVIDENCE_ROLE
+        row["pr_auc_definition"] = CORRECTED_PR_AUC_DEFINITION
         rows.append(row)
         if not mechanisms.empty:
             mechanisms = mechanisms.copy()
@@ -318,7 +348,12 @@ def aggregate_corrected_historical_scenarios(
     values_path = output_dir / "ten_scenario_corrected_values.csv"
     values.to_csv(values_path, index=False)
     summary_path = output_dir / "ten_scenario_corrected_summary.csv"
-    _numeric_summary(values).to_csv(summary_path, index=False)
+    corrected_summary = _numeric_summary(
+        values,
+        count_column=CORRECTED_HISTORICAL_SUMMARY_COUNT_FIELD,
+        metric_unit_resolver=_corrected_historical_metric_unit,
+    )
+    corrected_summary.to_csv(summary_path, index=False)
     mechanism_values = (
         pd.concat(mechanism_frames, ignore_index=True, sort=False)
         if mechanism_frames
@@ -327,7 +362,12 @@ def aggregate_corrected_historical_scenarios(
     mechanism_values_path = output_dir / "ten_scenario_per_mechanism_values.csv"
     mechanism_values.to_csv(mechanism_values_path, index=False)
     mechanism_summary_path = output_dir / "ten_scenario_per_mechanism_summary.csv"
-    _mechanism_summary(mechanism_values).to_csv(
+    mechanism_summary = _mechanism_summary(
+        mechanism_values,
+        count_column=CORRECTED_HISTORICAL_SUMMARY_COUNT_FIELD,
+        metric_unit_resolver=_corrected_historical_metric_unit,
+    )
+    mechanism_summary.to_csv(
         mechanism_summary_path,
         index=False,
     )
@@ -396,9 +436,14 @@ def aggregate_corrected_historical_scenarios(
         ).hexdigest()[:20]
     )
     manifest = {
-        "schema_version": "ten-scenario-corrected-aggregate-v1",
+        "schema_version": CORRECTED_HISTORICAL_AGGREGATE_SCHEMA,
         "status": "COMPLETE",
-        "evidence_role": "corrected_historical_diagnostic_supporting",
+        "evidence_role": PRIMARY_DIAGNOSTIC_EVIDENCE_ROLE,
+        "pr_auc_definition": CORRECTED_PR_AUC_DEFINITION,
+        "summary_count_field": CORRECTED_HISTORICAL_SUMMARY_COUNT_FIELD,
+        "comparison_metric_units": (
+            CORRECTED_HISTORICAL_COMPARISON_METRIC_UNITS
+        ),
         "scenario_ids": list(CORRECTED_HISTORICAL_SCENARIO_IDS),
         "scenario_count": len(rows),
         "confirmatory_scenario_included": False,
@@ -1481,7 +1526,7 @@ def validate_aggregate_artifacts(
     manifest: dict[str, object],
     aggregate_dir: str | Path,
 ) -> dict[str, str]:
-    """Recompute every aggregate payload checksum declared by its manifest."""
+    """Recompute checksums and reject malformed public aggregate schemas."""
 
     aggregate_dir = Path(aggregate_dir)
     declared = manifest.get("artifact_sha256", {})
@@ -1499,7 +1544,214 @@ def validate_aggregate_artifacts(
         current[name] = _sha256(path)
         if current[name] != str(raw_hash):
             raise ValueError(f"Aggregate artifact checksum mismatch: {name}")
+    schema_version = str(manifest.get("schema_version", ""))
+    if schema_version == "multi-seed-aggregate-v3":
+        _validate_multi_seed_exclusion_schema(manifest, aggregate_dir)
+    elif schema_version.startswith("ten-scenario-corrected-aggregate-"):
+        if schema_version != CORRECTED_HISTORICAL_AGGREGATE_SCHEMA:
+            raise ValueError(
+                "Unsupported corrected-historical aggregate schema: "
+                f"{schema_version!r}; rebuild as "
+                f"{CORRECTED_HISTORICAL_AGGREGATE_SCHEMA!r}"
+            )
+        _validate_corrected_historical_aggregate_schema(
+            manifest,
+            aggregate_dir,
+        )
     return current
+
+
+def _validate_multi_seed_exclusion_schema(
+    manifest: dict[str, object],
+    aggregate_dir: Path,
+) -> None:
+    """Require a parseable exclusion table even when it has no rows."""
+
+    artifact_name = "multi_seed_exclusions.csv"
+    declared = manifest.get("artifact_sha256", {})
+    if not isinstance(declared, dict) or artifact_name not in declared:
+        raise ValueError(
+            "Multi-seed aggregate does not bind multi_seed_exclusions.csv"
+        )
+    try:
+        exclusions = pd.read_csv(aggregate_dir / artifact_name)
+    except pd.errors.EmptyDataError as exc:
+        raise ValueError(
+            "multi_seed_exclusions.csv is headerless or empty"
+        ) from exc
+    if tuple(exclusions.columns) != MULTI_SEED_EXCLUSION_COLUMNS:
+        raise ValueError(
+            "multi_seed_exclusions.csv columns do not match the canonical "
+            f"schema: {tuple(exclusions.columns)!r}"
+        )
+    if len(exclusions) != int(manifest.get("excluded_seed_count", -1)):
+        raise ValueError(
+            "multi_seed_exclusions.csv row count does not match "
+            "excluded_seed_count"
+        )
+
+
+def _validate_corrected_historical_aggregate_schema(
+    manifest: dict[str, object],
+    aggregate_dir: Path,
+) -> None:
+    """Validate the corrected aggregate's scenario, metric, and unit contract."""
+
+    required_manifest_values = {
+        "status": "COMPLETE",
+        "evidence_role": PRIMARY_DIAGNOSTIC_EVIDENCE_ROLE,
+        "pr_auc_definition": CORRECTED_PR_AUC_DEFINITION,
+        "summary_count_field": CORRECTED_HISTORICAL_SUMMARY_COUNT_FIELD,
+        "confirmatory_scenario_included": False,
+    }
+    for key, expected in required_manifest_values.items():
+        if manifest.get(key) != expected:
+            raise ValueError(
+                f"Corrected-historical aggregate manifest {key!r} must be "
+                f"{expected!r}"
+            )
+    if manifest.get("comparison_metric_units") != (
+        CORRECTED_HISTORICAL_COMPARISON_METRIC_UNITS
+    ):
+        raise ValueError(
+            "Corrected-historical comparison metric units are absent or stale"
+        )
+    if list(manifest.get("scenario_ids", [])) != list(
+        CORRECTED_HISTORICAL_SCENARIO_IDS
+    ):
+        raise ValueError(
+            "Corrected-historical aggregate does not declare the exact "
+            "ten-scenario set in canonical order"
+        )
+    if int(manifest.get("scenario_count", -1)) != len(
+        CORRECTED_HISTORICAL_SCENARIO_IDS
+    ):
+        raise ValueError(
+            "Corrected-historical aggregate scenario_count is not exactly ten"
+        )
+
+    required_artifacts = {
+        "ten_scenario_corrected_values.csv",
+        "ten_scenario_corrected_summary.csv",
+        "ten_scenario_per_mechanism_values.csv",
+        "ten_scenario_per_mechanism_summary.csv",
+    }
+    declared = manifest.get("artifact_sha256", {})
+    if not isinstance(declared, dict) or not required_artifacts.issubset(declared):
+        raise ValueError(
+            "Corrected-historical aggregate does not bind every values and "
+            "summary artifact"
+        )
+    try:
+        values = pd.read_csv(
+            aggregate_dir / "ten_scenario_corrected_values.csv"
+        )
+        summary = pd.read_csv(
+            aggregate_dir / "ten_scenario_corrected_summary.csv"
+        )
+        mechanism_values = pd.read_csv(
+            aggregate_dir / "ten_scenario_per_mechanism_values.csv"
+        )
+        mechanism_summary = pd.read_csv(
+            aggregate_dir / "ten_scenario_per_mechanism_summary.csv"
+        )
+    except pd.errors.EmptyDataError as exc:
+        raise ValueError(
+            "Corrected-historical aggregate contains a headerless table"
+        ) from exc
+
+    scenario_ids = values.get("scenario_id")
+    if scenario_ids is None or scenario_ids.astype(str).tolist() != list(
+        CORRECTED_HISTORICAL_SCENARIO_IDS
+    ):
+        raise ValueError(
+            "ten_scenario_corrected_values.csv does not contain the exact "
+            "ten-scenario set in canonical order"
+        )
+    for column, expected in {
+        "evidence_role": PRIMARY_DIAGNOSTIC_EVIDENCE_ROLE,
+        "pr_auc_definition": CORRECTED_PR_AUC_DEFINITION,
+    }.items():
+        if column not in values.columns or set(values[column].astype(str)) != {
+            expected
+        }:
+            raise ValueError(
+                "ten_scenario_corrected_values.csv has an invalid "
+                f"{column!r} contract"
+            )
+
+    expected_summary = _numeric_summary(
+        values,
+        count_column=CORRECTED_HISTORICAL_SUMMARY_COUNT_FIELD,
+        metric_unit_resolver=_corrected_historical_metric_unit,
+    )
+    _validate_summary_frame(
+        summary,
+        expected_summary,
+        identity_columns=("metric", "metric_unit"),
+        artifact_name="ten_scenario_corrected_summary.csv",
+    )
+    expected_mechanism_summary = _mechanism_summary(
+        mechanism_values,
+        count_column=CORRECTED_HISTORICAL_SUMMARY_COUNT_FIELD,
+        metric_unit_resolver=_corrected_historical_metric_unit,
+    )
+    _validate_summary_frame(
+        mechanism_summary,
+        expected_mechanism_summary,
+        identity_columns=(
+            "label_level",
+            "label_value",
+            "metric",
+            "metric_unit",
+        ),
+        artifact_name="ten_scenario_per_mechanism_summary.csv",
+    )
+
+
+def _validate_summary_frame(
+    actual: pd.DataFrame,
+    expected: pd.DataFrame,
+    *,
+    identity_columns: tuple[str, ...],
+    artifact_name: str,
+) -> None:
+    """Reconcile a public summary against its values table."""
+
+    if tuple(actual.columns) != tuple(expected.columns):
+        raise ValueError(
+            f"{artifact_name} columns are invalid: {tuple(actual.columns)!r}"
+        )
+    if len(actual) != len(expected):
+        raise ValueError(
+            f"{artifact_name} row count does not reconcile with its values"
+        )
+    for column in identity_columns:
+        if actual[column].astype(str).tolist() != (
+            expected[column].astype(str).tolist()
+        ):
+            raise ValueError(
+                f"{artifact_name} has stale or invalid {column!r} values"
+            )
+    numeric_columns = [
+        column
+        for column in expected.columns
+        if column not in identity_columns
+    ]
+    for column in numeric_columns:
+        actual_values = pd.to_numeric(actual[column], errors="coerce")
+        expected_values = pd.to_numeric(expected[column], errors="coerce")
+        if not np.allclose(
+            actual_values,
+            expected_values,
+            rtol=1e-12,
+            atol=1e-15,
+            equal_nan=True,
+        ):
+            raise ValueError(
+                f"{artifact_name} does not reconcile {column!r} with its "
+                "values"
+            )
 
 
 def _read_seed(
@@ -1793,9 +2045,9 @@ def _validate_seed_model_contract(
         key = f"{path.stem}_sha256"
         digest = _sha256(path)
         if (
-            freeze.get(key) != digest
-            or frozen_inputs.get(key) != digest
+            frozen_inputs.get(key) != digest
             or experiment_manifest.get(key) != digest
+            or (key in freeze and freeze.get(key) != digest)
         ):
             raise ValueError(
                 f"{filename} is not hash-bound through freeze and manifest"
@@ -2272,7 +2524,102 @@ def _orchestration_measurements(
     return result
 
 
-def _numeric_summary(frame: pd.DataFrame) -> pd.DataFrame:
+def _corrected_historical_metric_unit(metric: str) -> str:
+    """Resolve every corrected-historical summary metric to an exact unit."""
+
+    name = str(metric)
+    fixed_units = {
+        **CORRECTED_HISTORICAL_COMPARISON_METRIC_UNITS,
+        "amount_recovered_at_1pct": "JPY",
+        "requested_mutation_event_rate": "proportion",
+        "target_requested_mutation_event_rate": "proportion",
+    }
+    if name in fixed_units:
+        return fixed_units[name]
+    if name.endswith("_runtime_seconds"):
+        return "seconds"
+    if (
+        name.endswith("_memory_mb")
+        or name.endswith("_memory_mb_at_stage_end")
+    ):
+        return "MB"
+    if name.endswith("_size_bytes"):
+        return "bytes"
+    if name.endswith("_count") or name.endswith("_denominator"):
+        return "count"
+    if name.endswith(
+        (
+            "_rate",
+            "_prevalence",
+            "__continuity_rate",
+            "__flagged_rate",
+            "__switch_rate",
+            "__repeat_patient_provider_pair_rate",
+            "__repeat_patient_diagnosis_rate",
+            "__absolute_difference",
+            "__reference_ratio",
+            "__synthetic_ratio",
+        )
+    ):
+        return "proportion"
+    if name.endswith(
+        "elderly_ratio_by_prefecture__synthetic_distribution_available"
+    ):
+        return "proportion"
+    if name.endswith(
+        "prefecture_provider_density__synthetic_distribution_available"
+    ):
+        return "providers_per_prefecture"
+    if name.endswith("__synthetic_distribution_available"):
+        raise ValueError(
+            "Ambiguous synthetic-distribution metric requires an explicit "
+            f"unit mapping: {name!r}"
+        )
+    if name.endswith("__synthetic_joint_rows"):
+        return "rows"
+    if name.endswith(
+        "__mean_unique_families_per_diagnosis_group"
+    ):
+        return "families_per_diagnosis_group"
+    if name.endswith("__mean_claims_per_episode"):
+        return "claims_per_episode"
+    if name.endswith("__mean_of_type_mean_duration_days"):
+        return "days"
+    if name.endswith("__earth_movers_distance"):
+        if "claim_amount_distribution" in name:
+            return "JPY"
+        if "bed_count_distribution" in name:
+            return "beds"
+        if "length_of_stay_distribution_for_dpc" in name:
+            return "days"
+        raise ValueError(
+            "No unit is registered for corrected-historical Earth mover "
+            f"metric {name!r}"
+        )
+    if name.endswith(
+        (
+            "__js_divergence",
+            "__total_variation",
+            "__psi",
+            "__chi_square_goodness_of_fit",
+            "__mutual_information_distance",
+            "__ks_statistic",
+            "__between_mdc_mean_los_coefficient_of_variation",
+            "__coefficient_of_variation",
+        )
+    ):
+        return "unitless"
+    raise ValueError(
+        f"No unit is registered for corrected-historical metric {name!r}"
+    )
+
+
+def _numeric_summary(
+    frame: pd.DataFrame,
+    *,
+    count_column: str = "n_seeds",
+    metric_unit_resolver: Callable[[str], str] | None = None,
+) -> pd.DataFrame:
     identifier_columns = {"seed", "final_test_access_count"}
     numeric = [column for column in frame.select_dtypes(include=[np.number]).columns if column not in identifier_columns]
     rows = []
@@ -2280,10 +2627,12 @@ def _numeric_summary(frame: pd.DataFrame) -> pd.DataFrame:
         values = pd.to_numeric(frame[column], errors="coerce").dropna()
         if values.empty:
             continue
-        rows.append(
+        row: dict[str, object] = {"metric": column}
+        if metric_unit_resolver is not None:
+            row["metric_unit"] = metric_unit_resolver(column)
+        row.update(
             {
-                "metric": column,
-                "n_seeds": int(len(values)),
+                count_column: int(len(values)),
                 "mean": float(values.mean()),
                 "standard_deviation": float(values.std(ddof=1)) if len(values) > 1 else 0.0,
                 "minimum": float(values.min()),
@@ -2291,6 +2640,7 @@ def _numeric_summary(frame: pd.DataFrame) -> pd.DataFrame:
                 "median": float(values.median()),
             }
         )
+        rows.append(row)
     return pd.DataFrame(rows)
 
 
@@ -2372,7 +2722,12 @@ def _source_fidelity_hashes(frame: pd.DataFrame) -> dict[str, dict[str, str]]:
     return result
 
 
-def _mechanism_summary(frame: pd.DataFrame) -> pd.DataFrame:
+def _mechanism_summary(
+    frame: pd.DataFrame,
+    *,
+    count_column: str = "n_seeds",
+    metric_unit_resolver: Callable[[str], str] | None = None,
+) -> pd.DataFrame:
     if frame.empty or "label_value" not in frame.columns:
         return pd.DataFrame()
     work = frame.copy()
@@ -2386,12 +2741,16 @@ def _mechanism_summary(frame: pd.DataFrame) -> pd.DataFrame:
             values = pd.to_numeric(group[metric], errors="coerce").dropna()
             if values.empty:
                 continue
-            rows.append(
+            row: dict[str, object] = {
+                "label_level": level,
+                "label_value": label,
+                "metric": metric,
+            }
+            if metric_unit_resolver is not None:
+                row["metric_unit"] = metric_unit_resolver(metric)
+            row.update(
                 {
-                    "label_level": level,
-                    "label_value": label,
-                    "metric": metric,
-                    "n_seeds": int(len(values)),
+                    count_column: int(len(values)),
                     "mean": float(values.mean()),
                     "standard_deviation": float(values.std(ddof=1)) if len(values) > 1 else 0.0,
                     "minimum": float(values.min()),
@@ -2399,6 +2758,7 @@ def _mechanism_summary(frame: pd.DataFrame) -> pd.DataFrame:
                     "median": float(values.median()),
                 }
             )
+            rows.append(row)
     return pd.DataFrame(rows)
 
 

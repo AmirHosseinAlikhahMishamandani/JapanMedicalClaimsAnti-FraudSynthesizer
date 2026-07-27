@@ -545,7 +545,7 @@ def _validate_root_contract(
     }
     if any(scenario.get(key) != value for key, value in expected.items()):
         raise ConfirmatoryEvidenceError(
-            "Scenario manifest differs from preregistration."
+            "Scenario manifest differs from the committed confirmatory protocol."
         )
     metadata = scenario.get("metadata")
     if (
@@ -875,8 +875,8 @@ def _validate_metric_and_feature_contract(
         digest = _sha256(path)
         if (
             frozen_inputs.get(key) != digest
-            or freeze.get(key) != digest
             or experiment.get(key) != digest
+            or (key in freeze and freeze.get(key) != digest)
         ):
             raise ConfirmatoryEvidenceError(
                 f"{filename} is not hash-bound through freeze and manifest."

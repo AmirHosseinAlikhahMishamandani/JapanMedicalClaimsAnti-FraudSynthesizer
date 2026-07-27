@@ -38,7 +38,7 @@ import pandas as pd  # noqa: E402
 
 
 ASSET_SCHEMA = "v13-manuscript-assets-v1"
-HISTORICAL_SCHEMA = "ten-scenario-corrected-aggregate-v1"
+HISTORICAL_SCHEMA = "ten-scenario-corrected-aggregate-v2"
 COMPARISON_SCHEMA = "old-vs-corrected-leakage-comparison-v2"
 CONFIRMATORY_SCHEMA = "confirmatory-evidence-export-v2"
 CONFIRMATORY_SCENARIO_ID = "confirmatory_seed_202611"
@@ -46,11 +46,45 @@ CONFIRMATORY_SEED = 202611
 CONFIRMATORY_ROLE = "independent_precommitted_confirmatory"
 CONFIRMATORY_POOLING = "excluded_from_primary_multiseed_aggregate"
 HISTORICAL_ROLE = "corrected_historical_diagnostic_supporting"
+HISTORICAL_SUMMARY_COUNT_FIELD = "n_scenarios"
 PUBLIC_FINAL_SCOPE = "precommitted_new_seed_single_access_final_interval"
 DEVELOPMENT_SCOPE = "confirmatory_development_nested_temporal_cv"
 SELECTION_METRIC = "fraud_amount_recovered_at_1pct"
 SELECTION_METRIC_UNIT = "JPY"
 PR_AUC_DEFINITION = "sklearn_average_precision_score_non_interpolated"
+HISTORICAL_TABLE_METRIC_UNITS = {
+    "pr_auc": "unitless",
+    "roc_auc": "unitless",
+    "brier_score": "squared_probability",
+    "ece": "probability",
+    "precision_at_1pct": "proportion",
+    "recall_at_1pct": "proportion",
+    "fraud_amount_recovered_at_1pct": "JPY",
+}
+HISTORICAL_MECHANISM_METRIC_UNITS = {
+    "pr_auc": "unitless",
+    "roc_auc": "unitless",
+    "precision_at_1pct": "proportion",
+    "amount_recovered_at_1pct": "JPY",
+}
+HISTORICAL_COMPARISON_METRIC_UNITS = {
+    "development_selection_value": "JPY",
+    "pr_auc": "unitless",
+    "roc_auc": "unitless",
+    "brier_score": "squared_probability",
+    "ece": "probability",
+    "precision_at_1pct": "proportion",
+    "recall_at_1pct": "proportion",
+    "fraud_amount_recovered_at_1pct": "JPY",
+    "mechanism_macro_pr_auc": "unitless",
+    "mechanism_macro_precision_at_1pct": "proportion",
+    "mechanism_total_amount_recovered_at_1pct": "JPY",
+    "ablation_all_features_mean_pr_auc": "unitless",
+    "ablation_all_features_mean_amount_recovered_at_1pct": "JPY",
+}
+_LATEX_TABULAR_END = (
+    chr(92) + "bottomrule\n" + chr(92) + "end{tabular}\n"
+)
 LEGACY_PR_AUC_DEFINITION = "legacy_trapezoidal_precision_recall_integral_without_origin"
 PR_NONCOMPARABILITY = "NOT_COMPARABLE_METRIC_IMPLEMENTATION_CHANGED"
 OVERALL_PR_COMPARABILITY = "COMPARABLE_COMMON_AVERAGE_PRECISION_DEFINITION"
@@ -594,6 +628,11 @@ def _load_historical(directory: Path) -> dict[str, Any]:
         manifest.get("schema_version") != HISTORICAL_SCHEMA
         or manifest.get("status") != "COMPLETE"
         or manifest.get("evidence_role") != HISTORICAL_ROLE
+        or manifest.get("pr_auc_definition") != PR_AUC_DEFINITION
+        or manifest.get("summary_count_field")
+        != HISTORICAL_SUMMARY_COUNT_FIELD
+        or manifest.get("comparison_metric_units")
+        != HISTORICAL_COMPARISON_METRIC_UNITS
         or manifest.get("scenario_ids") != list(SCENARIO_IDS)
         or manifest.get("scenario_count") != len(SCENARIO_IDS)
         or manifest.get("confirmatory_scenario_included") is not False
@@ -681,6 +720,7 @@ def _validate_historical_values(
         "selection_metric_unit",
         "final_test_access_count",
         "scenario_completion_sha256",
+        "pr_auc_definition",
         *HISTORICAL_TABLE_METRICS,
     }
     _require_columns(values, required, "corrected historical values")
@@ -704,6 +744,8 @@ def _validate_historical_values(
             )
     if set(values["evidence_role"].astype(str)) != {HISTORICAL_ROLE}:
         raise ValueError("Historical values have an invalid evidence role.")
+    if set(values["pr_auc_definition"].astype(str)) != {PR_AUC_DEFINITION}:
+        raise ValueError("Historical values have an invalid PR-AUC definition.")
     _validate_metric_identity(values, "historical values")
     if set(pd.to_numeric(values["final_test_access_count"], errors="raise")) != {1}:
         raise ValueError("Historical values do not report one final-test access.")
@@ -716,7 +758,8 @@ def _validate_historical_summary(
 ) -> None:
     required = {
         "metric",
-        "n_seeds",
+        "metric_unit",
+        HISTORICAL_SUMMARY_COUNT_FIELD,
         "mean",
         "standard_deviation",
         "minimum",
@@ -732,8 +775,12 @@ def _validate_historical_summary(
             raise ValueError(f"Historical summary lacks {metric}.")
         observed = indexed.loc[metric]
         source = pd.to_numeric(values[metric], errors="raise")
+        if str(observed["metric_unit"]) != HISTORICAL_TABLE_METRIC_UNITS[metric]:
+            raise ValueError(
+                f"Historical summary has the wrong unit for {metric}."
+            )
         expected = {
-            "n_seeds": len(source),
+            HISTORICAL_SUMMARY_COUNT_FIELD: len(source),
             "mean": source.mean(),
             "standard_deviation": source.std(ddof=1),
             "minimum": source.min(),
@@ -764,7 +811,8 @@ def _validate_mechanism_evidence(
         "label_level",
         "label_value",
         "metric",
-        "n_seeds",
+        "metric_unit",
+        HISTORICAL_SUMMARY_COUNT_FIELD,
         "mean",
         "standard_deviation",
         "minimum",
@@ -788,6 +836,20 @@ def _validate_mechanism_evidence(
         raise ValueError("Historical mechanism summary has an unknown metric.")
     if summary.duplicated(["label_level", "label_value", "metric"]).any():
         raise ValueError("Historical mechanism summary contains duplicate rows.")
+    expected_units = summary["metric"].astype(str).map(
+        HISTORICAL_MECHANISM_METRIC_UNITS
+    )
+    if (
+        expected_units.isna().any()
+        or not summary["metric_unit"].astype(str).eq(expected_units).all()
+        or not pd.to_numeric(
+            summary[HISTORICAL_SUMMARY_COUNT_FIELD],
+            errors="raise",
+        ).eq(len(SCENARIO_IDS)).all()
+    ):
+        raise ValueError(
+            "Historical mechanism summary has stale scenario counts or units."
+        )
     if any(
         _contains_identifier_token(value)
         for value in summary["label_value"].astype(str)
@@ -893,7 +955,21 @@ def _validate_comparison(
         old = pd.to_numeric(comparison[f"old_{key}"], errors="raise")
         corrected = pd.to_numeric(comparison[f"corrected_{key}"], errors="raise")
         delta = pd.to_numeric(comparison[f"delta_{key}"], errors="raise")
-        if not np.allclose(delta, corrected - old, rtol=0.0, atol=1e-12) or set(
+        # CSV round-trips of fold means expressed in absolute JPY can differ
+        # by a few 1e-11 yen after subtracting two ~1e7 values. Preserve a
+        # sub-micro-yen absolute tolerance for amount-valued fields while
+        # retaining the tighter probability-metric tolerance.
+        absolute_tolerance = (
+            1e-6
+            if "amount" in key or key == "development_selection_value"
+            else 1e-12
+        )
+        if not np.allclose(
+            delta,
+            corrected - old,
+            rtol=0.0,
+            atol=absolute_tolerance,
+        ) or set(
             comparison[f"comparability_{key}"].astype(str)
         ) != {"COMPARABLE_SAME_DEFINITION"}:
             raise ValueError(f"Comparable correction delta is invalid: {key}.")
@@ -1863,9 +1939,11 @@ def _build_reporting_frames(
         "aggregate_run_id",
         str(historical["manifest"]["aggregate_run_id"]),
     )
-    comparison_summary = _comparison_summary(historical["comparison"])
+    comparison_summary = _comparison_summary(
+        historical["comparison"],
+        historical["manifest"]["comparison_metric_units"],
+    )
     mechanism_summary = historical["mechanism_summary"].copy()
-    mechanism_summary["metric_unit"] = mechanism_summary["metric"].map(_metric_unit)
     mechanism_summary["metric_definition"] = mechanism_summary["metric"].map(
         lambda value: PR_AUC_DEFINITION if value == "pr_auc" else value
     )
@@ -1958,7 +2036,12 @@ def _build_reporting_frames(
     }
 
 
-def _comparison_summary(comparison: pd.DataFrame) -> pd.DataFrame:
+def _comparison_summary(
+    comparison: pd.DataFrame,
+    metric_units: dict[str, str],
+) -> pd.DataFrame:
+    if metric_units != HISTORICAL_COMPARISON_METRIC_UNITS:
+        raise ValueError("Historical comparison metric units are not exact.")
     rows: list[dict[str, Any]] = []
     for key in (*ALL_COMPARISON_KEYS, *COMPARABLE_KEYS):
         old = pd.to_numeric(comparison[f"old_{key}"], errors="raise")
@@ -1972,7 +2055,7 @@ def _comparison_summary(comparison: pd.DataFrame) -> pd.DataFrame:
         rows.append(
             {
                 "metric": key,
-                "unit": _metric_unit(key),
+                "unit": metric_units[key],
                 "scenario_count": len(comparison),
                 "old_mean": float(old.mean()),
                 "corrected_mean": float(corrected.mean()),
@@ -2607,8 +2690,11 @@ def _historical_tex(frame: pd.DataFrame) -> str:
         "\\begin{tabular}{lrrrrrr}\n"
         "\\toprule\n"
         "Scenario & Seed & AP & ROC-AUC & P@1\\% & R@1\\% & JPY@1\\% \\\\\n"
-        "\\midrule\n" + "\n".join(rows) + "\n\\bottomrule\n\\end{tabular}\n"
-        "% AP is non-interpolated sklearn average precision.\n"
+        "\\midrule\n"
+        + "\n".join(rows)
+        + "\n"
+        + _LATEX_TABULAR_END
+        + "% AP is non-interpolated sklearn average precision.\n"
     )
 
 
@@ -2643,9 +2729,12 @@ def _comparison_tex(frame: pd.DataFrame) -> str:
         "\\begin{tabular}{lrrrrl}\n"
         "\\toprule\n"
         "Metric & Old common & Old legacy & Corrected & Delta & Comparability \\\\\n"
-        "\\midrule\n" + "\n".join(rows) + "\n\\bottomrule\n\\end{tabular}\n"
-        "% Overall AP is directly comparable after recomputing the old scores "
-        "under the common definition. Mechanism and ablation PR deltas are withheld.\n"
+        "\\midrule\n"
+        + "\n".join(rows)
+        + "\n"
+        + _LATEX_TABULAR_END
+        + "% Overall AP is directly comparable after recomputing the old scores "
+        + "under the common definition. Mechanism and ablation PR deltas are withheld.\n"
     )
 
 
@@ -2657,7 +2746,7 @@ def _mechanism_tex(frame: pd.DataFrame) -> str:
                 [
                     _tex(str(row.label_value)),
                     _tex(str(row.metric)),
-                    str(int(row.n_seeds)),
+                    str(int(row.n_scenarios)),
                     _fmt(row.mean, 4),
                     _fmt(row.standard_deviation, 4),
                 ]
@@ -2668,9 +2757,12 @@ def _mechanism_tex(frame: pd.DataFrame) -> str:
         "% Generated by generate_v13_manuscript_assets.py\n"
         "\\begin{tabular}{llrrr}\n"
         "\\toprule\n"
-        "Mechanism & Metric & N & Mean & SD \\\\\n"
-        "\\midrule\n" + "\n".join(rows) + "\n\\bottomrule\n\\end{tabular}\n"
-        "% Mechanism PR-AUC rows use non-interpolated sklearn average precision.\n"
+        "Mechanism & Metric & Scenarios & Mean & SD \\\\\n"
+        "\\midrule\n"
+        + "\n".join(rows)
+        + "\n"
+        + _LATEX_TABULAR_END
+        + "% Mechanism PR-AUC rows use non-interpolated sklearn average precision.\n"
     )
 
 
@@ -2689,8 +2781,8 @@ def _confirmatory_tex(frame: pd.DataFrame) -> str:
         f"Recall at 1\\% & {_fmt(row['top_1pct_recall'], 4)} \\\\\n"
         "Fraud amount recovered at 1\\% (JPY) & "
         f"{_fmt(row['top_1pct_fraud_amount_recovered_yen'], 0)} \\\\\n"
-        "\\bottomrule\n\\end{tabular}\n"
-        "% AP is non-interpolated sklearn average precision.\n"
+        + _LATEX_TABULAR_END
+        + "% AP is non-interpolated sklearn average precision.\n"
     )
 
 
@@ -2727,10 +2819,11 @@ def _ablation_tex(frame: pd.DataFrame) -> str:
         "Normalized JPY \\\\\n"
         "\\midrule\n"
         + "\n".join(rows)
-        + "\n\\bottomrule\n\\end{tabular}\n"
-        "% Pre-final temporal development folds; AP and exact top-1% amount "
-        "recovery are reported separately. Amount normalization denominator "
-        f"is the all-features mean ({denominator:.6f} synthetic JPY).\n"
+        + "\n"
+        + _LATEX_TABULAR_END
+        + "% Pre-final temporal development folds; AP and exact top-1% amount "
+        + "recovery are reported separately. Amount normalization denominator "
+        + f"is the all-features mean ({denominator:.6f} synthetic JPY).\n"
     )
 
 
@@ -2759,9 +2852,10 @@ def _operational_tex(frame: pd.DataFrame) -> str:
         "Recovered JPY \\\\\n"
         "\\midrule\n"
         + "\n".join(rows)
-        + "\n\\bottomrule\n\\end{tabular}\n"
-        "% Thresholds were selected on the pre-final calibration interval and "
-        "evaluated once on the confirmatory final interval.\n"
+        + "\n"
+        + _LATEX_TABULAR_END
+        + "% Thresholds were selected on the pre-final calibration interval and "
+        + "evaluated once on the confirmatory final interval.\n"
     )
 
 
@@ -3103,13 +3197,6 @@ def _same_number(left: Any, right: Any) -> bool:
             abs_tol=1e-12,
         )
     )
-
-
-def _metric_unit(metric: Any) -> str:
-    value = str(metric)
-    if "amount" in value or value == "development_selection_value":
-        return "JPY"
-    return "proportion"
 
 
 def _contains_identifier_token(value: str) -> bool:

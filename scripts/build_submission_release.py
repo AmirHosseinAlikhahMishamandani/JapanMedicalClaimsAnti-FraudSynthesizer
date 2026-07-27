@@ -22,7 +22,11 @@ if str(SRC) not in sys.path:
 import pandas as pd  # noqa: E402
 
 from japan_claims_anti_fraud.experiments.aggregate_revision import (  # noqa: E402
+    CORRECTED_HISTORICAL_AGGREGATE_SCHEMA,
+    CORRECTED_HISTORICAL_COMPARISON_METRIC_UNITS,
     CORRECTED_HISTORICAL_SCENARIO_IDS,
+    CORRECTED_HISTORICAL_SUMMARY_COUNT_FIELD,
+    CORRECTED_PR_AUC_DEFINITION,
     validate_aggregate_artifacts,
     validate_aggregate_source_hashes,
 )
@@ -43,8 +47,11 @@ CONFIRMATORY_SCENARIO = "confirmatory_seed_202611"
 RELEASE_ID_PATTERN = re.compile(
     r"jdsa-404d6841-v13-confirmatory-202611-[0-9]{8}"
 )
-RELEASE_INVENTORY_SCHEMA = "v13-public-release-inventory-v2"
+RELEASE_INVENTORY_SCHEMA = "v13-public-release-inventory-v3"
 RELEASE_PAYLOAD_GRAPH_SCHEMA = "v13-release-payload-graph-v1"
+POST_EXECUTION_CHANGE_AUDIT_SCHEMA = (
+    "v13-post-execution-derived-change-audit-v1"
+)
 RELEASE_INVENTORY_PATH = "provenance/v13_release_inventory.json"
 V12_SUPERSESSION_NOTICE_PATH = "V12_SUPERSESSION_NOTICE.md"
 RELEASE_TRANSFORM_MANIFEST_PATH = (
@@ -148,6 +155,36 @@ PUBLIC_MODEL_FILES = (
     "fitted_transformed_feature_audit.csv",
     "fitted_transformed_feature_contract.json",
 )
+POST_EXECUTION_ALLOWED_CHANGED_PATHS = (
+    "README.md",
+    "docs/ARCHITECTURE_AND_ML_PROCESS.md",
+    "docs/DATA_SOURCES_AND_RIGHTS.md",
+    "docs/RUNBOOK.md",
+    "scripts/build_submission_release.py",
+    "scripts/build_v13_submission_package.py",
+    "scripts/generate_v12_manuscript_assets.py",
+    "scripts/generate_v13_manuscript_assets.py",
+    "scripts/validate_v13_submission.py",
+    "src/japan_claims_anti_fraud/experiments/aggregate_revision.py",
+    "src/japan_claims_anti_fraud/experiments/confirmatory_export.py",
+    "tests/test_assemble_v13_complete_manuscript_assets.py",
+    "tests/test_build_submission_release.py",
+    "tests/test_build_v13_submission_package.py",
+    "tests/test_confirmatory_export.py",
+    "tests/test_generate_v12_manuscript_assets.py",
+    "tests/test_generate_v13_manuscript_assets.py",
+    "tests/test_prepare_v12_manuscript_artifacts.py",
+    "tests/test_v12_multi_seed_aggregate.py",
+    "tests/test_v12_release_builder.py",
+    "tests/test_v13_corrected_historical.py",
+    "tests/test_validate_v13_submission.py",
+)
+DERIVED_TOOL_PATHS = (
+    "scripts/generate_v12_manuscript_assets.py",
+    "scripts/generate_v13_manuscript_assets.py",
+    "src/japan_claims_anti_fraud/experiments/aggregate_revision.py",
+    "src/japan_claims_anti_fraud/experiments/confirmatory_export.py",
+)
 
 
 def build_submission_release(
@@ -160,6 +197,7 @@ def build_submission_release(
     *,
     release_id: str,
     release_url: str | None = None,
+    protocol_commit: str | None = None,
     superseded_release_tag: str = SUPERSEDED_V12_RELEASE_TAG,
     superseded_release_url: str = SUPERSEDED_V12_RELEASE_URL,
 ) -> dict[str, object]:
@@ -187,10 +225,11 @@ def build_submission_release(
 
     historical_identity = _read_json(historical_root / "execution_identity.json")
     confirmatory_identity = _read_json(confirmatory_root / "execution_identity.json")
-    _validate_release_code_identity(
+    release_code_identity = _validate_release_code_identity(
         project_root,
         historical_identity,
         confirmatory_identity,
+        protocol_commit=protocol_commit,
     )
     _validate_corrected_historical_scenarios(
         historical_root,
@@ -234,6 +273,7 @@ def build_submission_release(
             _release_overview(
                 release_id,
                 current_release_url,
+                release_code_identity,
                 historical_identity,
                 confirmatory_identity,
                 historical_manifest,
@@ -246,8 +286,30 @@ def build_submission_release(
         provenance.write_bytes(
             _json_bytes(
                 {
-                    "schema_version": "jdsa-dual-provenance-release-v2",
+                    "schema_version": "jdsa-dual-provenance-release-v3",
                     "release_id": release_id,
+                    "public_code": {
+                        "code_commit": release_code_identity["code_commit"],
+                        "public_commit": release_code_identity["public_commit"],
+                        "git_tree": release_code_identity["public_git_tree"],
+                        "protocol_commit": release_code_identity[
+                            "protocol_commit"
+                        ],
+                        "execution_commit": release_code_identity[
+                            "execution_commit"
+                        ],
+                        "execution_git_tree": release_code_identity[
+                            "execution_git_tree"
+                        ],
+                        "post_execution_change_audit_sha256": (
+                            release_code_identity[
+                                "post_execution_change_audit"
+                            ]["audit_payload_sha256"]
+                        ),
+                        "derived_tool_sha256": release_code_identity[
+                            "derived_tool_sha256"
+                        ],
+                    },
                     "historical_corrected": {
                         "evidence_role": "corrected_diagnostic_supporting_with_prior_campaign_access",
                         "code_commit": historical_identity["git_commit"],
@@ -316,6 +378,7 @@ def build_submission_release(
                     release_url=current_release_url,
                     historical_identity=historical_identity,
                     confirmatory_identity=confirmatory_identity,
+                    release_code_identity=release_code_identity,
                     historical_manifest=historical_manifest,
                     historical_manifest_path=historical_manifest_path,
                     confirmatory_manifest=confirmatory_manifest,
@@ -333,8 +396,22 @@ def build_submission_release(
         metadata = {
             "release_id": release_id,
             "release_url": current_release_url,
-            "historical_code_commit": historical_identity["git_commit"],
-            "confirmatory_code_commit": confirmatory_identity["git_commit"],
+            "historical_execution_commit": historical_identity["git_commit"],
+            "confirmatory_execution_commit": confirmatory_identity["git_commit"],
+            "code_commit": release_code_identity["code_commit"],
+            "public_commit": release_code_identity["public_commit"],
+            "public_git_tree": release_code_identity["public_git_tree"],
+            "protocol_commit": release_code_identity["protocol_commit"],
+            "execution_commit": release_code_identity["execution_commit"],
+            "execution_git_tree": release_code_identity[
+                "execution_git_tree"
+            ],
+            "post_execution_change_audit_sha256": release_code_identity[
+                "post_execution_change_audit"
+            ]["audit_payload_sha256"],
+            "derived_tool_sha256": release_code_identity[
+                "derived_tool_sha256"
+            ],
             "confirmatory_scenario_id": CONFIRMATORY_SCENARIO,
             "confirmatory_pooling_policy": (
                 "excluded_from_primary_multiseed_aggregate"
@@ -407,6 +484,19 @@ def build_submission_release(
                 "double_build_verification": receipt["double_build_verification"],
                 "archive_validation": validation,
                 "release_url": current_release_url,
+                "code_commit": release_code_identity["code_commit"],
+                "public_commit": release_code_identity["public_commit"],
+                "public_git_tree": release_code_identity["public_git_tree"],
+                "protocol_commit": release_code_identity["protocol_commit"],
+                "execution_commit": release_code_identity[
+                    "execution_commit"
+                ],
+                "execution_git_tree": release_code_identity[
+                    "execution_git_tree"
+                ],
+                "post_execution_change_audit": release_code_identity[
+                    "post_execution_change_audit"
+                ],
                 "v13_release_inventory_sha256": _sha256(
                     release_inventory
                 ),
@@ -647,6 +737,7 @@ def _v13_release_inventory(
     release_url: str,
     historical_identity: dict[str, object],
     confirmatory_identity: dict[str, object],
+    release_code_identity: dict[str, object],
     historical_manifest: dict[str, object],
     historical_manifest_path: Path,
     confirmatory_manifest: dict[str, object],
@@ -676,8 +767,14 @@ def _v13_release_inventory(
         or confirmatory_manifest.get("code_commit")
         != confirmatory_identity.get("git_commit")
         or historical_manifest.get("schema_version")
-        != "ten-scenario-corrected-aggregate-v1"
+        != CORRECTED_HISTORICAL_AGGREGATE_SCHEMA
         or historical_manifest.get("status") != "COMPLETE"
+        or historical_manifest.get("pr_auc_definition")
+        != CORRECTED_PR_AUC_DEFINITION
+        or historical_manifest.get("summary_count_field")
+        != CORRECTED_HISTORICAL_SUMMARY_COUNT_FIELD
+        or historical_manifest.get("comparison_metric_units")
+        != CORRECTED_HISTORICAL_COMPARISON_METRIC_UNITS
         or historical_manifest.get("scenario_ids")
         != list(HISTORICAL_SCENARIOS)
         or not isinstance(historical_aggregate_run_id, str)
@@ -713,8 +810,20 @@ def _v13_release_inventory(
         "schema_version": RELEASE_INVENTORY_SCHEMA,
         "release_tag": release_id,
         "release_url": release_url,
-        "code_commit": confirmatory_identity["git_commit"],
-        "git_tree": confirmatory_identity["git_tree"],
+        "code_commit": release_code_identity["code_commit"],
+        "public_commit": release_code_identity["public_commit"],
+        "git_tree": release_code_identity["public_git_tree"],
+        "protocol_commit": release_code_identity["protocol_commit"],
+        "execution_commit": release_code_identity["execution_commit"],
+        "execution_git_tree": release_code_identity[
+            "execution_git_tree"
+        ],
+        "post_execution_change_audit": release_code_identity[
+            "post_execution_change_audit"
+        ],
+        "derived_tool_sha256": release_code_identity[
+            "derived_tool_sha256"
+        ],
         "confirmatory": {
             "path": (
                 "confirmatory/evidence/"
@@ -803,6 +912,7 @@ leakage-safe replacement evidence.
 def _release_overview(
     release_id: str,
     release_url: str,
+    release_code_identity: dict[str, object],
     historical_identity: dict[str, object],
     confirmatory_identity: dict[str, object],
     historical_manifest: dict[str, object],
@@ -821,13 +931,19 @@ def _release_overview(
 This is the manuscript-specific, aggregate-only reproducibility companion for revision `jdsa-404d6841`.
 
 - Public release URL: {release_url}
+- Public packaged-code and tag commit: `{release_code_identity["public_commit"]}`
+- Public packaged-code Git tree: `{release_code_identity["public_git_tree"]}`
+- Protocol commit: `{release_code_identity["protocol_commit"]}`
+- Scenario execution commit: `{release_code_identity["execution_commit"]}`
+- Scenario execution Git tree: `{release_code_identity["execution_git_tree"]}`
 - Confirmatory combined run ID: `{confirmatory_run_ids["combined_run_id"]}`
 - Corrected historical aggregate run ID: `{historical_run_id}`
 
 ## Evidence roles
 
-- Corrected historical diagnostics: ten scenarios rebuilt under the v13 leakage-safe feature contract at commit `{historical_identity["git_commit"]}`. Their deterministic final partitions had prior diagnostic-campaign access and are not described as never-seen holdouts.
-- Precommitted confirmation: `{CONFIRMATORY_SCENARIO}` at commit `{confirmatory_identity["git_commit"]}`, generated only after the protocol commit and evaluated once after model, calibrator, and threshold freeze according to the included process attestation and access ledger.
+- Corrected historical diagnostics: ten scenarios executed under the v13 leakage-safe feature contract at execution commit `{historical_identity["git_commit"]}`. Their deterministic final partitions had prior diagnostic-campaign access and are not described as never-seen holdouts.
+- Precommitted confirmation: `{CONFIRMATORY_SCENARIO}` at execution commit `{confirmatory_identity["git_commit"]}`, generated only after the protocol commit and evaluated once after model, calibrator, and threshold freeze according to the included process attestation and access ledger.
+- Aggregate/export/release derivation uses the public descendant commit `{release_code_identity["public_commit"]}`. Its exact post-execution path-and-blob audit is sealed in `provenance/v13_release_inventory.json`; no evaluation-affecting execution path changed.
 - The confirmatory seed is intentionally excluded from the corrected historical five-seed aggregate and ten-scenario sensitivity table.
 - The v12 release and seed-202609 confirmation are retained only as superseded historical audit records; neither supplies current manuscript evidence.
 
@@ -870,12 +986,87 @@ def _validate_confirmatory_evidence_allowlist(root: Path) -> None:
         )
 
 
+def _git_bytes(project_root: Path, *args: str) -> bytes:
+    result = subprocess.run(
+        ["git", *args],
+        cwd=project_root,
+        check=False,
+        capture_output=True,
+    )
+    if result.returncode != 0:
+        raise ValueError(
+            "Git identity command failed: "
+            f"git {' '.join(args)}: "
+            f"{result.stderr.decode('utf-8', errors='replace').strip()}"
+        )
+    return result.stdout
+
+
+def _git_text(project_root: Path, *args: str) -> str:
+    return _git_bytes(project_root, *args).decode(
+        "utf-8",
+        errors="strict",
+    ).strip()
+
+
+def _git_blob_at(
+    project_root: Path,
+    revision: str,
+    relative: str,
+    *,
+    required: bool,
+) -> bytes | None:
+    tree_entry = _git_bytes(
+        project_root,
+        "ls-tree",
+        "-z",
+        revision,
+        "--",
+        relative,
+    )
+    if not tree_entry:
+        if required:
+            raise ValueError(
+                f"Required Git blob is absent at {revision}:{relative}"
+            )
+        return None
+    records = [record for record in tree_entry.split(b"\0") if record]
+    if len(records) != 1:
+        raise ValueError(
+            f"Git tree lookup is ambiguous at {revision}:{relative}"
+        )
+    try:
+        metadata, raw_path = records[0].split(b"\t", maxsplit=1)
+        raw_mode, raw_type, raw_object = metadata.split(b" ", maxsplit=2)
+    except ValueError as exc:
+        raise ValueError(
+            f"Git tree lookup is malformed at {revision}:{relative}"
+        ) from exc
+    if (
+        raw_path.decode("utf-8", errors="surrogateescape") != relative
+        or raw_type != b"blob"
+        or raw_mode not in {b"100644", b"100755"}
+    ):
+        raise ValueError(
+            "Symlink, submodule, tree, or unsupported Git mode is not "
+            f"permitted at {revision}:{relative}"
+        )
+    return _git_bytes(
+        project_root,
+        "cat-file",
+        "blob",
+        raw_object.decode("ascii"),
+    )
+
+
 def _validate_release_code_identity(
     project_root: Path,
     historical_identity: dict[str, object],
     confirmatory_identity: dict[str, object],
-) -> None:
-    """Require packaged code to be the exact shared execution commit."""
+    *,
+    protocol_commit: str | None = None,
+) -> dict[str, object]:
+    """Seal immutable execution provenance and one narrow public descendant."""
 
     for label, identity in [
         ("historical", historical_identity),
@@ -920,30 +1111,76 @@ def _validate_release_code_identity(
     declared = confirmatory_identity.get("input_file_sha256")
     if not isinstance(declared, dict) or not declared:
         raise ValueError("Execution identity lacks its input-file hash universe.")
+    execution_commit = str(confirmatory_identity.get("git_commit", ""))
+    execution_git_tree = str(confirmatory_identity.get("git_tree", ""))
+    if (
+        re.fullmatch(r"[0-9a-f]{40}", execution_commit) is None
+        or re.fullmatch(r"[0-9a-f]{40}", execution_git_tree) is None
+    ):
+        raise ValueError("Execution identity lacks a canonical commit and tree.")
     for raw_relative, raw_digest in declared.items():
         relative = Path(str(raw_relative))
-        if relative.is_absolute() or ".." in relative.parts:
+        if (
+            relative.is_absolute()
+            or ".." in relative.parts
+            or "\\" in str(raw_relative)
+        ):
             raise ValueError(f"Unsafe execution-identity path: {raw_relative}")
-        path = project_root / relative
-        if not path.is_file() or _sha256(path) != str(raw_digest):
+        payload = _git_blob_at(
+            project_root,
+            execution_commit,
+            relative.as_posix(),
+            required=True,
+        )
+        if (
+            payload is None
+            or hashlib.sha256(payload).hexdigest() != str(raw_digest)
+        ):
             raise ValueError(
-                f"Packaged project differs from execution input: {raw_relative}"
+                "Execution commit blob differs from its sealed input hash: "
+                f"{raw_relative}"
             )
-    for revision, expected in [
-        ("HEAD", confirmatory_identity.get("git_commit")),
-        ("HEAD^{tree}", confirmatory_identity.get("git_tree")),
-    ]:
+    observed_execution_tree = _git_text(
+        project_root,
+        "rev-parse",
+        f"{execution_commit}^{{tree}}",
+    )
+    if observed_execution_tree != execution_git_tree:
+        raise ValueError(
+            "Execution commit does not resolve to the sealed execution Git tree."
+        )
+    public_commit = _git_text(project_root, "rev-parse", "--verify", "HEAD")
+    public_git_tree = _git_text(project_root, "rev-parse", "HEAD^{tree}")
+    resolved_protocol_commit = str(protocol_commit or execution_commit)
+    if re.fullmatch(r"[0-9a-f]{40}", resolved_protocol_commit) is None:
+        raise ValueError("Protocol commit must be a full lowercase Git commit.")
+    _git_text(
+        project_root,
+        "cat-file",
+        "-e",
+        f"{resolved_protocol_commit}^{{commit}}",
+    )
+    for ancestor, descendant, label in (
+        (
+            resolved_protocol_commit,
+            execution_commit,
+            "protocol commit is not an ancestor of the execution commit",
+        ),
+        (
+            execution_commit,
+            public_commit,
+            "execution commit is not an ancestor of the public code commit",
+        ),
+    ):
         result = subprocess.run(
-            ["git", "rev-parse", revision],
+            ["git", "merge-base", "--is-ancestor", ancestor, descendant],
             cwd=project_root,
             check=False,
             capture_output=True,
             text=True,
         )
-        if result.returncode != 0 or result.stdout.strip() != expected:
-            raise ValueError(
-                f"Packaged project revision differs from execution {revision}."
-            )
+        if result.returncode != 0:
+            raise ValueError(label)
     status = subprocess.run(
         [
             "git",
@@ -958,9 +1195,131 @@ def _validate_release_code_identity(
     )
     if status.returncode != 0 or status.stdout.strip():
         raise ValueError(
-            "Packaged repository differs from its committed execution state: "
+            "Public packaged-code repository must be completely clean: "
             f"{status.stdout.strip() or status.stderr.strip()}"
         )
+    changed_status = _git_bytes(
+        project_root,
+        "diff",
+        "--name-status",
+        "-z",
+        f"{execution_commit}..{public_commit}",
+    )
+    fields = changed_status.split(b"\0")
+    if fields and fields[-1] == b"":
+        fields.pop()
+    changed: dict[str, str] = {}
+    position = 0
+    while position < len(fields):
+        raw_status = fields[position].decode("ascii", errors="strict")
+        position += 1
+        if position >= len(fields):
+            raise ValueError("Public descendant Git diff is malformed.")
+        raw_path = fields[position].decode(
+            "utf-8",
+            errors="surrogateescape",
+        )
+        position += 1
+        if raw_status.startswith(("R", "C")):
+            if position < len(fields):
+                position += 1
+            raise ValueError(
+                "Post-execution renames or copies are not permitted."
+            )
+        if raw_status not in {"A", "M"}:
+            raise ValueError(
+                "Post-execution deletion/type/submodule/unsafe status is not "
+                f"permitted: {raw_status} {raw_path}"
+            )
+        path = Path(raw_path)
+        if (
+            path.is_absolute()
+            or ".." in path.parts
+            or "\\" in raw_path
+            or path.as_posix() != raw_path
+            or raw_path in changed
+        ):
+            raise ValueError(f"Unsafe post-execution changed path: {raw_path}")
+        changed[raw_path] = raw_status
+    allowed_paths = list(POST_EXECUTION_ALLOWED_CHANGED_PATHS)
+    observed_paths = sorted(changed)
+    if observed_paths != allowed_paths:
+        raise ValueError(
+            "Public descendant differs from the exact post-execution "
+            "derived-tooling/docs/test path set: "
+            f"missing={sorted(set(allowed_paths) - set(observed_paths))} "
+            f"extra={sorted(set(observed_paths) - set(allowed_paths))}"
+        )
+    changed_files: dict[str, dict[str, object]] = {}
+    for relative in observed_paths:
+        base_payload = _git_blob_at(
+            project_root,
+            execution_commit,
+            relative,
+            required=changed[relative] == "M",
+        )
+        public_payload = _git_blob_at(
+            project_root,
+            public_commit,
+            relative,
+            required=True,
+        )
+        if public_payload is None or (
+            changed[relative] == "A" and base_payload is not None
+        ):
+            raise ValueError(
+                f"Post-execution Git status does not match blobs for {relative}."
+            )
+        changed_files[relative] = {
+            "status": changed[relative],
+            "execution_blob_sha256": (
+                hashlib.sha256(base_payload).hexdigest()
+                if base_payload is not None
+                else None
+            ),
+            "public_blob_sha256": hashlib.sha256(
+                public_payload
+            ).hexdigest(),
+        }
+    audit_payload: dict[str, object] = {
+        "schema_version": POST_EXECUTION_CHANGE_AUDIT_SCHEMA,
+        "status": "PASS",
+        "protocol_commit": resolved_protocol_commit,
+        "execution_commit": execution_commit,
+        "execution_git_tree": execution_git_tree,
+        "code_commit": public_commit,
+        "public_commit": public_commit,
+        "public_git_tree": public_git_tree,
+        "allowed_changed_paths": allowed_paths,
+        "observed_changed_paths": observed_paths,
+        "changed_path_set_sha256": _records_sha256(observed_paths),
+        "changed_files": changed_files,
+        "changed_file_records_sha256": _records_sha256(changed_files),
+        "evaluation_affecting_path_changed": False,
+    }
+    audit_payload["audit_payload_sha256"] = _records_sha256(audit_payload)
+    derived_tool_sha256 = {
+        relative: hashlib.sha256(
+            _git_blob_at(
+                project_root,
+                public_commit,
+                relative,
+                required=True,
+            )
+            or b""
+        ).hexdigest()
+        for relative in DERIVED_TOOL_PATHS
+    }
+    return {
+        "code_commit": public_commit,
+        "public_commit": public_commit,
+        "public_git_tree": public_git_tree,
+        "protocol_commit": resolved_protocol_commit,
+        "execution_commit": execution_commit,
+        "execution_git_tree": execution_git_tree,
+        "post_execution_change_audit": audit_payload,
+        "derived_tool_sha256": derived_tool_sha256,
+    }
 
 
 def _validate_confirmatory_export_against_run(
@@ -1281,6 +1640,13 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "--protocol-commit",
+        help=(
+            "Full commit containing the pre-execution protocol. Defaults to "
+            "the sealed execution commit."
+        ),
+    )
+    parser.add_argument(
         "--superseded-release-tag",
         default=SUPERSEDED_V12_RELEASE_TAG,
     )
@@ -1298,6 +1664,7 @@ def main(argv: list[str] | None = None) -> int:
         args.release_zip,
         release_id=args.release_id,
         release_url=args.release_url,
+        protocol_commit=args.protocol_commit,
         superseded_release_tag=args.superseded_release_tag,
         superseded_release_url=args.superseded_release_url,
     )

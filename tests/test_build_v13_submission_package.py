@@ -94,6 +94,15 @@ def _git(repo: Path, *args: str) -> str:
     return completed.stdout.strip()
 
 
+def _git_bytes(repo: Path, *args: str) -> bytes:
+    completed = subprocess.run(
+        ["git", "-C", str(repo), *args],
+        check=True,
+        capture_output=True,
+    )
+    return completed.stdout
+
+
 def _mapping(
     source: Path,
     archive_path: str,
@@ -145,29 +154,128 @@ def _write_csv(
 def _production_release_items(
     release_input: Path,
     *,
+    repository: Path,
     release_tag: str,
     release_url: str,
     previous_tag: str,
     previous_url: str,
     code_commit: str,
     git_tree: str,
+    protocol_commit: str,
+    execution_commit: str,
+    execution_git_tree: str,
     confirmatory_run_ids: dict[str, str],
     historical_aggregate_run_id: str,
     primary_diagnostic_run_ids: dict[str, str],
 ) -> tuple[list[ReleaseItem], dict[str, Path | str]]:
     """Create the full production-shaped release graph used by the consumer."""
 
-    protocol_sha256 = "a" * 64
+    protocol_payload = _git_bytes(
+        repository,
+        "show",
+        f"{protocol_commit}:{package.CONFIRMATORY_PROTOCOL_PATH}",
+    )
+    protocol_sha256 = package._sha256_bytes(protocol_payload)
     freeze_sha256 = "b" * 64
     access_sha256 = "c" * 64
     special_sources: dict[str, Path] = {}
+    changed_files: dict[str, dict[str, str | None]] = {}
+    for relative in package.POST_EXECUTION_ALLOWED_CHANGED_PATHS:
+        public_payload = _git_bytes(
+            repository,
+            "show",
+            f"{code_commit}:{relative}",
+        )
+        execution_exists = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repository),
+                "cat-file",
+                "-e",
+                f"{execution_commit}:{relative}",
+            ],
+            check=False,
+            capture_output=True,
+        ).returncode == 0
+        execution_payload = (
+            _git_bytes(
+                repository,
+                "show",
+                f"{execution_commit}:{relative}",
+            )
+            if execution_exists
+            else None
+        )
+        changed_files[relative] = {
+            "status": "M" if execution_exists else "A",
+            "execution_blob_sha256": (
+                package._sha256_bytes(execution_payload)
+                if execution_payload is not None
+                else None
+            ),
+            "public_blob_sha256": package._sha256_bytes(public_payload),
+        }
+    post_execution_audit: dict[str, object] = {
+        "schema_version": package.POST_EXECUTION_CHANGE_AUDIT_SCHEMA,
+        "status": "PASS",
+        "protocol_commit": protocol_commit,
+        "execution_commit": execution_commit,
+        "execution_git_tree": execution_git_tree,
+        "code_commit": code_commit,
+        "public_commit": code_commit,
+        "public_git_tree": git_tree,
+        "allowed_changed_paths": list(
+            package.POST_EXECUTION_ALLOWED_CHANGED_PATHS
+        ),
+        "observed_changed_paths": list(
+            package.POST_EXECUTION_ALLOWED_CHANGED_PATHS
+        ),
+        "changed_path_set_sha256": package._records_sha256(
+            list(package.POST_EXECUTION_ALLOWED_CHANGED_PATHS)
+        ),
+        "changed_files": changed_files,
+        "changed_file_records_sha256": package._records_sha256(
+            changed_files
+        ),
+        "evaluation_affecting_path_changed": False,
+    }
+    post_execution_audit["audit_payload_sha256"] = (
+        package._records_sha256(post_execution_audit)
+    )
+    derived_tool_sha256 = {
+        relative: package._sha256_bytes(
+            _git_bytes(repository, "show", f"{code_commit}:{relative}")
+        )
+        for relative in package.DERIVED_TOOL_PATHS
+    }
+    execution_identity_base = {
+        "schema_version": "revision-execution-identity-v2",
+        "git_commit": execution_commit,
+        "git_tree": execution_git_tree,
+        "input_file_sha256": {"fixture": "d" * 64},
+    }
+    execution_identity = {
+        **execution_identity_base,
+        "fingerprint_sha256": package._records_sha256(
+            execution_identity_base
+        ),
+    }
+    for archive_path in (
+        "historical_corrected/provenance/execution_identity.json",
+        "confirmatory/provenance/execution_identity.json",
+    ):
+        special_sources[archive_path] = _write_json(
+            release_input / "payload" / archive_path,
+            execution_identity,
+        )
     confirmatory_manifest = _write_json(
         release_input / package.V13_RELEASE_CONFIRMATORY_MANIFEST_PATH,
         {
             "schema_version": "confirmatory-evidence-export-v2",
             "validation_status": "PASS",
             "scenario_id": "confirmatory_seed_202611",
-            "code_commit": code_commit,
+            "code_commit": execution_commit,
             "run_ids": confirmatory_run_ids,
             "protocol_sha256": protocol_sha256,
             "freeze_sha256": freeze_sha256,
@@ -180,8 +288,13 @@ def _production_release_items(
     historical_manifest = _write_json(
         release_input / package.V13_RELEASE_HISTORICAL_MANIFEST_PATH,
         {
-            "schema_version": "ten-scenario-corrected-aggregate-v1",
+            "schema_version": "ten-scenario-corrected-aggregate-v2",
             "status": "COMPLETE",
+            "pr_auc_definition": package.V13_PR_AUC_DEFINITION,
+            "summary_count_field": "n_scenarios",
+            "comparison_metric_units": (
+                package.V13_HISTORICAL_COMPARISON_METRIC_UNITS
+            ),
             "aggregate_run_id": historical_aggregate_run_id,
             "primary_diagnostic_run_ids": primary_diagnostic_run_ids,
             "scenario_ids": list(package.V13_HISTORICAL_SCENARIO_IDS),
@@ -206,6 +319,58 @@ def _production_release_items(
             f"Confirmatory run: {confirmatory_run_ids['combined_run_id']}\n\n"
             f"Historical aggregate: {historical_aggregate_run_id}\n"
         ),
+    )
+    special_sources["provenance/dual_provenance_manifest.json"] = _write_json(
+        release_input / "provenance/dual_provenance_manifest.json",
+        {
+            "schema_version": "jdsa-dual-provenance-release-v3",
+            "release_id": release_tag,
+            "public_code": {
+                "code_commit": code_commit,
+                "public_commit": code_commit,
+                "git_tree": git_tree,
+                "protocol_commit": protocol_commit,
+                "execution_commit": execution_commit,
+                "execution_git_tree": execution_git_tree,
+                "post_execution_change_audit_sha256": (
+                    post_execution_audit["audit_payload_sha256"]
+                ),
+                "derived_tool_sha256": derived_tool_sha256,
+            },
+            "historical_corrected": {
+                "evidence_role": (
+                    "corrected_diagnostic_supporting_with_prior_campaign_access"
+                ),
+                "code_commit": execution_commit,
+                "git_tree": execution_git_tree,
+                "execution_fingerprint_sha256": execution_identity[
+                    "fingerprint_sha256"
+                ],
+                "scenario_ids": list(package.V13_HISTORICAL_SCENARIO_IDS),
+            },
+            "confirmatory": {
+                "evidence_role": "independent_precommitted_confirmatory",
+                "pooling_policy": (
+                    "excluded_from_primary_multiseed_aggregate"
+                ),
+                "code_commit": execution_commit,
+                "git_tree": execution_git_tree,
+                "execution_fingerprint_sha256": execution_identity[
+                    "fingerprint_sha256"
+                ],
+                "scenario_id": "confirmatory_seed_202611",
+                "protocol_sha256": protocol_sha256,
+                "freeze_sha256": freeze_sha256,
+                "access_ledger_sha256": access_sha256,
+                "evidence_manifest_sha256": package._sha256(
+                    confirmatory_manifest
+                ),
+            },
+            "confidential_or_real_claim_data_included": False,
+            "row_level_synthetic_data_included": False,
+            "rights_unresolved_reference_data_included": False,
+            "manuscript_or_reviewer_response_included": False,
+        },
     )
     confirmatory_run_id = confirmatory_run_ids["combined_run_id"]
     selected_model = "logistic"
@@ -607,6 +772,7 @@ def _production_release_items(
             "precision_at_1pct": 0.61 + index / 100,
             "recall_at_1pct": 0.21 + index / 100,
             "fraud_amount_recovered_at_1pct": 700000 + index,
+            "pr_auc_definition": package.V13_PR_AUC_DEFINITION,
         }
         for index, scenario_id in enumerate(
             package.V13_HISTORICAL_SCENARIO_IDS
@@ -630,6 +796,7 @@ def _production_release_items(
             "precision_at_1pct",
             "recall_at_1pct",
             "fraud_amount_recovered_at_1pct",
+            "pr_auc_definition",
         ),
         ten_rows,
     )
@@ -651,7 +818,8 @@ def _production_release_items(
             "label_level",
             "label_value",
             "metric",
-            "n_seeds",
+            "metric_unit",
+            "n_scenarios",
             "mean",
             "standard_deviation",
             "minimum",
@@ -663,7 +831,16 @@ def _production_release_items(
                 "label_level": "mechanism",
                 "label_value": "upcoding",
                 "metric": metric,
-                "n_seeds": 10,
+                "metric_unit": (
+                    "JPY"
+                    if metric == "amount_recovered_at_1pct"
+                    else (
+                        "proportion"
+                        if metric == "precision_at_1pct"
+                        else "unitless"
+                    )
+                ),
+                "n_scenarios": 10,
                 "mean": 0.77 + index / 100,
                 "standard_deviation": 0.01,
                 "minimum": 0.7,
@@ -823,19 +1000,31 @@ def _production_release_items(
         ],
     )
 
+    public_source_paths = _git(
+        repository,
+        "ls-tree",
+        "-r",
+        "--name-only",
+        code_commit,
+        "--",
+        "README.md",
+        "LICENSE",
+        "pyproject.toml",
+        "requirements.txt",
+        "requirements-dev.txt",
+        "main.py",
+        "src",
+        "configs",
+        "scripts",
+        "docs",
+    ).splitlines()
+    for relative in public_source_paths:
+        special_sources[f"code/{relative}"] = repository / relative
+
     payload_paths = {
         *package.V13_RELEASE_REQUIRED_PATHS,
         "provenance/dual_provenance_manifest.json",
-        "code/README.md",
-        "code/LICENSE",
-        "code/pyproject.toml",
-        "code/requirements.txt",
-        "code/requirements-dev.txt",
-        "code/main.py",
-        "code/src/example.py",
-        "code/configs/example.yaml",
-        "code/scripts/example.py",
-        "code/docs/README.md",
+        *(f"code/{relative}" for relative in public_source_paths),
         "historical_corrected/provenance/execution_identity.json",
         "confirmatory/provenance/execution_identity.json",
         "confirmatory/provenance/preaccess_attestation.json",
@@ -929,7 +1118,13 @@ def _production_release_items(
             "release_tag": release_tag,
             "release_url": release_url,
             "code_commit": code_commit,
+            "public_commit": code_commit,
             "git_tree": git_tree,
+            "protocol_commit": protocol_commit,
+            "execution_commit": execution_commit,
+            "execution_git_tree": execution_git_tree,
+            "post_execution_change_audit": post_execution_audit,
+            "derived_tool_sha256": derived_tool_sha256,
             "confirmatory": {
                 "path": package.V13_RELEASE_CONFIRMATORY_MANIFEST_PATH,
                 "private_source_sha256": package._sha256(
@@ -1182,28 +1377,38 @@ def _legacy_fixture(tmp_path: Path) -> tuple[Path, dict[str, object]]:
             }
         ),
         "corrected_historical_five_seed_summary": (
-            "aggregate_run_id,seed,pr_auc\n"
-            f"{historical_aggregate_run_id},202604,0.80\n"
+            "aggregate_run_id,seed,pr_auc,pr_auc_definition\n"
+            f"{historical_aggregate_run_id},202604,0.80,"
+            f"{package.V13_PR_AUC_DEFINITION}\n"
         ),
         "corrected_ten_scenario_summary": (
-            "aggregate_run_id,scenario_id,seed,pr_auc\n"
-            f"{historical_aggregate_run_id},primary_seed_202604,202604,0.80\n"
+            "aggregate_run_id,scenario_id,seed,pr_auc,pr_auc_definition\n"
+            f"{historical_aggregate_run_id},primary_seed_202604,202604,0.80,"
+            f"{package.V13_PR_AUC_DEFINITION}\n"
         ),
         "corrected_scenario_sensitivity_summary": (
-            "aggregate_run_id,scenario_id,metric,value\n"
-            f"{historical_aggregate_run_id},low_rate,pr_auc,0.78\n"
+            "aggregate_run_id,scenario_id,metric,metric_unit,"
+            "metric_definition,value\n"
+            f"{historical_aggregate_run_id},low_rate,pr_auc,unitless,"
+            f"{package.V13_PR_AUC_DEFINITION},0.78\n"
         ),
         "mechanism_summary": (
-            "aggregate_run_id,mechanism,metric,value\n"
-            f"{historical_aggregate_run_id},upcoding,pr_auc,0.77\n"
+            "aggregate_run_id,mechanism,metric,metric_unit,"
+            "metric_definition,value\n"
+            f"{historical_aggregate_run_id},upcoding,pr_auc,unitless,"
+            f"{package.V13_PR_AUC_DEFINITION},0.77\n"
         ),
         "subtype_summary": (
-            "aggregate_run_id,subtype,metric,value\n"
-            f"{historical_aggregate_run_id},billing,pr_auc,0.76\n"
+            "aggregate_run_id,subtype,metric,metric_unit,"
+            "metric_definition,value\n"
+            f"{historical_aggregate_run_id},billing,requested_count,count,"
+            "mean_across_five_primary_seeds_of_requested_count,10\n"
         ),
         "corrected_ablation_source": (
-            "aggregate_run_id,ablation,metric,value\n"
-            f"{historical_aggregate_run_id},amount_blind,pr_auc,0.70\n"
+            "aggregate_run_id,ablation,metric,metric_unit,"
+            "metric_definition,value\n"
+            f"{historical_aggregate_run_id},amount_blind,mean_pr_auc,"
+            f"unitless,mean_outer_fold_{package.V13_PR_AUC_DEFINITION},0.70\n"
         ),
         "quantitative_validation_source": (
             "aggregate_run_id,metric,value\n"
@@ -1679,15 +1884,39 @@ def _fixture(tmp_path: Path) -> tuple[Path, dict[str, object]]:
     _git(repo, "init", "-b", "codex/package-test")
     _git(repo, "config", "user.email", "test@example.invalid")
     _git(repo, "config", "user.name", "Package Test")
-    _write(repo / "src" / "example.py", "VALUE = 1\n")
     _write(
         repo / ".gitignore",
         "jdsa_manuscript_v13_final/\n"
         "revision_response_v13/\n"
         "revision_work/\n",
     )
-    _git(repo, "add", "src/example.py", ".gitignore")
-    _git(repo, "commit", "-m", "test fixture")
+    for relative in (
+        "README.md",
+        "LICENSE",
+        "pyproject.toml",
+        "requirements.txt",
+        "requirements-dev.txt",
+        "main.py",
+        package.CONFIRMATORY_PROTOCOL_PATH,
+        *(
+            path
+            for path in package.POST_EXECUTION_ALLOWED_CHANGED_PATHS
+            if path != "docs/ARCHITECTURE_AND_ML_PROCESS.md"
+        ),
+    ):
+        _write(repo / relative, f"execution fixture for {relative}\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "freeze fixture protocol")
+    protocol_commit = _git(repo, "rev-parse", "HEAD")
+    _write(repo / "EXECUTION_MARKER", "execution identity\n")
+    _git(repo, "add", "EXECUTION_MARKER")
+    _git(repo, "commit", "-m", "fixture execution")
+    execution_commit = _git(repo, "rev-parse", "HEAD")
+    execution_git_tree = _git(repo, "rev-parse", "HEAD^{tree}")
+    for relative in package.POST_EXECUTION_ALLOWED_CHANGED_PATHS:
+        _write(repo / relative, f"public fixture for {relative}\n")
+    _git(repo, "add", *package.POST_EXECUTION_ALLOWED_CHANGED_PATHS)
+    _git(repo, "commit", "-m", "fixture public descendant")
     commit = _git(repo, "rev-parse", "HEAD")
     git_tree = _git(repo, "rev-parse", "HEAD^{tree}")
     remote = tmp_path / "remote.git"
@@ -2004,20 +2233,24 @@ def _fixture(tmp_path: Path) -> tuple[Path, dict[str, object]]:
             sort_keys=True,
         ),
         "corrected_historical_five_seed_summary": (
-            "aggregate_run_id,seed,pr_auc\n"
+            "aggregate_run_id,seed,pr_auc,pr_auc_definition\n"
             + "".join(
-                f"{historical_aggregate_run_id},{seed},{0.76 + index / 100:.2f}\n"
+                f"{historical_aggregate_run_id},{seed},"
+                f"{0.76 + index / 100:.2f},"
+                f"{package.V13_PR_AUC_DEFINITION}\n"
                 for index, seed in enumerate(
                     (202604, 202605, 202606, 202607, 202608)
                 )
             )
         ),
         "corrected_ten_scenario_summary": (
-            "aggregate_run_id,scenario_id,seed,pr_auc\n"
+            "aggregate_run_id,scenario_id,seed,pr_auc,"
+            "pr_auc_definition\n"
             + "".join(
                 f"{historical_aggregate_run_id},{scenario_id},"
                 f"{package._HISTORICAL_SEED_BY_SCENARIO[scenario_id]},"
-                f"{0.70 + index / 100:.2f}\n"
+                f"{0.70 + index / 100:.2f},"
+                f"{package.V13_PR_AUC_DEFINITION}\n"
                 for index, scenario_id in enumerate(
                     package.V13_HISTORICAL_SCENARIO_IDS,
                     start=1,
@@ -2025,20 +2258,28 @@ def _fixture(tmp_path: Path) -> tuple[Path, dict[str, object]]:
             )
         ),
         "corrected_scenario_sensitivity_summary": (
-            "aggregate_run_id,scenario_id,metric,value\n"
-            f"{historical_aggregate_run_id},rate_01_seed_202604,pr_auc,0.78\n"
+            "aggregate_run_id,scenario_id,metric,metric_unit,"
+            "metric_definition,value\n"
+            f"{historical_aggregate_run_id},rate_01_seed_202604,pr_auc,"
+            f"unitless,{package.V13_PR_AUC_DEFINITION},0.78\n"
         ),
         "mechanism_summary": (
-            "aggregate_run_id,mechanism,metric,value\n"
-            f"{historical_aggregate_run_id},upcoding,pr_auc,0.77\n"
+            "aggregate_run_id,mechanism,metric,metric_unit,"
+            "metric_definition,value\n"
+            f"{historical_aggregate_run_id},upcoding,pr_auc,unitless,"
+            f"{package.V13_PR_AUC_DEFINITION},0.77\n"
         ),
         "subtype_summary": (
-            "aggregate_run_id,subtype,metric,value\n"
-            f"{historical_aggregate_run_id},billing,pr_auc,0.76\n"
+            "aggregate_run_id,subtype,metric,metric_unit,"
+            "metric_definition,value\n"
+            f"{historical_aggregate_run_id},billing,requested_count,count,"
+            "mean_across_five_primary_seeds_of_requested_count,10\n"
         ),
         "corrected_ablation_source": (
-            "aggregate_run_id,ablation,metric,value\n"
-            f"{historical_aggregate_run_id},amount_blind,pr_auc,0.70\n"
+            "aggregate_run_id,ablation,metric,metric_unit,"
+            "metric_definition,value\n"
+            f"{historical_aggregate_run_id},amount_blind,mean_pr_auc,"
+            f"unitless,mean_outer_fold_{package.V13_PR_AUC_DEFINITION},0.70\n"
         ),
         "quantitative_validation_source": (
             "aggregate_run_id,metric,value\n"
@@ -2131,12 +2372,16 @@ def _fixture(tmp_path: Path) -> tuple[Path, dict[str, object]]:
     release_input = repo / "revision_work" / "v13" / "release_input"
     release_items, release_sources = _production_release_items(
         release_input,
+        repository=repo,
         release_tag=release_tag,
         release_url=release_url,
         previous_tag=previous_tag,
         previous_url=previous_url,
         code_commit=commit,
         git_tree=git_tree,
+        protocol_commit=protocol_commit,
+        execution_commit=execution_commit,
+        execution_git_tree=execution_git_tree,
         confirmatory_run_ids=confirmatory_run_ids,
         historical_aggregate_run_id=historical_aggregate_run_id,
         primary_diagnostic_run_ids=primary_diagnostic_run_ids,
@@ -2282,8 +2527,8 @@ def _fixture(tmp_path: Path) -> tuple[Path, dict[str, object]]:
         "remote": "origin",
         "code_commit": commit,
         "public_commit": commit,
-        "protocol_commit": commit,
-        "execution_commit": commit,
+        "protocol_commit": protocol_commit,
+        "execution_commit": execution_commit,
     }
     release_spec = {
         "tag": release_tag,
@@ -2711,6 +2956,24 @@ def test_v13_package_is_complete_public_safe_and_byte_identical(tmp_path):
     assert receipt["schema_version"] == package.BUILD_RECEIPT_SCHEMA
     assert receipt["full_package_byte_identical"] is True
     assert receipt["package_file_count"] == 8
+    assert {
+        "public_commit",
+        "public_git_tree",
+        "execution_git_tree",
+        "post_execution_change_audit_sha256",
+    }.issubset(receipt["repository_identity"])
+    assert (
+        receipt["repository_identity"]["code_commit"]
+        == receipt["repository_identity"]["public_commit"]
+    )
+    assert (
+        receipt["repository_identity"][
+            "post_execution_change_audit_sha256"
+        ]
+        == receipt["evidence_chain"]["authoritative_release"][
+            "post_execution_change_audit_sha256"
+        ]
+    )
     assert set(receipt["evidence_chain"]) == {
         "package_spec",
         "prepackage_report",
@@ -3068,8 +3331,119 @@ def test_release_inventory_rejects_readme_only_archive(tmp_path):
                 "https://github.com/example-org/example-repo/releases/tag/"
                 f"{release_tag}"
             ),
-            code_commit="a" * 40,
-            git_tree="b" * 40,
+            repository={
+                "root": tmp_path,
+                "code_commit": "a" * 40,
+                "public_commit": "a" * 40,
+                "public_git_tree": "b" * 40,
+                "protocol_commit": "c" * 40,
+                "execution_commit": "d" * 40,
+                "execution_git_tree": "e" * 40,
+            },
+        )
+
+
+def test_post_execution_audit_rejects_missing_record_and_identity_swap(
+    tmp_path,
+):
+    repo, specification = _fixture(tmp_path)
+    repository = package._verify_repository_identity(
+        specification["repository"]
+    )
+    with zipfile.ZipFile(specification["release"]["zip_path"]) as archive:
+        inventory = json.loads(
+            archive.read(package.V13_RELEASE_INVENTORY_PATH).decode("utf-8")
+        )
+    audit = inventory["post_execution_change_audit"]
+    arguments = {
+        "repository_root": repo,
+        "protocol_commit": repository["protocol_commit"],
+        "execution_commit": repository["execution_commit"],
+        "execution_git_tree": repository["execution_git_tree"],
+        "public_commit": repository["public_commit"],
+        "public_git_tree": repository["public_git_tree"],
+    }
+    assert package._validate_post_execution_change_audit(
+        audit,
+        **arguments,
+    )["status"] == "PASS"
+
+    missing = dict(audit)
+    missing.pop("changed_files")
+    with pytest.raises(ValueError, match="closed schema"):
+        package._validate_post_execution_change_audit(
+            missing,
+            **arguments,
+        )
+
+    swapped = dict(audit)
+    swapped["public_commit"] = repository["execution_commit"]
+    with pytest.raises(ValueError, match="exact closed"):
+        package._validate_post_execution_change_audit(
+            swapped,
+            **arguments,
+        )
+
+
+@pytest.mark.parametrize("mutation", ["tamper_source", "remove_source"])
+def test_public_code_payload_rejects_nonexact_source_graph(
+    tmp_path,
+    mutation,
+):
+    repo, specification = _fixture(tmp_path)
+    source_zip = Path(str(specification["release"]["zip_path"]))
+    mutated_zip = tmp_path / f"{mutation}.zip"
+    with zipfile.ZipFile(source_zip) as source, zipfile.ZipFile(
+        mutated_zip,
+        "w",
+    ) as destination:
+        for info in source.infolist():
+            if (
+                mutation == "remove_source"
+                and info.filename
+                == (
+                    "code/src/japan_claims_anti_fraud/experiments/"
+                    "aggregate_revision.py"
+                )
+            ):
+                continue
+            payload = source.read(info.filename)
+            if mutation == "tamper_source" and info.filename == "code/README.md":
+                payload = b"tampered public source\n"
+            destination.writestr(info, payload)
+    with zipfile.ZipFile(mutated_zip) as archive, pytest.raises(
+        ValueError,
+        match=(
+            "source projection differs"
+            if mutation == "tamper_source"
+            else "code inventory differs"
+        ),
+    ):
+        package._validate_public_code_payload(
+            archive,
+            repository_root=repo,
+            public_commit=str(specification["repository"]["public_commit"]),
+        )
+
+
+def test_v13_package_rejects_remote_api_targeting_execution_commit(
+    tmp_path,
+):
+    _, specification = _fixture(tmp_path)
+    api_url = next(
+        url
+        for url in REMOTE_RELEASES["json"]
+        if "v13" in url
+    )
+    REMOTE_RELEASES["json"][api_url]["target_commitish"] = specification[
+        "repository"
+    ]["execution_commit"]
+    spec_path = _write_spec(tmp_path, specification)
+
+    with pytest.raises(ValueError, match="publication state is invalid"):
+        package.build_v13_submission_package(
+            spec_path,
+            tmp_path / "submission_ready_v13",
         )
 
 

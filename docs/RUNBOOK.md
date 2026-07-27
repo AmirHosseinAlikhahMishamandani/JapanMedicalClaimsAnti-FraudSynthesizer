@@ -6,7 +6,7 @@ This document explains how to install, run, validate, test, and package the Japa
 
 ```text
 configs/                         Run profiles for generation, fraud injection, validation, and ML
-data/                            Reference masters and rule files used by the generator
+data/                            Ignored local references plus tracked project-authored rules
 docs/                            Architecture notes, inventories, and runbook
 src/japan_claims_anti_fraud/     Installable Python package
 tests/                           Pytest suite and lightweight quality runner
@@ -14,7 +14,11 @@ benchmarks/                      Optional benchmark scripts
 outputs/                         Generated run artifacts; should not be committed
 ```
 
-Generated datasets, model outputs, validation reports, caches, and local environments are runtime artifacts. Keep them out of version control.
+Generated datasets, model outputs, validation reports, caches, and local
+environments are runtime artifacts. Keep them out of version control. Local
+reference masters are not distributable by default; acquire and use them only
+under the source, rights, transformation, and checksum controls in
+[`DATA_SOURCES_AND_RIGHTS.md`](DATA_SOURCES_AND_RIGHTS.md).
 
 ## 2. Supported Python Environment
 
@@ -197,166 +201,74 @@ jclaims report --experiment-dir outputs/ml_experiments/v2_small
 
 Use this run for regular engineering checks before launching the larger manuscript run.
 
-## 8. Full Manuscript Run
+## 8. Canonical v13 historical and confirmatory runs
 
-For the manuscript, inject the manuscript fraud plan during generation. This keeps validation, privacy, fidelity, lineage, and ML artifacts aligned to the same final dataset.
-
-```bash
-jclaims generate \
-  --config configs/manuscript_generation.yaml \
-  --fraud-config configs/manuscript_fraud.yaml
-
-jclaims build-features \
-  --run-dir outputs/generation_runs/manuscript
-
-python - <<'PY'
-import xgboost, lightgbm, catboost
-print("boosting ok")
-PY
-
-jclaims train \
-  --config configs/ml_manuscript.yaml \
-  --feature-mart outputs/generation_runs/manuscript/fraud_injected/feature_mart_claim_level.csv \
-  --output-dir outputs/ml_experiments/manuscript
-
-jclaims report \
-  --experiment-dir outputs/ml_experiments/manuscript
-
-jclaims readiness \
-  --run-dir outputs/generation_runs/manuscript \
-  --mode manuscript
-```
-
-The readiness command is the hard manuscript gate. It should pass only when all critical manuscript requirements are met.
-
-## 9. Manuscript Output Checklist
-
-After the full manuscript run, verify these files exist.
-
-Generation and validation artifacts:
-
-```text
-outputs/generation_runs/manuscript/readiness_report.md
-outputs/generation_runs/manuscript/readiness_report.json
-outputs/generation_runs/manuscript/dataset_card.md
-outputs/generation_runs/manuscript/dataset_card.json
-outputs/generation_runs/manuscript/validation_report.csv
-outputs/generation_runs/manuscript/validation_report.json
-outputs/generation_runs/manuscript/validation_report_v2.csv
-outputs/generation_runs/manuscript/validation_report_v2.json
-outputs/generation_runs/manuscript/validation_report_v2.md
-outputs/generation_runs/manuscript/reference_fidelity_report.csv
-outputs/generation_runs/manuscript/privacy_report.csv
-outputs/generation_runs/manuscript/privacy_validation_report.csv
-outputs/generation_runs/manuscript/fraud_validation_report.csv
-outputs/generation_runs/manuscript/fraud_injection_plan.csv
-outputs/generation_runs/manuscript/fraud_candidate_audit.csv
-outputs/generation_runs/manuscript/fraud_mutation_audit.csv
-outputs/generation_runs/manuscript/dataset_manifest.json
-outputs/generation_runs/manuscript/manifest.json
-outputs/generation_runs/manuscript/file_hashes.json
-```
-
-Core generated tables:
-
-```text
-outputs/generation_runs/manuscript/clean/
-outputs/generation_runs/manuscript/fraud_injected/
-outputs/generation_runs/manuscript/fraud_injected/feature_mart_claim_level.csv
-```
-
-ML artifacts:
-
-```text
-outputs/ml_experiments/manuscript/primary_benchmark_metrics.csv
-outputs/ml_experiments/manuscript/task_metrics.csv
-outputs/ml_experiments/manuscript/model_comparison.csv
-outputs/ml_experiments/manuscript/metrics_summary.csv
-outputs/ml_experiments/manuscript/top_k_metrics.csv
-outputs/ml_experiments/manuscript/provider_top_k_metrics.csv
-outputs/ml_experiments/manuscript/calibration_curve.csv
-outputs/ml_experiments/manuscript/calibration_metrics.csv
-outputs/ml_experiments/manuscript/threshold_metrics.csv
-outputs/ml_experiments/manuscript/fold_metrics.csv
-outputs/ml_experiments/manuscript/nested_cv_summary.csv
-outputs/ml_experiments/manuscript/inner_cv_trials.csv
-outputs/ml_experiments/manuscript/ablation_metrics.csv
-outputs/ml_experiments/manuscript/ablation_topk.csv
-outputs/ml_experiments/manuscript/ablation_delta_vs_baseline.csv
-outputs/ml_experiments/manuscript/feature_importance.csv
-outputs/ml_experiments/manuscript/permutation_importance.csv
-outputs/ml_experiments/manuscript/shap_summary.csv
-outputs/ml_experiments/manuscript/top_suspicious_claims_explained.csv
-outputs/ml_experiments/manuscript/provider_risk_explanations.csv
-outputs/ml_experiments/manuscript/best_model.pkl
-outputs/ml_experiments/manuscript/best_model_config.yaml
-outputs/ml_experiments/manuscript/experiment_manifest.json
-outputs/ml_experiments/manuscript/split_manifest.json
-```
-
-Benchmark task folders:
-
-```text
-outputs/ml_experiments/manuscript/claim_binary/
-outputs/ml_experiments/manuscript/fraud_type_multiclass/
-outputs/ml_experiments/manuscript/provider_level/
-outputs/ml_experiments/manuscript/edge_anomaly/
-outputs/ml_experiments/manuscript/heldout_fraud_type/
-outputs/ml_experiments/manuscript/heldout_prefecture/
-outputs/ml_experiments/manuscript/temporal_drift/
-```
-
-Figure-ready output folders:
-
-```text
-outputs/ml_experiments/manuscript/pr_curves/
-outputs/ml_experiments/manuscript/roc_curves/
-outputs/ml_experiments/manuscript/calibration_curves/
-outputs/ml_experiments/manuscript/confusion_matrices/
-outputs/ml_experiments/manuscript/feature_importance/
-```
-
-## 10. Final Output Verification Script
-
-Run this after the manuscript pipeline:
+The unversioned single-run commands formerly shown here are development-only.
+They are not the v13 evidence workflow. The canonical corrected historical
+campaign reuses only hash-verified generation-stage relations from the
+superseded campaign and rebuilds features, models, reports, readiness evidence,
+and aggregates:
 
 ```bash
-python - <<'PY'
-from pathlib import Path
-
-required = [
-    "outputs/generation_runs/manuscript/readiness_report.md",
-    "outputs/generation_runs/manuscript/readiness_report.json",
-    "outputs/generation_runs/manuscript/dataset_card.md",
-    "outputs/generation_runs/manuscript/validation_report_v2.csv",
-    "outputs/generation_runs/manuscript/validation_report_v2.md",
-    "outputs/generation_runs/manuscript/reference_fidelity_report.csv",
-    "outputs/generation_runs/manuscript/privacy_report.csv",
-    "outputs/generation_runs/manuscript/fraud_validation_report.csv",
-    "outputs/generation_runs/manuscript/fraud_mutation_audit.csv",
-    "outputs/generation_runs/manuscript/fraud_injected/feature_mart_claim_level.csv",
-    "outputs/ml_experiments/manuscript/primary_benchmark_metrics.csv",
-    "outputs/ml_experiments/manuscript/task_metrics.csv",
-    "outputs/ml_experiments/manuscript/model_comparison.csv",
-    "outputs/ml_experiments/manuscript/top_k_metrics.csv",
-    "outputs/ml_experiments/manuscript/calibration_curve.csv",
-    "outputs/ml_experiments/manuscript/feature_importance.csv",
-    "outputs/ml_experiments/manuscript/permutation_importance.csv",
-    "outputs/ml_experiments/manuscript/shap_summary.csv",
-    "outputs/ml_experiments/manuscript/best_model.pkl",
-    "outputs/ml_experiments/manuscript/experiment_manifest.json",
-]
-
-missing = [p for p in required if not Path(p).exists()]
-if missing:
-    print("Missing required manuscript outputs:")
-    for p in missing:
-        print(f" - {p}")
-    raise SystemExit(1)
-
-print("All required manuscript outputs exist.")
-PY
+python scripts/run_revision_experiments.py \
+  --output-root outputs/revision_runs/jdsa-404d6841-v13-corrected-historical-20260723 \
+  --reuse-generation-root outputs/revision_runs/jdsa-404d6841-v12-20260720-r12
 ```
+
+Historical resume is permitted only through complete, hash-valid checkpoints.
+To run or resume one declared historical scenario, add `--scenario
+<scenario-id>` and keep the same two roots.
+
+The seed-202611 confirmation is opt-in, non-pooled, and must use a brand-new
+absent output root:
+
+```bash
+python scripts/run_revision_experiments.py \
+  --output-root outputs/revision_runs/jdsa-404d6841-v13-confirmatory-202611-20260724 \
+  --scenario confirmatory_seed_202611 \
+  --no-resume
+```
+
+Do not inspect the confirmatory root until the process exits. The final-period
+ledger is atomically reserved after development selection, calibration,
+threshold fitting, and policy freeze. An existing ledger blocks a second
+access, including after a failed evaluation.
+
+## 9. Required v13 evidence
+
+Each complete scenario must contain five complete, hash-bound stages:
+`generate`, `features`, `model`, `report`, and `readiness`. The authoritative
+records include:
+
+- the scenario manifest, completion record, and stage checkpoints;
+- clean and injected dataset manifests and validation reports;
+- fraud plan, mutation audit, and clean/injected amount reconciliation;
+- raw and fitted feature-contract and categorical-provenance audits;
+- split manifest, nested-CV trials, frozen policy, and final-access ledger;
+- final metrics, calibration, threshold, top-k, challenge, and ablation outputs;
+- a readiness report whose overall status is `PASS`.
+
+The five primary scenarios must produce a `COMPLETE` five-seed aggregate with
+five included and zero excluded seeds. The corrected historical aggregate must
+contain all ten declared historical scenarios and must explicitly exclude the
+confirmatory scenario. The confirmatory evidence export is aggregate-only and
+must validate against its source manifest and hashes.
+
+## 10. v13 asset, document, and package workflow
+
+Use the exact workflow in
+[`README.md`](../README.md#executable-v13-reporting-qa-and-package-workflow).
+It is the single operational authority for:
+
+- exporting sanitized confirmatory evidence;
+- generating the historical and v13 overlay assets;
+- assembling the canonical eight figures and eight tables;
+- collecting test evidence and visual-attestation page hashes;
+- building and checking the public aggregate-only release;
+- constructing and independently verifying the eight-file journal package.
+
+Every command is fail-closed. Do not bypass a failed export, asset,
+provenance, visual, public-release, package, or post-package verification gate.
 
 ## 11. Validation Reports
 
@@ -397,115 +309,64 @@ Expected fraud-signal rows may appear when fraud intentionally violates normal c
 Warnings must be reviewed and either accepted as intentional fraud signal or fixed.
 ```
 
-## 12. Readiness Gate
+## 12. Readiness and endpoint interpretation
 
-Run:
+Scenario readiness checks validation severity, structural and clinical
+integrity, reference-fidelity evidence, privacy governance, fraud accounting,
+raw and fitted-matrix leakage, required artifacts, split documentation, and the
+one-access ledger. Required scenario status is `PASS`; every warning must be
+classified and must not violate a hard gate.
 
-```bash
-jclaims readiness --run-dir outputs/generation_runs/manuscript --mode manuscript
-```
+The selected model is chosen on the development objective
+`fraud_amount_recovered_at_1pct` in absolute JPY. A separate development-only
+pipeline-health check requires its mean development average precision to
+exceed the dummy candidate by the configured margin. That check neither uses
+the final period nor supplies a final-period success threshold. The frozen
+final result is reported regardless of direction.
 
-The readiness gate should check:
+Submission readiness is a separate 51-item contract implemented by
+`scripts/validate_v13_submission.py`. The generated definition-of-done report,
+not a manually maintained checklist in this runbook, is authoritative.
 
-```text
-validation severity gates
-structural failures
-clinical failures
-reference fidelity thresholds
-external reference availability
-privacy hard thresholds
-fraud type coverage
-fraud label and mutation reconciliation
-feature leakage scanner
-non-dummy model superiority over dummy baseline
-required ML artifacts
-benchmark task completeness
-primary benchmark/proxy diagnostic separation
-task split protocol documentation
-```
+## 13. ML benchmark outputs
 
-Open:
+Primary and diagnostic outputs remain separate. Primary reporting uses
+non-interpolated average precision, ROC AUC, Brier score, calibration error,
+frozen-threshold performance, and top-budget absolute JPY recovery. Challenge,
+ablation, amount-blind, amount-matched, and comparator results are supporting
+diagnostics.
 
-```text
-outputs/generation_runs/manuscript/readiness_report.md
-```
+No raw identifier, target, label-derived string, post-outcome field, or
+fraud-created category may enter the fitted matrix. Both the raw feature
+contract and exact fitted transformed-name audit must pass.
 
-Required final status:
+## 14. Canonical manuscript assets
 
-```text
-Overall status: PASS
-```
-
-Warnings may be acceptable only when they are documented and do not violate hard gates.
-
-## 13. ML Benchmark Outputs
-
-The manuscript benchmark should produce primary and diagnostic outputs separately.
-
-Primary benchmark outputs:
+The v13 asset contract contains exactly eight figures and eight tables:
 
 ```text
-primary_benchmark_metrics.csv
-task_metrics.csv
-model_comparison.csv
-top_k_metrics.csv
-provider_top_k_metrics.csv
+Figure 1  Pipeline flow
+Figure 2  Model comparison
+Figure 3  Top-1% amount recovery
+Figure 4  Feature importance
+Figure 5  Permutation importance
+Figure 6  Top-k recovery curve
+Figure 7  Calibration curve
+Figure 8  Temporal ablation
+
+Table 1   Fraud accounting
+Table 2   Scale, runtime, and multi-seed results
+Table 3   Quantitative validation
+Table 4   Temporal model evaluation
+Table 5   Operational thresholds
+Table 6   Mechanism challenges
+Table 7   Sensitivity and comparator results
+Table 8   Temporal ablation
 ```
 
-Diagnostics and supporting outputs:
-
-```text
-proxy_diagnostics.csv
-engineering_diagnostics.csv
-calibration_metrics.csv
-calibration_curve.csv
-threshold_metrics.csv
-statistical_tests.csv
-bootstrap_confidence_intervals.csv
-feature_importance.csv
-permutation_importance.csv
-shap_summary.csv
-```
-
-The primary benchmark should not use leakage columns or label-derived text fields as model features. The feature leakage scanner must pass in the readiness report.
-
-## 14. Recommended Manuscript Figures
-
-The pipeline produces figure-ready CSVs and report artifacts. Use these to create final polished manuscript figures.
-
-Recommended figure set:
-
-```text
-Figure 1: End-to-end data generation, validation, fraud injection, and ML benchmark pipeline
-Figure 2: Multi-table synthetic claims schema
-Figure 3: Fraud type distribution
-Figure 4: Validation status summary by category and severity
-Figure 5: Reference fidelity summary against external aggregate references
-Figure 6: Model comparison across primary benchmark metrics
-Figure 7: Precision-recall or top-k fraud recovery curve
-Figure 8: Calibration curve
-Figure 9: Feature importance or SHAP summary
-Figure 10: Provider-risk or graph-based anomaly analysis
-```
-
-Recommended source files:
-
-```text
-dataset_card.json
-validation_report_v2.csv
-reference_fidelity_report.csv
-fraud_labels.csv
-fraud_validation_report.csv
-primary_benchmark_metrics.csv
-model_comparison.csv
-top_k_metrics.csv
-calibration_curve.csv
-feature_importance.csv
-permutation_importance.csv
-shap_summary.csv
-provider_risk_explanations.csv
-top_suspicious_claims_explained.csv
-```
+All numerical content is generated from manifest-bound artifacts. The complete
+asset manifest must report `PASS`, list these exact identifiers, and map every
+asset to a reproducible plotting or table-generation entry point.
 
 ## 15. Running Tests
 
@@ -529,13 +390,15 @@ python -m pytest tests/test_v2_artifacts.py -q
 python -m pytest tests/test_repository_hygiene.py -q
 ```
 
-Expected final condition:
+The public checkout excludes rights-unresolved reference masters. When the
+sentinels in `tests/conftest.py` are absent, collected
+`requires_reference_data` tests are skipped and source-only tests still run. A
+rights-cleared local reference bundle may enable those tests after its
+provenance and checksums are verified. Report collected, passed, skipped, and
+failed counts from the exact JUnit/test log; do not hard-code totals or infer a
+clean-checkout result from a provisioned run.
 
-```text
-All tests pass.
-```
-
-If tests fail, do not freeze the release archive until the failing tests are resolved or explicitly documented as non-release checks.
+If a required test fails, do not freeze or publish the release.
 
 ## 16. Common Test Failures and Fixes
 
@@ -658,95 +521,69 @@ Do not hard-code machine-specific absolute paths in documentation, examples, tes
 
 ## 18. Regeneration Notes
 
-Generated outputs are reproducible runtime artifacts and should not be committed unless explicitly required for a small fixture.
+Generated outputs are runtime artifacts and are not committed as source.
+Historical scenarios may resume only from complete checkpoints whose hashes
+validate. Never remove or replace a scenario's frozen policy, final-access
+ledger, checkpoint, or failure record to force a rerun.
 
-Safe to regenerate:
+The confirmatory scenario has stricter semantics: use a new absent output root,
+`--no-resume`, and the one precommitted seed. A failed confirmatory seed is
+preserved and never reused. Do not copy, rename, or clear an existing root to
+make it appear new.
 
-```text
-outputs/generation_runs/
-outputs/ml_experiments/
-data/synthetic/
-```
+Derived asset directories also have explicit overwrite rules. In particular,
+`assemble_v13_complete_manuscript_assets.py` requires the final manuscript
+directory to be absent. Choose a new path instead of deleting a reviewed
+artifact set.
 
-Reference files should not be overwritten by normal generation:
-
-```text
-data/dpc_sheets/
-data/ndb_open_data_10/
-data/*.csv
-```
-
-Before rerunning a full manuscript experiment, remove old outputs if a clean run is required:
-
-```bash
-rm -rf outputs/generation_runs/manuscript
-rm -rf outputs/ml_experiments/manuscript
-```
+Normal generation must never overwrite local reference families under
+`data/dpc_sheets/`, `data/ndb_open_data_10/`, or the ignored master CSVs.
 
 ## 19. Release Packaging
 
-Before creating a release ZIP, run:
+Do not create the public companion with a generic `zip` command. Build it only
+through the positive allowlist and identity checks in
+`scripts/build_submission_release.py`, then validate the adjacent double-build
+receipt:
 
 ```bash
-python tests/run_quality_checks.py
-python -m pytest
+python scripts/build_submission_release.py \
+  --historical-output-root outputs/revision_runs/jdsa-404d6841-v13-corrected-historical-20260723 \
+  --confirmatory-output-root outputs/revision_runs/jdsa-404d6841-v13-confirmatory-202611-20260724 \
+  --confirmatory-evidence-dir outputs/revision_runs/jdsa-404d6841-v13-confirmatory-202611-20260724/confirmatory_public_evidence \
+  --release-dir revision_release/jdsa-404d6841-v13-confirmatory-202611-20260724 \
+  --release-zip revision_release/jdsa-404d6841-v13-confirmatory-202611-20260724.zip \
+  --release-id jdsa-404d6841-v13-confirmatory-202611-20260724 \
+  --protocol-commit 12ab002eb45c2f4951742c3edf7bdc09243effb4
+
+python scripts/check_release_zip.py \
+  revision_release/jdsa-404d6841-v13-confirmatory-202611-20260724.zip \
+  --aggregate-only \
+  --receipt revision_release/jdsa-404d6841-v13-confirmatory-202611-20260724.zip.receipt.json \
+  --require-double-build
 ```
 
-Clean local artifacts:
-
-```bash
-find . -name ".DS_Store" -delete
-find . -name "__pycache__" -type d -prune -exec rm -rf {} +
-find . -name "*.pyc" -delete
-rm -rf .pytest_cache
-rm -rf __MACOSX
-rm -rf .venv
-```
-
-Create a source-only archive from the parent directory:
-
-```bash
-cd ..
-zip -r mlAntiFraudWithSynthData-source.zip mlAntiFraudWithSynthData \
-  -x "mlAntiFraudWithSynthData/.git/*" \
-     "mlAntiFraudWithSynthData/.venv/*" \
-     "mlAntiFraudWithSynthData/.pytest_cache/*" \
-     "mlAntiFraudWithSynthData/**/__pycache__/*" \
-     "mlAntiFraudWithSynthData/**/*.pyc" \
-     "mlAntiFraudWithSynthData/**/.DS_Store" \
-     "mlAntiFraudWithSynthData/__MACOSX/*" \
-     "mlAntiFraudWithSynthData/outputs/*" \
-     "mlAntiFraudWithSynthData/data/synthetic/*"
-```
-
-Validate the archive by unpacking it in a temporary directory and running:
-
-```bash
-python -m pip install -e ".[dev,parquet,boosting]"
-python tests/run_quality_checks.py
-python -m pytest
-```
+The public GitHub release contains exactly that ZIP and its receipt. Manuscript
+and response files are journal-portal artifacts, not public release assets.
+Build the separate eight-file submission directory only with
+`scripts/build_v13_submission_package.py`, and run its `verify` command plus
+post-package `scripts/validate_v13_submission.py --verify-package`.
 
 ## 20. Final Manuscript-Readiness Definition
 
-The project is manuscript-ready when all of the following are true:
+The canonical definition of done contains 51 machine-checked requirements and
+is evaluated by `scripts/validate_v13_submission.py`. Do not duplicate or
+shorten that contract in prose. A final `GO` requires:
 
-```text
-1. Full pytest suite passes.
-2. Lightweight quality runner passes.
-3. Manuscript generation completes.
-4. Fraud-injected dataset exists and has all enabled fraud types represented.
-5. Validation report has no critical failures.
-6. Readiness report status is PASS.
-7. Privacy hard thresholds pass.
-8. Reference fidelity reports are produced for key dimensions.
-9. Feature leakage scanner passes.
-10. ML benchmark artifacts are complete.
-11. Non-dummy models beat the dummy baseline.
-12. Primary benchmark metrics are separated from proxy diagnostics.
-13. Task split protocols are documented.
-14. Dataset card and manifests are generated.
-15. Release ZIP contains no local artifacts, generated outputs, caches, or personal paths.
-```
+- complete and reconciled historical and confirmatory evidence;
+- exact eight-figure/eight-table asset closure;
+- clean, marked, and reviewer-response PDFs that compile from their sources;
+- page-by-page visual inspection with exact rendered-page hashes;
+- a live, independently verified two-asset public companion and a supersession
+  record for v12;
+- passing clean-checkout and provisioned test evidence;
+- a passing eight-file package build, independent verification, and
+  post-package definition-of-done report.
 
-When all items pass, the codebase can be frozen for manuscript writing and supplementary-material preparation.
+Any unmet hard gate is a `NO-GO` and must be reported explicitly rather than
+worked around.

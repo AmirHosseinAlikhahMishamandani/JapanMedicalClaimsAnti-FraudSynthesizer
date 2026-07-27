@@ -248,7 +248,6 @@ def _write_bound_feature_contract_model(scenario: Path) -> None:
         model / "frozen_policy.json",
         {
             **artifact_hashes,
-            **trial_hashes,
             "input_fingerprints": {
                 **artifact_hashes,
                 **trial_hashes,
@@ -647,8 +646,23 @@ def test_ten_scenario_aggregate_writes_bound_complete_artifacts(
     )
 
     assert manifest["status"] == "COMPLETE"
+    assert (
+        manifest["schema_version"]
+        == aggregate.CORRECTED_HISTORICAL_AGGREGATE_SCHEMA
+    )
     assert manifest["scenario_count"] == 10
     assert manifest["confirmatory_scenario_included"] is False
+    assert (
+        manifest["pr_auc_definition"]
+        == aggregate.CORRECTED_PR_AUC_DEFINITION
+    )
+    assert manifest["summary_count_field"] == "n_scenarios"
+    assert manifest["comparison_metric_units"] == (
+        aggregate.CORRECTED_HISTORICAL_COMPARISON_METRIC_UNITS
+    )
+    assert manifest["comparison_metric_units"][
+        "development_selection_value"
+    ] == "JPY"
     assert list(manifest["source_scenario_completion_sha256"]) == list(
         aggregate.CORRECTED_HISTORICAL_SCENARIO_IDS
     )
@@ -661,6 +675,27 @@ def test_ten_scenario_aggregate_writes_bound_complete_artifacts(
     assert set(values["evidence_role"]) == {
         "corrected_historical_diagnostic_supporting"
     }
+    assert set(values["pr_auc_definition"]) == {
+        aggregate.CORRECTED_PR_AUC_DEFINITION
+    }
+    summary = pd.read_csv(output / "ten_scenario_corrected_summary.csv")
+    assert "n_seeds" not in summary.columns
+    assert summary["n_scenarios"].eq(10).all()
+    pr_auc_summary = summary.loc[summary["metric"].eq("pr_auc")].iloc[0]
+    assert pr_auc_summary["metric_unit"] == "unitless"
+    mechanism_summary = pd.read_csv(
+        output / "ten_scenario_per_mechanism_summary.csv"
+    )
+    assert "n_seeds" not in mechanism_summary.columns
+    assert mechanism_summary["n_scenarios"].eq(10).all()
+    assert dict(
+        mechanism_summary.set_index("metric")["metric_unit"]
+    ) == {
+        "pr_auc": "unitless",
+        "roc_auc": "unitless",
+        "precision_at_1pct": "proportion",
+        "amount_recovered_at_1pct": "JPY",
+    }
     comparison = json.loads(
         (output / "old_vs_corrected_leakage_comparison.json").read_text(
             encoding="utf-8"
@@ -671,6 +706,30 @@ def test_ten_scenario_aggregate_writes_bound_complete_artifacts(
     assert comparison["comparison_csv_sha256"] == _sha(
         output / "old_vs_corrected_leakage_comparison.csv"
     )
+
+    original_summary = summary.copy()
+    summary.loc[summary["metric"].eq("pr_auc"), "metric_unit"] = "JPY"
+    summary.to_csv(output / "ten_scenario_corrected_summary.csv", index=False)
+    manifest["artifact_sha256"][
+        "ten_scenario_corrected_summary.csv"
+    ] = _sha(output / "ten_scenario_corrected_summary.csv")
+    with pytest.raises(ValueError, match="metric_unit"):
+        aggregate.validate_aggregate_artifacts(manifest, output)
+
+    original_summary.to_csv(
+        output / "ten_scenario_corrected_summary.csv",
+        index=False,
+    )
+    manifest["artifact_sha256"][
+        "ten_scenario_corrected_summary.csv"
+    ] = _sha(output / "ten_scenario_corrected_summary.csv")
+    values.loc[0, "pr_auc_definition"] = "legacy_trapezoidal"
+    values.to_csv(output / "ten_scenario_corrected_values.csv", index=False)
+    manifest["artifact_sha256"][
+        "ten_scenario_corrected_values.csv"
+    ] = _sha(output / "ten_scenario_corrected_values.csv")
+    with pytest.raises(ValueError, match="pr_auc_definition"):
+        aggregate.validate_aggregate_artifacts(manifest, output)
 
 
 def test_corrected_aggregate_fails_closed_on_readiness_error(
@@ -711,6 +770,82 @@ def test_read_seed_rejects_missing_or_failed_readiness_gate(tmp_path):
     _refresh_stage_completion(scenario, "readiness")
     with pytest.raises(ValueError, match="readiness gate status is 'FAIL'"):
         aggregate._read_seed(scenario, require_readiness_pass=True)
+
+
+@pytest.mark.parametrize(
+    "filename",
+    [
+        "inner_cv_trials.csv",
+        "final_model_inner_cv_trials.csv",
+    ],
+)
+def test_seed_contract_rejects_tampered_nested_cv_trials(
+    tmp_path,
+    filename,
+):
+    scenario = tmp_path / "primary_seed_202604"
+    _write_stage_completion(scenario)
+    _write_bound_feature_contract_model(scenario)
+    model = scenario / "model"
+    trial_path = model / filename
+    trials = pd.read_csv(trial_path)
+    selection_metric = "fraud_amount_recovered_at_1pct"
+    trials.loc[0, "value"] = 2_000.0
+    trials.loc[0, selection_metric] = 2_000.0
+    trials.to_csv(trial_path, index=False)
+
+    with pytest.raises(ValueError, match="not hash-bound"):
+        aggregate._validate_seed_model_contract(
+            model,
+            access=json.loads(
+                (model / "final_test_access.json").read_text(
+                    encoding="utf-8"
+                )
+            ),
+            experiment_manifest=json.loads(
+                (model / "experiment_manifest.json").read_text(
+                    encoding="utf-8"
+                )
+            ),
+        )
+
+
+@pytest.mark.parametrize(
+    "filename",
+    [
+        "inner_cv_trials.csv",
+        "final_model_inner_cv_trials.csv",
+    ],
+)
+def test_seed_contract_rejects_stale_optional_top_level_trial_hash(
+    tmp_path,
+    filename,
+):
+    scenario = tmp_path / "primary_seed_202604"
+    _write_stage_completion(scenario)
+    _write_bound_feature_contract_model(scenario)
+    model = scenario / "model"
+    freeze_path = model / "frozen_policy.json"
+    freeze = json.loads(freeze_path.read_text(encoding="utf-8"))
+    key = f"{Path(filename).stem}_sha256"
+    assert key not in freeze
+    freeze[key] = "0" * 64
+    _json(freeze_path, freeze)
+
+    with pytest.raises(ValueError, match="not hash-bound"):
+        aggregate._validate_seed_model_contract(
+            model,
+            access=json.loads(
+                (model / "final_test_access.json").read_text(
+                    encoding="utf-8"
+                )
+            ),
+            experiment_manifest=json.loads(
+                (model / "experiment_manifest.json").read_text(
+                    encoding="utf-8"
+                )
+            ),
+        )
 
 
 def test_seed_contract_rejects_failed_feature_audit_and_stale_hashes(tmp_path):
@@ -961,4 +1096,26 @@ def test_aggregate_reuse_validation_binds_declared_output_hash_set(tmp_path):
         aggregate._validate_historical_generation_reuse(
             reuse,
             old_scenario_dir=old,
+        )
+
+
+def test_corrected_historical_fidelity_units_are_semantic() -> None:
+    assert (
+        aggregate._corrected_historical_metric_unit(
+            "clean_fidelity_elderly_ratio_by_prefecture"
+            "__synthetic_distribution_available"
+        )
+        == "proportion"
+    )
+    assert (
+        aggregate._corrected_historical_metric_unit(
+            "injected_fidelity_prefecture_provider_density"
+            "__synthetic_distribution_available"
+        )
+        == "providers_per_prefecture"
+    )
+    with pytest.raises(ValueError, match="explicit unit mapping"):
+        aggregate._corrected_historical_metric_unit(
+            "clean_fidelity_unregistered"
+            "__synthetic_distribution_available"
         )

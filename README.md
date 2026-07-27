@@ -562,11 +562,13 @@ Run the complete suite:
 python -m pytest
 ```
 
-The public tree intentionally excludes redistribution-unresolved reference
-masters. In a clean checkout, pytest reports the source-only suite and marks
-reference-dependent integration tests as `requires_reference_data` skips.
-After a locally acquired reference bundle has been provenance- and
-rights-cleared and restored under `data/`, the same command runs all 420 tests.
+The public tree intentionally excludes rights-unresolved reference masters.
+When the sentinels declared in `tests/conftest.py` are absent, collected tests
+marked `requires_reference_data` are skipped; source-only tests still run. A
+locally acquired, rights-cleared bundle may enable those tests only after its
+source, version, acquisition, rights, and checksums have been verified. Report
+collected, passed, skipped, and failed counts from the exact JUnit/test log for
+that environment; do not infer clean-checkout results from a provisioned run.
 See [Data sources and rights](docs/DATA_SOURCES_AND_RIGHTS.md).
 
 Run the revision-focused tests:
@@ -608,7 +610,9 @@ The submission companion uses a stricter positive allowlist for code, public-saf
 The designated v13 evidence tag is
 [`jdsa-404d6841-v13-confirmatory-202611-20260724`](https://github.com/AmirHosseinAlikhahMishamandani/JapanMedicalClaimsAnti-FraudSynthesizer/releases/tag/jdsa-404d6841-v13-confirmatory-202611-20260724).
 Publication is complete only after that public asset and its receipt verify; the
-preserved v12 release is superseded for current manuscript evidence.
+preserved v12 release is superseded for current manuscript evidence. A
+canonical URL by itself is a designation, not proof that the release or either
+of its two required assets has been published.
 
 ```bash
 python scripts/build_submission_release.py \
@@ -617,7 +621,8 @@ python scripts/build_submission_release.py \
   --confirmatory-evidence-dir outputs/revision_runs/jdsa-404d6841-v13-confirmatory-202611-20260724/confirmatory_public_evidence \
   --release-dir revision_release/jdsa-404d6841-v13-confirmatory-202611-20260724 \
   --release-zip revision_release/jdsa-404d6841-v13-confirmatory-202611-20260724.zip \
-  --release-id jdsa-404d6841-v13-confirmatory-202611-20260724
+  --release-id jdsa-404d6841-v13-confirmatory-202611-20260724 \
+  --protocol-commit 12ab002eb45c2f4951742c3edf7bdc09243effb4
 ```
 
 That builder rejects unexpected files in the confirmatory export and excludes manuscript/article text, the reviewer response, row-level synthetic data, scores, predictions, fold assignments, identifiers, real claims, and rights-unresolved third-party reference tables.
@@ -631,45 +636,21 @@ python scripts/check_release_zip.py revision_release/jdsa-404d6841-v13-confirmat
   --require-double-build
 ```
 
-```python
-from pathlib import Path
-from japan_claims_anti_fraud.release_builder import (
-    ReleaseItem,
-    build_revision_release,
-    validate_release_archive,
-)
-
-items = [
-    ReleaseItem(Path("README.md"), "code/README.md"),
-    ReleaseItem(Path("LICENSE"), "code/LICENSE"),
-    ReleaseItem(Path("pyproject.toml"), "code/pyproject.toml"),
-    ReleaseItem(Path("requirements.txt"), "code/requirements.txt"),
-    ReleaseItem(Path("requirements-dev.txt"), "code/requirements-dev.txt"),
-    ReleaseItem(Path("src"), "code/src"),
-    ReleaseItem(Path("configs"), "code/configs"),
-    ReleaseItem(Path("scripts"), "code/scripts"),
-    ReleaseItem(Path("tests"), "code/tests"),
-]
-
-manifest = build_revision_release(
-    "revision_release/jclaims-v12",
-    "revision_release/jclaims-v12.zip",
-    items,
-    release_id="jclaims-v12",
-    metadata={"real_claim_microdata_included": False},
-)
-validate_release_archive("revision_release/jclaims-v12.zip")
-```
-
-Apply the independent embedded-archive hygiene check as a second control when no external receipt is being created:
-
-```bash
-python scripts/check_release_zip.py revision_release/jclaims-v12.zip --archive-only
-```
-
 Automated filename/path checks do not inspect scientific validity, licensing, secrets, or confidential content. A human must review the allowlist and final archive contents before public release.
 
-The conservative builder rejects `data/`, `outputs/`, and core generated patient/claim-table filenames. The example is therefore a code/config/test package, not a standalone data bundle. Reproduction starts from the recorded code commit and may obtain only public reference assets whose exact source, version, acquisition terms, and redistribution rights have been cleared, with recorded checksums verified locally. [Data sources and rights](docs/DATA_SOURCES_AND_RIGHTS.md) records the present gaps; acquisition and redistribution remain blocked where those fields are unresolved. Reference masters or selected aggregate result tables require a separately reviewed release policy, provenance/licensing check, and safe destination names.
+The public companion contains code, configurations, aggregate evidence,
+sanitized provenance, hashes, and verification tooling. Tests remain in the
+audited public repository commit but are not duplicated inside the release ZIP.
+The release ZIP excludes real
+claims, row-level synthetic records, scores, predictions, identifiers, fold
+assignments, manuscript and response files, and rights-unresolved third-party
+references. Full local regeneration therefore requires separately acquired
+reference assets with exact source, version, acquisition, rights, and checksum
+records. The companion is not a standalone dataset and does not establish
+external validity, deployment utility, or a formal privacy guarantee. [Data
+sources and rights](docs/DATA_SOURCES_AND_RIGHTS.md) records the present gaps;
+acquisition and redistribution remain blocked where those fields are
+unresolved.
 
 ## Repository hygiene
 

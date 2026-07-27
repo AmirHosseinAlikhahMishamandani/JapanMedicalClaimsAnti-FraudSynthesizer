@@ -50,11 +50,12 @@ from japan_claims_anti_fraud.validation.v13_dod_contract import (  # noqa: E402
 )
 
 QA_SCHEMA = "v13-submission-prepackage-qa-v1"
-POSTPACKAGE_SCHEMA = "v13-submission-postpackage-verification-v1"
+POSTPACKAGE_SCHEMA = "v13-submission-postpackage-verification-v2"
 POLICY_SCHEMA = "v13-submission-qa-policy-v1"
 TEST_EVIDENCE_SCHEMA = "v13-submission-test-evidence-v1"
 VISUAL_ATTESTATION_SCHEMA = "v13-pdf-visual-inspection-attestation-v1"
 ASSET_MANIFEST_SCHEMA = "v13-manuscript-assets-v1"
+HISTORICAL_AGGREGATE_SCHEMA = "ten-scenario-corrected-aggregate-v2"
 DEFAULT_MANUSCRIPT_DIR = ROOT / "jdsa_manuscript_v13_final"
 DEFAULT_RESPONSE_DIR = ROOT / "revision_response_v13"
 DEFAULT_SUBMISSION_DIR = ROOT / "submission_ready_v13"
@@ -1110,6 +1111,8 @@ def _derived_provenance_allowlists(
         "public_commit",
         "protocol_commit",
         "execution_commit",
+        "public_git_tree",
+        "execution_git_tree",
     ):
         value = repository_identity.get(key)
         if not isinstance(value, str) or re.fullmatch(
@@ -1330,6 +1333,23 @@ def _derive_definition_of_done(
         and release_result.get("github_release_verification_status")
         == "PASS"
     )
+    post_execution_audit = release_result.get(
+        "post_execution_change_audit"
+    )
+    post_execution_audit_sha = str(
+        release_result.get("post_execution_change_audit_sha256", "")
+    )
+    post_execution_ok = (
+        isinstance(post_execution_audit, dict)
+        and post_execution_audit.get("status") == "PASS"
+        and post_execution_audit.get(
+            "evaluation_affecting_path_changed"
+        )
+        is False
+        and post_execution_audit.get("audit_payload_sha256")
+        == post_execution_audit_sha
+        and _valid_sha256(post_execution_audit_sha)
+    )
     provenance_ok = provenance.get("status") == "PASS"
     latex_ok = all(
         isinstance(record, dict) and record.get("status") == "PASS"
@@ -1406,6 +1426,7 @@ def _derive_definition_of_done(
             "release_zip": release_zip_sha,
             "release_receipt": release_receipt_sha,
             "release_inventory": release_inventory_sha,
+            "post_execution_change_audit": post_execution_audit_sha,
         },
         "confirmatory": {
             "confirmatory_manifest": confirmatory_manifest_sha,
@@ -1441,7 +1462,17 @@ def _derive_definition_of_done(
         (asset_ok and confirmatory_ok, "Pre-final calibration and threshold evidence is source-reconciled.", anchors["confirmatory"] | anchors["asset"]),
         (release_ok and confirmatory_ok, "The frozen policy is hash-bound in the confirmatory manifest.", anchors["confirmatory"] | anchors["release"]),
         (release_ok and confirmatory_ok, "The single-access final ledger is hash-bound in the release inventory.", anchors["confirmatory"] | anchors["release"]),
-        (release_ok and repository_snapshot.get("clean") is True, "Repository and release identities show no post-freeze code drift.", anchors["repository"] | anchors["release"]),
+        (
+            release_ok
+            and post_execution_ok
+            and repository_snapshot.get("clean") is True,
+            (
+                "Execution provenance is preserved, the exact audited "
+                "descendant diff contains no evaluation-affecting path, and "
+                "the public repository is clean."
+            ),
+            anchors["repository"] | anchors["release"],
+        ),
         (asset_ok and confirmatory_ok, "The confirmatory result is included as a direction-independent generated asset.", anchors["confirmatory"] | anchors["asset"]),
         (release_ok and historical_ok and confirmatory_ok, "Confirmatory and historical run identities remain separate in the verified release.", anchors["confirmatory"] | anchors["historical"]),
         (provenance_ok, "The stale-value scan permits seed 202609 only in superseded context.", anchors["policy"]),
@@ -1988,6 +2019,12 @@ def _bound_asset_source_context(
     overlay = artifact_payloads["overlay_manifest"]
     if (
         historical_assets.get("schema_version") != "manuscript-assets-v1"
+        or historical_aggregate.get("schema_version")
+        != HISTORICAL_AGGREGATE_SCHEMA
+        or historical_aggregate.get("pr_auc_definition")
+        != PR_AUC_DEFINITION
+        or historical_aggregate.get("summary_count_field")
+        != "n_scenarios"
         or overlay.get("schema_version") != ASSET_MANIFEST_SCHEMA
         or overlay.get("validation_status") != "PASS"
     ):
@@ -2379,7 +2416,9 @@ def _reconcile_asset_source_tree(
         "source_tree": _source_tree_payload(tree_paths, project_root),
         "source_execution_identity": {
             "historical_execution_commit": code_commit,
-            "confirmatory_code_commit": confirmatory_manifest.get("code_commit"),
+            "confirmatory_execution_commit": confirmatory_manifest.get(
+                "code_commit"
+            ),
         },
         "reconciled_asset_ids": [
             *CANONICAL_FIGURE_IDS,
@@ -3551,6 +3590,8 @@ def _validate_published_release(
                 "public_commit",
                 "protocol_commit",
                 "execution_commit",
+                "public_git_tree",
+                "execution_git_tree",
                 "manuscript_response_git_exclusion",
                 "remote_branch_reachability",
             )
@@ -3605,8 +3646,8 @@ def _bind_asset_sources_to_published_release(
         or not isinstance(repository_identity, dict)
         or source_execution.get("historical_execution_commit")
         != repository_identity.get("execution_commit")
-        or source_execution.get("confirmatory_code_commit")
-        != repository_identity.get("code_commit")
+        or source_execution.get("confirmatory_execution_commit")
+        != repository_identity.get("execution_commit")
     ):
         errors.append(
             "asset source execution commits do not match the published "
@@ -3997,7 +4038,8 @@ def verify_v13_postpackage(
     }
     if (
         set(receipt) != required_receipt_keys
-        or receipt.get("schema_version") != "v13-submission-package-build-receipt-v1"
+        or receipt.get("schema_version")
+        != "v13-submission-package-build-receipt-v2"
         or receipt.get("package_name") != submission.name
         or receipt.get("package_file_count") != 8
         or receipt.get("full_package_byte_identical") is not True
@@ -4122,6 +4164,11 @@ def verify_v13_postpackage(
         "response_sha256",
         "tag_target_commit",
         "tag_ref",
+        "public_commit",
+        "public_git_tree",
+        "execution_commit",
+        "execution_git_tree",
+        "post_execution_change_audit_sha256",
         "zip_asset_sha256",
         "receipt_asset_sha256",
         "v13_inventory_sha256",
@@ -4148,7 +4195,29 @@ def verify_v13_postpackage(
         or any(
             not _valid_sha256(authoritative_release.get(key))
             for key in authoritative_keys
-            - {"api_url", "v12_api_url", "tag_target_commit", "tag_ref"}
+            - {
+                "api_url",
+                "v12_api_url",
+                "tag_target_commit",
+                "tag_ref",
+                "public_commit",
+                "public_git_tree",
+                "execution_commit",
+                "execution_git_tree",
+            }
+        )
+        or any(
+            re.fullmatch(
+                r"[0-9a-f]{40}",
+                str(authoritative_release.get(key, "")),
+            )
+            is None
+            for key in (
+                "public_commit",
+                "public_git_tree",
+                "execution_commit",
+                "execution_git_tree",
+            )
         )
     ):
         raise ValueError("Receipt authoritative-release binding is invalid")
@@ -4186,11 +4255,17 @@ def verify_v13_postpackage(
         for key in (
             "branch",
             "code_commit",
+            "public_commit",
+            "public_git_tree",
             "protocol_commit",
             "execution_commit",
+            "execution_git_tree",
             "remote_url",
         )
     }
+    expected_repository["post_execution_change_audit_sha256"] = (
+        release_recheck["post_execution_change_audit_sha256"]
+    )
     if (
         receipt_repository != expected_repository
         or receipt_repository.get("branch") != repository["branch"]
