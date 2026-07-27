@@ -32,9 +32,170 @@ def test_release_id_pattern_accepts_same_day_immutable_revision():
     )
 
 
+def test_submission_docs_bind_r5_release_but_keep_execution_root():
+    repository_root = Path(__file__).resolve().parents[1]
+    release_id = "jdsa-404d6841-v13-confirmatory-202611-20260727-r5"
+    execution_id = "jdsa-404d6841-v13-confirmatory-202611-20260724"
+    readme = (repository_root / "README.md").read_text(encoding="utf-8")
+    runbook = (repository_root / "docs" / "RUNBOOK.md").read_text(
+        encoding="utf-8"
+    )
+    rights = (
+        repository_root / "docs" / "DATA_SOURCES_AND_RIGHTS.md"
+    ).read_text(encoding="utf-8")
+
+    release_url = (
+        "https://github.com/AmirHosseinAlikhahMishamandani/"
+        "JapanMedicalClaimsAnti-FraudSynthesizer/releases/tag/"
+    )
+    assert f"{release_url}{release_id}" in readme
+    assert f"{release_url}{release_id}" in rights
+    assert f"{release_url}{execution_id}" not in readme
+    assert f"{release_url}{execution_id}" not in rights
+    for document in (readme, runbook):
+        assert (
+            "--confirmatory-output-root "
+            f"outputs/revision_runs/{execution_id}"
+        ) in document
+        assert f"--release-id {release_id}" in document
+        assert f"revision_release/{release_id}.zip" in document
+    assert "the only candidate for principal confirmatory evidence" not in readme
+
+
 def _json(path: Path, payload: object) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+def _reconciliation_fixture(scenario: Path) -> None:
+    root = scenario / "generate" / "fraud_injected"
+    root.mkdir(parents=True, exist_ok=True)
+    mechanisms = [
+        ("duplicate_billing", 3),
+        ("duplicate_near_claim", 1),
+        ("upcoding", 1),
+        ("excessive_testing", 1),
+        ("drug_overprescribing", 5),
+        ("dpc_severity_upcoding", 1),
+        ("phantom_billing", 1),
+        ("unbundling", 1),
+        ("provider_collusion", 1),
+    ]
+    plan_rows = []
+    mechanism_rows = []
+    subtype_rows = []
+    for mechanism, subtype_count in mechanisms:
+        common = {
+            "fraud_mechanism": mechanism,
+            "requested_count": 10,
+            "eligible_count": 100,
+            "planned_count": 10,
+            "skipped_count": 0,
+            "attempted_mutation_count": 10,
+            "successful_mutation_event_count": 10,
+            "failed_mutation_count": 0,
+            "inserted_claim_count": 1,
+            "independently_recomputed_delta_yen": 1000,
+            "reconciliation_status": "PASS",
+        }
+        plan_rows.append(
+            {
+                **common,
+                "actual_unique_claim_count": 10,
+                "actual_unique_patient_count": 9,
+                "actual_unique_provider_count": 8,
+                "actual_label_count": 10,
+            }
+        )
+        mechanism_rows.append(
+            {
+                **common,
+                "configured_subtypes": "|".join(
+                    f"{mechanism}_subtype_{index}"
+                    for index in range(subtype_count)
+                ),
+                "unique_affected_claim_count": 10,
+                "unique_affected_patient_count": 9,
+                "unique_affected_provider_count": 8,
+                "final_label_row_count": 10,
+            }
+        )
+        for index in range(subtype_count):
+            subtype_rows.append(
+                {
+                    **common,
+                    "fraud_subtype": f"{mechanism}_subtype_{index}",
+                    "eligible_count_scope": "mechanism_shared",
+                    "unique_affected_claim_count": 10,
+                    "unique_affected_patient_count": 9,
+                    "unique_affected_provider_count": 8,
+                    "final_label_row_count": 10,
+                }
+            )
+    pd.DataFrame(plan_rows).to_csv(
+        root / "fraud_injection_plan.csv", index=False
+    )
+    pd.DataFrame(mechanism_rows).to_csv(
+        root / "fraud_mechanism_reconciliation.csv", index=False
+    )
+    pd.DataFrame(subtype_rows).to_csv(
+        root / "fraud_subtype_reconciliation.csv", index=False
+    )
+    _json(
+        root / "fraud_prevalence_reconciliation.json",
+        {
+            "requested_mutation_event_count": 90,
+            "requested_mutation_event_denominator": 3000,
+            "requested_mutation_event_rate": {
+                "numerator": 90,
+                "denominator": 3000,
+                "value": 0.03,
+            },
+            "planned_mutation_event_count": 90,
+            "successful_mutation_event_count": 90,
+            "unique_affected_clean_claim_count": 90,
+            "inserted_claim_count": 9,
+            "clean_claim_count": 3000,
+            "final_claim_count": 3009,
+            "final_unique_labeled_claim_count": 90,
+            "final_unique_labeled_claim_prevalence": {
+                "numerator": 90,
+                "denominator": 3009,
+                "value": 90 / 3009,
+            },
+            "label_row_count": 90,
+            "label_row_rate": {
+                "numerator": 90,
+                "denominator": 3009,
+                "value": 90 / 3009,
+            },
+            "affected_provider_count": 8,
+            "final_provider_count": 10,
+            "by_mechanism": [
+                {"fraud_mechanism": mechanism}
+                for mechanism, _ in mechanisms
+            ],
+        },
+    )
+
+
+def test_public_primary_reconciliation_is_aggregate_and_complete(tmp_path):
+    scenario = tmp_path / "primary_seed_202604"
+    _reconciliation_fixture(scenario)
+
+    release._validate_public_primary_reconciliation(scenario)
+
+    subtype = (
+        scenario
+        / "generate"
+        / "fraud_injected"
+        / "fraud_subtype_reconciliation.csv"
+    )
+    frame = pd.read_csv(subtype)
+    frame.loc[0, "reconciliation_status"] = "FAIL"
+    frame.to_csv(subtype, index=False)
+    with pytest.raises(ValueError, match="non-PASS reconciliation"):
+        release._validate_public_primary_reconciliation(scenario)
 
 
 def _fixture(tmp_path: Path):
@@ -109,6 +270,8 @@ def _fixture(tmp_path: Path):
         scenario = historical / scenario_id
         _json(scenario / "scenario_manifest.json", {"scenario_id": scenario_id})
         _json(scenario / "scenario_completion.json", {"status": "COMPLETE"})
+        if scenario_id == "primary_seed_202604":
+            _reconciliation_fixture(scenario)
         (scenario / "report").mkdir(parents=True)
         (scenario / "report" / "private_claim_ids.csv").write_text(
             "claim_id\nCLM-PRIVATE\n", encoding="utf-8"
@@ -725,6 +888,11 @@ def test_build_submission_release_is_compact_public_safe_and_double_built(
     assert not any(
         "episode_semantics_remediation_audit.csv" in name for name in names
     )
+    for name in release.PUBLIC_PRIMARY_RECONCILIATION_FILES:
+        assert (
+            "historical_corrected/scenarios/primary_seed_202604/"
+            f"generation_reconciliation/{name}"
+        ) in names
     for name in [
         "primary_corrected_model_attribution.csv",
         "primary_corrected_permutation_importance.csv",

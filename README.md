@@ -31,7 +31,7 @@ The corrected workflow is built around these invariants:
 - Fraud-mechanism-specific episode categories are never created in model-visible clinical fields. For hash-valid historical relational tables, source clinical episode semantics are restored from the non-target `fraud_mutation_audit.csv` lineage and clean source rows—not from `fraud_labels` or the evaluation target—before features are built. The private row audit and a public aggregate-only summary are hash-bound through the feature contract, freeze, final-access ledger, readiness gate, and release. Every model-visible categorical value is checked against clean-data provenance and a committed fail-closed policy; the exact fitted transformed names are scanned again after preprocessing.
 - Within each corrected historical execution, the final temporal interval is isolated before candidate training. Development nested cross-validation selects the model and hyperparameters; a preceding interval fits calibration and thresholds; the frozen policy is written before one audited post-freeze access. Before that durable reservation, only aggregate date-boundary/count evidence and an identifier-set hash are written—the exact final indices, identifiers, label summaries, and development-versus-final entity-overlap audit remain sealed. Deterministic versions of the same seeded intervals were examined in earlier diagnostic campaigns, so this is run-scoped isolation, not a campaign-wide never-seen holdout.
 - The corrected five-seed and ten-scenario historical campaign is diagnostic/supporting evidence because those final periods were accessed previously. A separate seed-202611 confirmatory scenario is generated only after the v13 protocol and evaluation-affecting code are committed, uses a fresh output root and a one-access ledger, and is never pooled into either historical aggregate. These controls document the committed process; they are not cryptographic proof of human blinding.
-- The first v13 attempt, seed 202610, failed closed during the fitted transformed-name audit because the legitimate prior-only graph ratio `shared_patient_cluster_score` reused a canonical fraud-subtype name. It failed before calibration, policy freeze, or final-test reservation; its failed record is preserved and the seed is never reused. The graph ratio now has the neutral observable definition `max_projected_edge_weight_per_provider_degree_prior`, and the newly committed seed-202611 protocol is the only candidate for principal confirmatory evidence.
+- The first v13 attempt, seed 202610, failed closed during the fitted transformed-name audit because the legitimate prior-only graph ratio `shared_patient_cluster_score` reused a canonical fraud-subtype name. It failed before calibration, policy freeze, or final-test reservation; its failed record is preserved and the seed is never reused. The graph ratio now has the neutral observable definition `max_projected_edge_weight_per_provider_degree_prior`. The completed seed-202611 scenario is the principal confirmatory evidence and was evaluated once under its final-access ledger.
 - The model-selection objective resolves exactly to `fraud_amount_recovered_at_1pct` in JPY. Missing or mismatched selection, trial, or ablation metrics raise an error; there is no PR-AUC fallback.
 - PR AUC is the non-interpolated average precision returned by `sklearn.metrics.average_precision_score`. The withdrawn v12 reports used a legacy trapezoidal precision–recall integral, so those reported values are retained only as noncomparable audit fields. For the direct overall correction comparison, average precision is recomputed from both versions' calibrated score files under the common v13 definition; mechanism and ablation PR-derived deltas without equivalent score evidence remain withheld and are not attributed to leakage removal.
 - The prior seed-202609 analysis and v12 release are superseded for current evidence because a fraud-created `episode_type` category entered the model matrix. They remain preserved only as transparent historical audit records.
@@ -608,7 +608,7 @@ Generated artifacts belong under `outputs/` or an isolated revision-run director
 The submission companion uses a stricter positive allowlist for code, public-safe documentation, historical aggregate diagnostics, sanitized provenance, and the independently validated confirmatory export:
 
 The designated v13 evidence tag is
-[`jdsa-404d6841-v13-confirmatory-202611-20260724`](https://github.com/AmirHosseinAlikhahMishamandani/JapanMedicalClaimsAnti-FraudSynthesizer/releases/tag/jdsa-404d6841-v13-confirmatory-202611-20260724).
+[`jdsa-404d6841-v13-confirmatory-202611-20260727-r5`](https://github.com/AmirHosseinAlikhahMishamandani/JapanMedicalClaimsAnti-FraudSynthesizer/releases/tag/jdsa-404d6841-v13-confirmatory-202611-20260727-r5).
 Publication is complete only after that public asset and its receipt verify; the
 preserved v12 release is superseded for current manuscript evidence. A
 canonical URL by itself is a designation, not proof that the release or either
@@ -619,9 +619,9 @@ python scripts/build_submission_release.py \
   --historical-output-root outputs/revision_runs/jdsa-404d6841-v13-corrected-historical-20260723 \
   --confirmatory-output-root outputs/revision_runs/jdsa-404d6841-v13-confirmatory-202611-20260724 \
   --confirmatory-evidence-dir outputs/revision_runs/jdsa-404d6841-v13-confirmatory-202611-20260724/confirmatory_public_evidence \
-  --release-dir revision_release/jdsa-404d6841-v13-confirmatory-202611-20260724 \
-  --release-zip revision_release/jdsa-404d6841-v13-confirmatory-202611-20260724.zip \
-  --release-id jdsa-404d6841-v13-confirmatory-202611-20260724 \
+  --release-dir revision_release/jdsa-404d6841-v13-confirmatory-202611-20260727-r5 \
+  --release-zip revision_release/jdsa-404d6841-v13-confirmatory-202611-20260727-r5.zip \
+  --release-id jdsa-404d6841-v13-confirmatory-202611-20260727-r5 \
   --protocol-commit 12ab002eb45c2f4951742c3edf7bdc09243effb4
 ```
 
@@ -630,9 +630,9 @@ That builder rejects unexpected files in the confirmatory export and excludes ma
 Validate the aggregate-only archive and its adjacent receipt with:
 
 ```bash
-python scripts/check_release_zip.py revision_release/jdsa-404d6841-v13-confirmatory-202611-20260724.zip \
+python scripts/check_release_zip.py revision_release/jdsa-404d6841-v13-confirmatory-202611-20260727-r5.zip \
   --aggregate-only \
-  --receipt revision_release/jdsa-404d6841-v13-confirmatory-202611-20260724.zip.receipt.json \
+  --receipt revision_release/jdsa-404d6841-v13-confirmatory-202611-20260727-r5.zip.receipt.json \
   --require-double-build
 ```
 
